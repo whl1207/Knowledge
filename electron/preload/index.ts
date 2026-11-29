@@ -228,6 +228,24 @@ const dsh = {
     answer(id: string, askId: string, message?: string, answers?: any[]): Promise<{ success: boolean }> {
       return invokeIpc('agent:answer', { id, askId, message, answers })
     },
+    setGoal(id: string, patch: any): Promise<{ goal: any }> {
+      return invokeIpc('agent:set-goal', { id, patch })
+    },
+    setPlanMode(id: string, enabled: boolean): Promise<{ enabled: boolean }> {
+      return invokeIpc('agent:set-plan-mode', { id, enabled })
+    },
+    subagents(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot> {
+      return invokeIpc('agent:subagents', { id })
+    },
+    subagentTranscript(id: string): Promise<Array<{ role: string; content: string; name?: string }>> {
+      return invokeIpc('agent:subagent-transcript', { id })
+    },
+    resumeSubagent(parentId: string, childId: string, message: string): Promise<any> {
+      return invokeIpc('agent:resume-subagent', { parentId, childId, message })
+    },
+    closeSubagent(parentId: string, childId: string): Promise<any> {
+      return invokeIpc('agent:close-subagent', { parentId, childId })
+    },
     /** 渲染层任务：抢占执行权（agent/renderer-task 事件；返回 true 表示本窗口负责执行） */
     claimRendererTask(id: string, taskId: string): Promise<{ claimed: boolean }> {
       return invokeIpc('agent:renderer-claim', { id, taskId })

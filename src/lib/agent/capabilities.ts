@@ -13,6 +13,7 @@
  * AGENT_TOOL_REGISTRY 维护。
  */
 
+import { ref } from 'vue'
 import {
   applyToolGates,
   autoToolsOf,
@@ -36,7 +37,7 @@ export interface CapabilityToolSlot {
 
 export const CAPABILITY_TOOL_SLOTS: CapabilityToolSlot[] = [
   { key: 'askUser', defaultOn: true, tools: ['ask_user'] },
-  { key: 'updatePlan', defaultOn: true, tools: ['update_plan', 'exit_plan_mode'] },
+  { key: 'updatePlan', defaultOn: true, tools: ['update_plan', 'enter_plan_mode', 'exit_plan_mode', 'create_goal', 'update_goal'] },
   { key: 'updateTodo', defaultOn: true, tools: ['update_todo'] },
   // 运行状态上报（report_run）：结构化 Report → 「待我处理」面板的 blocked/ready 两类来源
   { key: 'reportStatus', defaultOn: true, tools: ['report_run'] },
@@ -67,7 +68,7 @@ export const CAPABILITY_TOOL_SLOTS: CapabilityToolSlot[] = [
       'browser_wait', 'browser_run',
     ],
   },
-  { key: 'runSubagent', tools: ['run_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'] },
+  { key: 'runSubagent', tools: ['run_subagent', 'resume_subagent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'] },
   { key: 'skills', tools: ['skill'] },
 ]
 
@@ -92,6 +93,9 @@ export const slotToolsOf = (key: string): string[] =>
 //     需要用户在预设的工具页里显式勾选（界面上会标出"来自哪个插件"）。
 // ---------------------------------------------------------------------------
 
+/** 插件工具名单变更的版本号：工具管理 computed 依赖它，插件加载完会重新渲染。 */
+export const pluginToolsRevision = ref(0)
+
 let pluginToolNames: string[] = []
 /**
  * 「所有已加载插件声明过的工具」——**含未启用 / 加载失败 / 已停用的插件**。
@@ -105,11 +109,13 @@ let pluginDeclaredToolNames: string[] = []
 /** 更新「当前已激活插件注册的工具名」（由渲染层同步；空数组即清空） */
 export function setPluginToolNames(names: string[]): void {
   pluginToolNames = Array.isArray(names) ? names.filter((n) => typeof n === 'string' && n.trim() !== '') : []
+  pluginToolsRevision.value += 1
 }
 
 /** 更新「插件声明过的全部工具名」（含未启用插件）；不设则退回已激活名单，旧调用点行为不退化 */
 export function setPluginDeclaredToolNames(names: string[]): void {
   pluginDeclaredToolNames = Array.isArray(names) ? names.filter((n) => typeof n === 'string' && n.trim() !== '') : []
+  pluginToolsRevision.value += 1
 }
 
 /** 当前已激活插件提供的工具名（只读快照） */

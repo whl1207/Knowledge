@@ -31,6 +31,7 @@ import { recordTiming } from './timing-log'
 import * as schedule from './schedule-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
 import { streamSlimLegacyKb } from './kb-stream-slim'
+import { getSubagentCatalog, resumeSubagentForParent, closeSubagentForParent, disposeSubagentsForOwner } from './tools'
 
 type IpcHandler = (payload: any, event: IpcMainInvokeEvent) => Promise<any> | any
 
@@ -336,6 +337,7 @@ export function registerNamespacedIpc(): void {
   registerIpc('agent:dispose', async (payload) => {
     const { id } = payload || {}
     if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    await disposeSubagentsForOwner(String(id))
     await agentLoop.disposeAgent(id)
     return { success: true }
   })
@@ -365,6 +367,45 @@ export function registerNamespacedIpc(): void {
     return { success: true }
   })
   // 渲染层任务接缝：claim 抢占执行权（先到先得，避免多窗口重复执行）
+  registerIpc('agent:set-goal', (payload) => {
+    const { id, patch } = payload || {}
+    if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    const goal = agentLoop.setAgentGoal(String(id), patch === null ? null : (patch || {}))
+    return { goal }
+  })
+  registerIpc('agent:set-plan-mode', (payload) => {
+    const { id, enabled } = payload || {}
+    if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    agentLoop.setAgentPlanMode(String(id), !!enabled)
+    return { enabled: !!enabled }
+  })
+  registerIpc('agent:subagent-transcript', (payload) => {
+    const id = String(payload?.id || payload?.childId || '')
+    if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    return sessionLog.deriveEntries(id).map(({ msg }: any) => ({
+      role: msg.role,
+      content: typeof msg.content === 'string' ? msg.content : '',
+      ...(msg.name ? { name: msg.name } : {}),
+    })).filter((m: any) => m.content)
+  })
+  registerIpc('agent:subagents', (payload) => {
+    const id = String(payload?.id || payload?.parentId || '')
+    if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    return getSubagentCatalog(id)
+  })
+  registerIpc('agent:resume-subagent', async (payload) => {
+    const parentId = String(payload?.parentId || payload?.id || '')
+    const childId = String(payload?.childId || '')
+    const message = String(payload?.message || '')
+    if (!parentId || !childId || !message.trim()) throw new IPCError('INVALID_ARGUMENT', '缺少 parentId/childId/message')
+    return resumeSubagentForParent(parentId, childId, message)
+  })
+  registerIpc('agent:close-subagent', async (payload) => {
+    const parentId = String(payload?.parentId || payload?.id || '')
+    const childId = String(payload?.childId || '')
+    if (!parentId || !childId) throw new IPCError('INVALID_ARGUMENT', '缺少 parentId/childId')
+    return closeSubagentForParent(parentId, childId)
+  })
   registerIpc('agent:renderer-claim', (payload) => {
     const { id, taskId } = payload || {}
     if (!id || !taskId) throw new IPCError('INVALID_ARGUMENT', '缺少 id/taskId')

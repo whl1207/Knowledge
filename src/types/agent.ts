@@ -86,6 +86,8 @@ export interface AgentOptions {
    * 因此恢复后的会话依旧「只记日志、回放即得状态」。
    */
   seedPlan?: string | null
+  seedPlanMode?: boolean
+  seedGoal?: AgentGoal | null
   seedTodos?: TodoItem[]
   /**
    * 上一轮计划评审的裁决（进程重启后用户回答那条被恢复的评审时产生）。
@@ -248,6 +250,9 @@ export type AgentEventType =
   | 'agent/question' // 等待用户回答（ask_user 工具；用 agent:answer 回复）
   | 'agent/renderer-task' // 主进程工具请求渲染层执行浏览器侧任务（如 Word 导出：claim 抢占 → result 回传）
   | 'agent/plan' // 执行计划更新（update_plan 工具）
+  | 'agent/plan-mode' // 计划模式开关（enter_plan_mode / exit_plan_mode）
+  | 'agent/goal' // 会话目标更新（create_goal / update_goal）
+  | 'agent/subagent' // 子智能体目录变化（创建 / 结束 / 续聊 / 关闭）
   | 'agent/plan-review' // 计划评审请求（exit_plan_mode 工具；用 agent:answer 回裁决）
   | 'agent/todos' // 待办清单更新（update_todo 工具）
   | 'agent/report' // 运行状态上报（report_run 工具；整值替换，null = 清除）
@@ -272,6 +277,20 @@ export interface AgentStepUsage {
   cachedTokens?: number
   /** 来源是否回报了缓存字段（0 命中也是有效信息：说明首轮全 miss） */
   cacheReported?: boolean
+}
+
+export type AgentGoalStatus = 'active' | 'paused' | 'completed'
+
+/** 会话级目标：跨轮持久，未完成时由 goal round driver 自动续跑 */
+export interface AgentGoal {
+  id: string
+  text: string
+  status: AgentGoalStatus
+  /** 已自动推进的轮数（不含用户最初那一轮） */
+  rounds: number
+  maxRounds: number
+  createdAt: number
+  updatedAt: number
 }
 
 export interface AgentEventMap {
@@ -327,6 +346,10 @@ export interface AgentEventMap {
   /** 渲染层任务：taskId 由主进程生成；kind 决定渲染层处理器（如 export_word）；payload 为任务参数 */
   'agent/renderer-task': { taskId: string; kind: string; payload: any }
   'agent/plan': { plan: string | null }
+  'agent/plan-mode': { enabled: boolean }
+  /** 会话目标（create_goal / update_goal 维护；GoalBar 与目标轮次驱动读取） */
+  'agent/goal': { goal: AgentGoal | null }
+  'agent/subagent': { parentId: string }
   /**
    * 计划评审请求（exit_plan_mode）：**挂起等待用户裁决，不结束本 turn**。
    * 用 `agent:answer` 回复：`message` = 'approve' | 'keep' | 'dismiss'，
@@ -365,7 +388,7 @@ export interface AgentEventMap {
    * - `truncated-giveup`：连续截断达到上限，停止续跑（任务可能未完成，需要用户干预）；
    * - `truncated-tool-calls`：带工具调用的一步被截断，本步所有调用均未派发，已提示模型缩小提交量。
    */
-  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered'; message: string }
+  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered' | 'goal-rounds' | 'goal-stopped'; message: string }
   'agent/error': { message: string }
 }
 
@@ -525,6 +548,10 @@ export interface AgentStateView extends AgentSummary {
   turn: number
   step: number
   plan: string | null
+  planMode: boolean
+  /** 本会话累计 provider 自报 token（子智能体面板展示用；无则 undefined） */
+  tokenUsage?: { promptTokens: number; completionTokens: number }
+  goal: AgentGoal | null
   todos: TodoItem[]
   /**
    * 最近一次运行状态上报（`report_run` 工具）。会话销毁后从日志折叠得出，

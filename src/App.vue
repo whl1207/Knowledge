@@ -2,7 +2,7 @@
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
   import {ref, onMounted, onUnmounted, computed, watch, nextTick, h, defineAsyncComponent} from 'vue'
   import {usestore} from '@/store'
-  import { ElMessage } from 'element-plus'
+  import { ElMessage, ElMessageBox } from 'element-plus'
   // 后台运行态（均为模块级 ref，跨组件卸载存活）：
   //  - globalExecutionState/chats：聊天智能体、工作流、流式生成
   //  - swarmRunning：智能体集群
@@ -38,12 +38,16 @@ import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
   // 导航栏插件图标收纳（放不下就收成 fa fa-th-large 启动器）与启动器网格 / 插件子窗口壳
   import { measureNavOverflow, type NavOverflowState } from '@/lib/plugin/navLauncher'
   import {
+    pluginCategory,
     pluginDescription,
+    pluginDisabledPlugins,
     pluginDisplayName,
     pluginEnabledCount,
     pluginIdOfOwner,
     pluginTotalCount,
+    syncClientPlugins,
   } from '@/lib/plugin/runtime'
+  import { getPluginBridge } from '@/lib/plugin/bridge'
   import PluginLauncherGrid from '@/components/plugin/PluginLauncherGrid.vue'
   // ask_user 结构化问答弹窗宿主（全局唯一：所有入口都经 store/askUser 排队）
   import AskUserHost from '@/components/agent/AskUserHost.vue'
@@ -328,10 +332,50 @@ import { useTallLayout } from '@/composables/useTallLayout'
       icon: b.icon,
       title: b.title,
       pluginName: pluginDisplayName(b.pluginId),
+      category: pluginCategory(b.pluginId),
       // 卡片副标题：插件描述（面板名通常就等于插件名，副标题再用插件名等于写两遍同一句话）
       description: pluginDescription(b.pluginId),
     })),
   )
+
+  /** 插件导航面板：从「未启用」列表点击卡片启用（先展示权限，再确认） */
+  async function enablePluginFromLauncher(id: string) {
+    const api = getPluginBridge()
+    if (!api) {
+      ElMessage.warning(store.locales === 'zh' ? '当前环境不支持启用插件' : 'Enabling plugins is unavailable here')
+      return
+    }
+    let snapshot: any = null
+    try {
+      const res = await api.list()
+      snapshot = res.plugins.find((p) => p.id === id) || null
+    } catch { /* 列表失败时仍尝试启用，具体错误由 enable 返回 */ }
+    const name = snapshot?.name || pluginDisplayName(id)
+    const perms: string[] = Array.isArray(snapshot?.permissions) ? snapshot.permissions : []
+    const permText = perms.length ? perms.join('、') : (store.locales === 'zh' ? '无额外权限' : 'no extra permissions')
+    try {
+      await ElMessageBox.confirm(
+        store.locales === 'zh'
+          ? `启用插件「${name}」？\n\n请求权限：${permText}\n\n插件代码与宿主同进程运行，不受工作区沙箱保护，请只启用可信插件。`
+          : `Enable plugin "${name}"?\n\nRequested permissions: ${permText}\n\nPlugin code runs in the host process and is not confined by the workspace sandbox. Only enable plugins you trust.`,
+        store.locales === 'zh' ? '启用插件' : 'Enable plugin',
+        {
+          type: 'warning',
+          confirmButtonText: store.locales === 'zh' ? '启用' : 'Enable',
+          cancelButtonText: store.locales === 'zh' ? '取消' : 'Cancel',
+        },
+      )
+    } catch {
+      return
+    }
+    try {
+      await api.enable(id, true)
+      await syncClientPlugins()
+      ElMessage.success(store.locales === 'zh' ? `已启用「${name}」` : `Enabled "${name}"`)
+    } catch (e: any) {
+      ElMessage.error(e?.message || String(e))
+    }
+  }
 
   /**
    * 当前主面板不可用 → 切到第一个「可见」面板。三类触发场景：
@@ -1359,8 +1403,10 @@ if (store.singleWindowMode && store.settingsOpen) closeSetPanel()    // 切换�
           :highlight="store.mainPanel"
           :total-count="pluginTotalCount"
           :enabled-count="pluginEnabledCount"
+          :disabled-plugins="pluginDisabledPlugins"
           @select="openPluginPanel"
           @open-window="openPluginPanelInWindow"
+          @enable-plugin="enablePluginFromLauncher"
           @settings="store.openSettings('plugin')"
         />
         <!-- 单窗口模式：浏览器模块内嵌在主内容区（与左侧导航图标同一逻辑；原生网页视图由主进程按 .ba-main 矩形定位） -->

@@ -59,7 +59,8 @@
         class="chat-list scoll"
         :animation="150"
         ghost-class="chat-item-ghost"
-        :disabled="chatOrderMode !== 'sequence'"
+        :disabled="chatOrderMode === 'workspace'"
+        @end="onChatListDragEnd($event)"
       >
         <template #item="{ element }">
           <div class="chat-row-wrap">
@@ -67,6 +68,12 @@
               v-if="element.head"
               class="chat-group-head"
               :class="{ collapsed: element.collapsed }"
+              :data-workspace="element.head.workspace"
+              :draggable="chatOrderMode === 'workspace'"
+              @dragstart.stop="onWorkspaceDragStart(element.head.workspace, $event)"
+              @dragover.prevent.stop
+              @drop.stop="onWorkspaceDrop(element.head.workspace)"
+              @dragend.stop="draggingWorkspace = ''"
               :title="(element.head.workspace || (store.locales == 'zh' ? '未选择工作区' : 'No workspace')) + (store.locales == 'zh' ? ' · 点击折叠/展开 · 右键更多' : ' · click to collapse/expand · right-click for more')"
               @click="toggleWorkspaceCollapsed(element.head.workspace)"
               @contextmenu.prevent.stop="onChatNavContextMenu($event, null, element.head.workspace)"
@@ -86,6 +93,12 @@
             </div>
             <div
               class="chat-item"
+              :data-chat-id="element.chat.id"
+              :draggable="chatOrderMode === 'workspace'"
+              @dragstart.stop="onChatNativeDragStart(element.chat.id, $event)"
+              @dragover.prevent.stop
+              @drop.stop="onChatNativeDrop(element.chat.id)"
+              @dragend.stop="nativeDraggingChatId = ''"
               v-show="isChatMatched(element.chat) && !element.collapsed"
               :class="{ 
                 active: activeRootIndex === element.originalIndex,
@@ -903,19 +916,13 @@
               <div v-if="chatNavSubmenu === 'sort'" class="context-menu ctx-narrow chat-nav-submenu" :class="{ 'submenu-flip': chatNavSubmenuFlip }" @click.stop>
                 <div class="menu-item" :class="{ current: chatSortMode === 'last' }" @click="setChatSortMode('last')">
                   <i class="fa fa-clock-o"></i>
-                  <span class="menu-label">{{ store.locales == 'zh' ? '按最后生成时间' : 'Last generated' }}</span>
+                  <span class="menu-label">{{ store.locales == 'zh' ? '最近更新' : 'Recently updated' }}</span>
                   <i v-if="chatSortMode === 'last'" class="fa fa-check chat-nav-check"></i>
                 </div>
-                <div class="menu-item" :class="{ current: chatSortMode === 'created' }" @click="setChatSortMode('created')">
-                  <i class="fa fa-calendar-o"></i>
-                  <span class="menu-label">{{ store.locales == 'zh' ? '按创建时间' : 'Created time' }}</span>
-                  <i v-if="chatSortMode === 'created'" class="fa fa-check chat-nav-check"></i>
-                </div>
-                <!-- 拖动排序后进入的自定义顺序（不在菜单里直接选，只用来解释当前状态） -->
-                <div v-if="chatSortMode === 'manual'" class="menu-item current" @click="hideChatNavMenu">
+                <div class="menu-item" :class="{ current: chatSortMode === 'manual' }" @click="setChatSortMode('manual')">
                   <i class="fa fa-hand-pointer-o"></i>
-                  <span class="menu-label">{{ store.locales == 'zh' ? '自定义顺序（拖动调整）' : 'Custom order (dragged)' }}</span>
-                  <i class="fa fa-check chat-nav-check"></i>
+                  <span class="menu-label">{{ store.locales == 'zh' ? '手动排序' : 'Manual' }}</span>
+                  <i v-if="chatSortMode === 'manual'" class="fa fa-check chat-nav-check"></i>
                 </div>
               </div>
             </div>
@@ -1674,6 +1681,76 @@
       <!-- 执行计划：update_plan / exit_plan_mode 维护，AI 更新时自动建标签并打开 -->
       <template #plan>
         <div class="dock-agent-pane">
+          <div class="dock-plan-mode" :class="{ active: currentChat.agentPlanMode }">
+            <div class="dock-plan-mode-main">
+              <i class="fa fa-lock" v-if="currentChat.agentPlanMode"></i>
+              <i class="fa fa-unlock" v-else></i>
+              <span>{{ currentChat.agentPlanMode
+                ? (store.locales == 'zh' ? '计划模式：只读' : 'Plan mode: read-only')
+                : (store.locales == 'zh' ? '普通模式：可执行' : 'Normal mode: writable') }}</span>
+            </div>
+            <button class="dock-goal-btn" @click="togglePlanMode">
+              <i class="fa" :class="currentChat.agentPlanMode ? 'fa-play' : 'fa-pause'"></i>
+              {{ currentChat.agentPlanMode ? (store.locales == 'zh' ? '解除限制' : 'Unlock') : (store.locales == 'zh' ? '进入计划模式' : 'Enter plan mode') }}
+            </button>
+          </div>
+          <div v-if="currentChat.agentGoal" class="dock-goal-card">
+            <div class="dock-goal-head">
+              <i class="fa fa-bullseye"></i>
+              <span class="dock-goal-label">{{ store.locales == 'zh' ? '当前目标' : 'Current goal' }}</span>
+              <span class="dock-goal-status" :class="'is-' + currentChat.agentGoal.status">
+                {{ currentChat.agentGoal.status === 'active' ? (store.locales == 'zh' ? '进行中' : 'Active')
+                  : currentChat.agentGoal.status === 'paused' ? (store.locales == 'zh' ? '已暂停' : 'Paused')
+                  : (store.locales == 'zh' ? '已完成' : 'Completed') }}
+              </span>
+              <span class="dock-goal-rounds">
+                {{ currentChat.agentGoal.rounds }}/{{ currentChat.agentGoal.maxRounds }}
+                <button class="dock-goal-step" title="减少轮次" @click="setGoalMaxRounds(-1)">−</button>
+                <button class="dock-goal-step" title="增加轮次" @click="setGoalMaxRounds(1)">+</button>
+              </span>
+            </div>
+            <div class="dock-goal-text">{{ currentChat.agentGoal.text }}</div>
+            <div class="dock-goal-actions">
+              <button v-if="currentChat.agentGoal.status === 'active'" class="dock-goal-btn" @click="setGoalState('paused')">
+                <i class="fa fa-pause"></i>{{ store.locales == 'zh' ? '暂停' : 'Pause' }}
+              </button>
+              <button v-else-if="currentChat.agentGoal.status === 'paused'" class="dock-goal-btn" @click="setGoalState('active')">
+                <i class="fa fa-play"></i>{{ store.locales == 'zh' ? '继续' : 'Resume' }}
+              </button>
+              <button v-if="currentChat.agentGoal.status !== 'completed'" class="dock-goal-btn" @click="setGoalState('completed')">
+                <i class="fa fa-check"></i>{{ store.locales == 'zh' ? '完成' : 'Complete' }}
+              </button>
+              <button class="dock-goal-btn" @click="clearGoal" :title="store.locales == 'zh' ? '清除目标' : 'Clear goal'">
+                <i class="fa fa-times"></i>
+              </button>
+            </div>
+          </div>
+          <div v-if="currentChat.pendingPlanReview" class="dock-plan-review">
+            <div class="dock-plan-review-title">
+              <i class="fa fa-clipboard-check"></i>
+              {{ store.locales == 'zh' ? '计划待确认' : 'Plan awaiting review' }}
+            </div>
+            <div class="dock-plan-review-hint">
+              {{ store.locales == 'zh' ? '批准后开始执行；也可以继续完善并给反馈。' : 'Approve to start, or request changes with feedback.' }}
+            </div>
+            <textarea
+              v-model="planReviewFeedback"
+              class="dock-plan-review-input"
+              :placeholder="store.locales == 'zh' ? '继续完善的意见（可选）' : 'Feedback for revision (optional)'"
+              rows="2"
+            ></textarea>
+            <div class="dock-plan-review-actions">
+              <button class="dock-goal-btn primary" @click="answerPlanReview('approve')">
+                <i class="fa fa-check"></i>{{ store.locales == 'zh' ? '批准' : 'Approve' }}
+              </button>
+              <button class="dock-goal-btn" @click="answerPlanReview('keep')">
+                <i class="fa fa-pencil"></i>{{ store.locales == 'zh' ? '继续完善' : 'Revise' }}
+              </button>
+              <button class="dock-goal-btn" @click="answerPlanReview('dismiss')">
+                <i class="fa fa-times"></i>{{ store.locales == 'zh' ? '关闭' : 'Dismiss' }}
+              </button>
+            </div>
+          </div>
           <div v-if="String(currentChat.agentPlan || '').trim()" class="dock-plan-md scoll" v-html="renderMarkdown(String(currentChat.agentPlan))"></div>
           <div v-else class="dock-agent-empty">
             <i class="fa fa-tasks"></i>
@@ -1693,6 +1770,9 @@
           :zh="store.locales == 'zh'"
           @select="selectRecallEntry"
         />
+      </template>
+      <template #subagents>
+        <ChatDockSubagents :agent-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
       </template>
     </ChatDock>
       </div>
@@ -1853,6 +1933,7 @@ import {
 import ChatDock from '@/components/home/ChatDock.vue'
 import ChatDockTrajectory from '@/components/home/ChatDockTrajectory.vue'
 import ChatDockRecall from '@/components/home/ChatDockRecall.vue'
+import ChatDockSubagents from '@/components/home/ChatDockSubagents.vue'
 import ShellJobsBadge from '@/components/home/ShellJobsBadge.vue'
 // PTC（Code Mode）：run_code 输出解析（返回值 / console 日志 / 程序内调用的工具）
 import { extractPtcRunOutput, formatPtcValue, type PtcRunOutput } from '@/lib/agent/ptc'
@@ -2451,7 +2532,7 @@ const ensureAgentDockTab = (kind: 'todos' | 'plan') => {
   if (!chat) return
   const hasData = kind === 'todos'
     ? Array.isArray(chat.agentTodos) && chat.agentTodos.length > 0
-    : !!String(chat.agentPlan || '').trim()
+    : (!!String(chat.agentPlan || '').trim() || !!chat.agentGoal || !!chat.pendingPlanReview)
   if (!hasData) return
   const existing = dockState.value.tabs.find((t) => t.kind === kind)
   if (!existing) {
@@ -2462,6 +2543,10 @@ const ensureAgentDockTab = (kind: 'todos' | 'plan') => {
   // 已有标签但右侧栏被收起：AI 更新时自动打开并切到该标签
   if (!dockState.value.open) {
     dockState.value = setDockOpenState(activateDockTab(dockState.value, existing.id), true)
+    saveChats()
+  } else if (kind === 'plan' && chat.pendingPlanReview && dockState.value.activeTabId !== existing.id) {
+    // 计划待裁决是阻塞态：右侧栏已展开但停在别的标签时，主动切到「目标与计划」
+    dockState.value = activateDockTab(dockState.value, existing.id)
     saveChats()
   }
 }
@@ -2718,13 +2803,75 @@ const toggleWorkspaceCollapsed = (workspace?: string) => {
  * - created：创建时间倒序；
  * - manual：用户拖动过聊天行后的自定义顺序（菜单里只作为当前状态展示，不在两个排序选项里）。
  */
-type ChatSortMode = 'last' | 'created' | 'manual'
+type ChatSortMode = 'last' | 'manual'
 const CHAT_SORT_KEY = 'ai-chats-sort'
 const chatSortMode = ref<ChatSortMode>(readChatSortMode())
+/** 工作区分组顺序（拖动分组头调整；空 = 回退到 store.roots） */
+const CHAT_WORKSPACE_ORDER_KEY = 'ai-chat-workspace-order'
+const workspaceGroupOrder = ref<string[]>(readWorkspaceGroupOrder())
+function readWorkspaceGroupOrder(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHAT_WORKSPACE_ORDER_KEY) || '[]')
+    return Array.isArray(raw) ? raw.map(String).filter(Boolean) : []
+  } catch { return [] }
+}
+const draggingWorkspace = ref('')
+const nativeDraggingChatId = ref('')
+const onChatNativeDragStart = (id: string, e: DragEvent) => {
+  nativeDraggingChatId.value = String(id)
+  try { e.dataTransfer?.setData('text/plain', String(id)) } catch { /* 忽略 */ }
+}
+const onChatNativeDrop = (targetId: string) => {
+  const from = nativeDraggingChatId.value
+  nativeDraggingChatId.value = ''
+  const target = chats.value.find((c) => String(c.id) === String(targetId))
+  const dragged = chats.value.find((c) => String(c.id) === from)
+  if (!from || !target || !dragged || from === String(targetId)) return
+  const targetWorkspace = readChatWorkspace(target, store.root)
+  if (targetWorkspace && readChatWorkspace(dragged, store.root) !== targetWorkspace) {
+    dragged.workspace = targetWorkspace
+    dragged.noWorkspace = false
+  }
+  const ids = chatListEntries.value.map((entry) => String(entry.chat.id)).filter((id) => id !== from)
+  const at = ids.indexOf(String(targetId))
+  if (at >= 0) ids.splice(at, 0, from)
+  else ids.push(from)
+  applyChatIdsOrder(ids)
+  saveChats()
+}
+const onWorkspaceDragStart = (workspace: string, e: DragEvent) => {
+  if (!workspace) return
+  draggingWorkspace.value = workspace
+  try { e.dataTransfer?.setData('text/plain', workspace) } catch { /* 忽略 */ }
+}
+const onWorkspaceDrop = (target: string) => {
+  const from = draggingWorkspace.value
+  draggingWorkspace.value = ''
+  if (!from || !target || from === target) return
+  const currentGroups = chatListEntries.value.map((e) => e.head?.workspace).filter(Boolean) as string[]
+  const base = (workspaceGroupOrder.value.length ? [...workspaceGroupOrder.value] : [...(store.roots || [])])
+  const fi = base.indexOf(from)
+  const ti = base.indexOf(target)
+  if (fi < 0 || ti < 0) {
+    const cfi = currentGroups.indexOf(from)
+    const cti = currentGroups.indexOf(target)
+    if (cfi < 0 || cti < 0) return
+    currentGroups.splice(cfi, 1)
+    currentGroups.splice(cti, 0, from)
+    workspaceGroupOrder.value = currentGroups
+    try { localStorage.setItem(CHAT_WORKSPACE_ORDER_KEY, JSON.stringify(currentGroups)) } catch { /* 忽略 */ }
+    return
+  }
+  base.splice(fi, 1)
+  base.splice(ti, 0, from)
+  workspaceGroupOrder.value = base
+  try { localStorage.setItem(CHAT_WORKSPACE_ORDER_KEY, JSON.stringify(base)) } catch { /* 忽略 */ }
+}
 function readChatSortMode(): ChatSortMode {
   try {
     const v = localStorage.getItem(CHAT_SORT_KEY)
-    return v === 'created' || v === 'manual' ? v : 'last'
+    // 旧版本还有 created；现在只保留「最近更新」和「手动排序」
+    return v === 'manual' ? 'manual' : 'last'
   } catch { return 'last' }
 }
 watch(chatSortMode, (v) => {
@@ -2779,11 +2926,11 @@ const onChatNavMenuMouseLeave = () => {
 const chatOrderModeLabel = computed(() => chatOrderMode.value === 'sequence'
   ? (store.locales == 'zh' ? '顺序' : 'Sequence')
   : (store.locales == 'zh' ? '按工作区' : 'By workspace'))
-const chatSortModeLabel = computed(() => {
-  if (chatSortMode.value === 'last') return store.locales == 'zh' ? '最后生成' : 'Last generated'
-  if (chatSortMode.value === 'created') return store.locales == 'zh' ? '创建时间' : 'Created'
-  return store.locales == 'zh' ? '自定义' : 'Custom'
-})
+const chatSortModeLabel = computed(() =>
+  chatSortMode.value === 'manual'
+    ? (store.locales == 'zh' ? '手动排序' : 'Manual')
+    : (store.locales == 'zh' ? '最近更新' : 'Recently updated'),
+)
 /** 「显示」一级项当前值 */
 const chatNavViewLabel = computed(() => store.locales == 'zh'
   ? (store.UI.showArchivedChats ? '含已归档' : '不含归档')
@@ -2807,18 +2954,15 @@ function chatLastGeneratedAt(chat: Chat): number {
 function sortByChatMode<T extends { chat: Chat }>(items: T[]): T[] {
   const mode = chatSortMode.value
   if (mode === 'manual') return items
-  const key = mode === 'created'
-    ? (chat: Chat) => Number(chat.createdAt) || 0
-    : (chat: Chat) => chatLastGeneratedAt(chat)
-  // Array.prototype.sort 是稳定的：同一时间戳保持数组里的相对顺序
-  return [...items].sort((a, b) => key(b.chat) - key(a.chat))
+  // 最近更新：最后一条消息时间倒序（同一时间戳保持数组相对顺序）
+  return [...items].sort((a, b) => chatLastGeneratedAt(b.chat) - chatLastGeneratedAt(a.chat))
 }
 
 const setChatOrderMode = (mode: 'sequence' | 'workspace') => {
   chatOrderMode.value = mode
   hideChatNavMenu()
 }
-const setChatSortMode = (mode: 'last' | 'created') => {
+const setChatSortMode = (mode: 'last' | 'manual') => {
   chatSortMode.value = mode
   hideChatNavMenu()
 }
@@ -2866,7 +3010,7 @@ const chatListEntries = computed<ChatListEntry[]>({
       (it) => readChatWorkspace(it.chat, store.root),
       {
         emptyLabel: store.locales == 'zh' ? '未选择工作区' : 'No workspace',
-        order: Array.isArray(store.roots) ? store.roots : [],
+        order: workspaceGroupOrder.value.length ? workspaceGroupOrder.value : (Array.isArray(store.roots) ? store.roots : []),
         // 无工作区的聊天放在左侧列表最上面，且不显示分组标题（它们没有归属工作区）
         emptyFirst: true,
       },
@@ -2915,6 +3059,64 @@ const chatListEntries = computed<ChatListEntry[]>({
     rootChats.value = nextRoots.map((chat) => ({ chat, originalIndex: chats.value.indexOf(chat) }))
   },
 })
+
+/** 把拖拽后的聊天 id 顺序写回根聊天序列（保留归档隐藏项槽位） */
+const applyChatIdsOrder = (ids: string[]) => {
+  const byId = new Map(chats.value.map((chat) => [String(chat.id), chat]))
+  const queue = ids.map((id) => byId.get(String(id))).filter(Boolean) as Chat[]
+  if (!queue.length) return
+  if (chatSortMode.value !== 'manual') chatSortMode.value = 'manual'
+  const hiddenIds = new Set(
+    chats.value
+      .filter((c) => !c.parentId && c.archived && store.UI.showArchivedChats !== true)
+      .map((c) => String(c.id)),
+  )
+  let qi = 0
+  const nextRoots: Chat[] = []
+  for (const c of chats.value) {
+    if (c.parentId) continue
+    if (hiddenIds.has(String(c.id))) { nextRoots.push(c); continue }
+    nextRoots.push(queue[qi++] || c)
+  }
+  while (qi < queue.length) nextRoots.push(queue[qi++])
+  rootChats.value = nextRoots.map((chat) => ({ chat, originalIndex: chats.value.indexOf(chat) }))
+}
+
+/**
+ * vuedraggable 在分组模式下会移动 DOM，但 computed setter 在“分组头 + 条目”混合表里
+ * 可能被 vuedraggable 的本地快照覆盖。这里在拖拽结束后直接按 DOM 顺序写回一次，
+ * 保证分组模式下也能真正调整顺序。
+ */
+const onChatListDragEnd = (event?: any) => {
+  void nextTick(() => {
+    // 跨工作区拖动：把被拖动的聊天归到目标分组（vuedraggable 只移动 DOM，不改变 workspace）
+    const moved = event?.item as HTMLElement | undefined
+    const chatId = String(moved?.querySelector<HTMLElement>('.chat-item[data-chat-id]')?.dataset.chatId || '')
+    if (chatId && moved) {
+      let node = moved.previousElementSibling as HTMLElement | null
+      let targetWorkspace = ''
+      while (node) {
+        const head = node.classList.contains('chat-group-head')
+          ? node
+          : node.querySelector<HTMLElement>('.chat-group-head')
+        if (head) {
+          targetWorkspace = String(head.dataset.workspace || '')
+          break
+        }
+        node = node.previousElementSibling as HTMLElement | null
+      }
+      const chat = chats.value.find((c) => String(c.id) === chatId)
+      if (chat && targetWorkspace && readChatWorkspace(chat, store.root) !== targetWorkspace) {
+        chat.workspace = targetWorkspace
+        chat.noWorkspace = false
+        saveChats()
+      }
+    }
+    const nodes = Array.from(document.querySelectorAll<HTMLElement>('.chat-list .chat-row-wrap .chat-item[data-chat-id]'))
+    const ids = nodes.map((el) => String(el.dataset.chatId || '')).filter(Boolean)
+    if (ids.length) applyChatIdsOrder(ids)
+  })
+}
 
 const showSidebar = ref(false)  // 聊天列表侧边栏：初始不显示，由聊天标题左侧的 fa-bars 开关展开
 // 手机模式（细长窗口「高宽比 > 16:9，典型如安卓竖屏」或窗口宽度过窄）：聊天列表与对话区不再并排，
@@ -7465,7 +7667,7 @@ const onBeforeUnloadChatArchive = () => {
 // 自动在右侧栏建对应标签页；面板收起时自动展开并切过去。必须在 currentChat / saveChats
 // 定义之后注册（watch 会立即求值一次 getter）。
 watch(
-  () => [currentChat.value?.id, currentChat.value?.agentTodos, currentChat.value?.agentPlan] as const,
+  () => [currentChat.value?.id, currentChat.value?.agentTodos, currentChat.value?.agentPlan, currentChat.value?.agentGoal, currentChat.value?.pendingPlanReview] as const,
   () => {
     ensureAgentDockTab('todos')
     ensureAgentDockTab('plan')
@@ -12281,15 +12483,109 @@ const clearAgentTodos = () => {
   saveChats()
 }
 
+const planReviewFeedback = ref('')
+watch(
+  () => currentChat.value?.pendingPlanReview?.reviewId,
+  () => { planReviewFeedback.value = '' },
+)
+
+const answerPlanReview = async (verdict: 'approve' | 'keep' | 'dismiss') => {
+  const chat = currentChat.value
+  const review = chat?.pendingPlanReview
+  if (!chat || !review) return
+  const sessionId = String(review.sessionId || chat.agentSessionId || '')
+  const feedback = planReviewFeedback.value.trim()
+  try {
+    await agentBridge.answer(
+      sessionId,
+      review.reviewId,
+      verdict,
+      verdict === 'keep' && feedback ? [{ id: 'feedback', selected: [], custom: feedback }] : undefined,
+    )
+  } catch (e: any) {
+    // 会话已结束：把裁决留给下一轮（与旧弹窗的补记语义一致），而不是把用户卡在评审上
+    chat.planDecision = { verdict, feedback: feedback || undefined, plan: review.plan }
+  }
+  if (chat.pendingPlanReview?.reviewId === review.reviewId) chat.pendingPlanReview = null
+  planReviewFeedback.value = ''
+  saveChats()
+}
+
+const togglePlanMode = async () => {
+  const chat = currentChat.value
+  if (!chat) return
+  const sessionId = String(chat.agentSessionId || '')
+  if (!sessionId) {
+    ElMessage.warning(store.locales == 'zh' ? '当前会话还没有智能体会话' : 'No agent session is active')
+    return
+  }
+  try {
+    const enabled = await agentBridge.setPlanMode(sessionId, !chat.agentPlanMode)
+    chat.agentPlanMode = enabled
+    saveChats()
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  }
+}
+
+const setGoalState = async (status: 'active' | 'paused' | 'completed') => {
+  const chat = currentChat.value
+  if (!chat) return
+  const goal = chat.agentGoal
+  const sessionId = String(chat.agentSessionId || '')
+  if (!sessionId) {
+    ElMessage.warning(store.locales == 'zh' ? '当前会话没有可更新的智能体目标' : 'No agent goal session is active')
+    return
+  }
+  try {
+    const patch: Record<string, unknown> = { status }
+    if (status === 'active' && goal && goal.rounds >= goal.maxRounds) {
+      patch.maxRounds = Math.min(50, goal.rounds + 1)
+    }
+    const next = await agentBridge.setGoal(sessionId, patch)
+    chat.agentGoal = next
+    saveChats()
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  }
+}
+
+const setGoalMaxRounds = async (delta: number) => {
+  const chat = currentChat.value
+  const goal = chat?.agentGoal
+  if (!chat || !goal) return
+  const sessionId = String(chat.agentSessionId || '')
+  if (!sessionId) return
+  const maxRounds = Math.max(1, Math.min(50, goal.maxRounds + delta))
+  if (maxRounds === goal.maxRounds) return
+  try {
+    const next = await agentBridge.setGoal(sessionId, { maxRounds })
+    chat.agentGoal = next
+    saveChats()
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  }
+}
+
+const clearGoal = async () => {
+  const chat = currentChat.value
+  if (!chat) return
+  const sessionId = String(chat.agentSessionId || '')
+  if (sessionId) {
+    try { await agentBridge.setGoal(sessionId, null) } catch (e) { /* 会话可能已释放 */ }
+  }
+  chat.agentGoal = null
+  saveChats()
+}
+
 /**
  * 聊天列表时间显示：刚刚 / X分钟前 / 今天HH:mm / 今年M月D日 / 往年YYYY年M月D日。
  * 显示口径与排序口径一致 —— 按创建时间排序时显示创建时间，其余（默认 / 自定义顺序）显示最后生成时间，
  * 否则按「最后生成时间」排好的列表里时间看起来是乱的。
  */
 const getChatTimeText = (chat: Chat): string => {
-  const t = chatSortMode.value === 'created'
-    ? (chat.createdAt || Date.now())
-    : (chatLastGeneratedAt(chat) || Date.now())
+  // 列表始终显示「最近更新」时间；手动排序只改变位置，不改变时间含义
+  const t = chatLastGeneratedAt(chat) || chat.createdAt || Date.now()
   const now = Date.now()
   const diff = now - t
   if (diff < 60 * 1000) {
@@ -14624,6 +14920,47 @@ select {
 }
 .dock-todos-panel .agent-todos-header { flex-shrink: 0; }
 .dock-todos-panel .agent-todos-list { flex: 1; min-height: 0; overflow-y: auto; }
+.dock-plan-mode {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  margin: 8px 8px 0; padding: 6px 8px; border: 1px solid var(--borderColor); border-radius: 6px;
+  font-size: 11px; background: var(--menuColor);
+}
+.dock-plan-mode.active { border-color: #e6a23c; background: color-mix(in srgb, #e6a23c 8%, transparent); }
+.dock-plan-mode-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
+.dock-plan-mode-main > i { color: var(--fontActiveColor); }
+.dock-plan-mode.active .dock-plan-mode-main > i { color: #e6a23c; }
+.dock-goal-card {
+  flex: 0 0 auto; margin: 8px 8px 0; padding: 8px 10px;
+  border: 1px solid var(--borderColor); border-radius: 6px;
+  background: color-mix(in srgb, var(--fontActiveColor) 6%, transparent);
+}
+.dock-goal-head { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.dock-goal-head > i { color: var(--fontActiveColor); }
+.dock-goal-label { font-weight: 600; }
+.dock-goal-status { font-size: 10px; padding: 1px 5px; border-radius: 8px; background: var(--borderColor); }
+.dock-goal-status.is-active { color: #16a085; }
+.dock-goal-status.is-paused { color: #e6a23c; }
+.dock-goal-status.is-completed { color: #67c23a; }
+.dock-goal-rounds { margin-left: auto; font-size: 10px; opacity: .75; display: inline-flex; align-items: center; gap: 3px; }
+.dock-goal-step { width: 16px; height: 16px; padding: 0; border: 1px solid var(--borderColor); border-radius: 3px; background: var(--menuColor); color: var(--fontColor); font-size: 10px; line-height: 1; cursor: pointer; }
+.dock-goal-text { margin-top: 6px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.dock-goal-actions { display: flex; gap: 6px; margin-top: 7px; justify-content: flex-end; }
+.dock-goal-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; padding: 2px 7px; border: 1px solid var(--borderColor); border-radius: 4px; background: var(--menuColor); color: var(--fontColor); cursor: pointer; }
+.dock-plan-review {
+  flex: 0 0 auto; margin: 8px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--fontActiveColor) 45%, var(--borderColor));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fontActiveColor) 5%, transparent);
+}
+.dock-plan-review-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.dock-plan-review-title > i { color: var(--fontActiveColor); }
+.dock-plan-review-hint { margin-top: 4px; font-size: 10px; opacity: .6; line-height: 1.5; }
+.dock-plan-review-input {
+  width: 100%; box-sizing: border-box; margin-top: 6px; padding: 5px 7px;
+  font-size: 11px; line-height: 1.5; resize: vertical; color: var(--fontColor);
+  background: var(--backgroundColor); border: 1px solid var(--borderColor); border-radius: 4px; outline: none;
+}
+.dock-plan-review-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
 .dock-plan-md {
   flex: 1; min-height: 0; overflow-y: auto;
   padding: 8px 10px; font-size: 12px; line-height: 1.65;

@@ -48,7 +48,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     labelZh: '对话与计划',
     labelEn: 'Conversation & Plan',
     icon: 'fa-comments',
-    tools: ['ask_user', 'update_plan', 'exit_plan_mode', 'update_todo', 'report_run'],
+    tools: ['ask_user', 'update_plan', 'enter_plan_mode', 'exit_plan_mode', 'create_goal', 'update_goal', 'update_todo', 'report_run', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'],
   },
   {
     id: 'web',
@@ -76,7 +76,15 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     labelZh: '子代理',
     labelEn: 'Subagents',
     icon: 'fa-sitemap',
-    tools: ['run_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'],
+    tools: ['run_subagent', 'resume_subagent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'],
+  },
+  {
+    id: 'team',
+    labelZh: 'Agent Teams',
+    labelEn: 'Agent Teams',
+    icon: 'fa-users',
+    tools: ['send_message', 'post_artifact', 'team_spawn', 'team_shutdown', 'team_delete', 'team_task_create', 'team_task_list', 'team_task_update', 'team_task_claim', 'team_task_delete'],
+    defaultCollapsed: true,
   },
   {
     id: 'browser',

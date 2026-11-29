@@ -198,6 +198,8 @@ class RendererAgent {
       turn: this.turnCount,
       step: this.stepInTurn,
       plan: this.plan,
+      planMode: false,
+      goal: null,
       todos: this.todos,
       lastError: this.lastError,
       lastAssistantContent: this.lastAssistantContent,

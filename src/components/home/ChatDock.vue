@@ -158,6 +158,7 @@
           <slot v-else-if="tab.kind === 'plan'" name="plan" />
           <slot v-else-if="tab.kind === 'trajectory'" name="trajectory" />
           <slot v-else-if="tab.kind === 'recall'" name="recall" />
+          <slot v-else-if="tab.kind === 'subagents'" name="subagents" />
           <ChatDockJobs v-else-if="tab.kind === 'jobs'" :active="tab.id === activeTabId" />
           <ChatDockFiles
             v-else-if="tab.kind === 'files'"
@@ -290,10 +291,11 @@ function kindIcon(kind: ChatDockTabKind): string {
   if (kind === 'browser') return 'fa-globe'
   if (kind === 'branch') return 'fa-sitemap'
   if (kind === 'todos') return 'fa-check-square-o'
-  if (kind === 'plan') return 'fa-tasks'
+  if (kind === 'plan') return 'fa-bullseye'
   if (kind === 'trajectory') return 'fa-history'
   if (kind === 'jobs') return 'fa-tasks'
   if (kind === 'recall') return 'fa-book'
+  if (kind === 'subagents') return 'fa-sitemap'
   if (kind === 'new') return 'fa-plus'
   if (kind === 'file') return 'fa-file-text-o'
   return 'fa-folder-open-o'
@@ -303,10 +305,11 @@ function kindLabel(kind: ChatDockTabKind): string {
   if (kind === 'browser') return props.zh ? '浏览器' : 'Browser'
   if (kind === 'branch') return props.zh ? '分支' : 'Branch'
   if (kind === 'todos') return props.zh ? '待办清单' : 'Todos'
-  if (kind === 'plan') return props.zh ? '计划' : 'Plan'
+  if (kind === 'plan') return props.zh ? '目标与计划' : 'Goal & Plan'
   if (kind === 'trajectory') return props.zh ? '会话轨迹' : 'Trajectory'
   if (kind === 'jobs') return props.zh ? '后台任务' : 'Jobs'
   if (kind === 'recall') return props.zh ? '知识召回' : 'Recall'
+  if (kind === 'subagents') return props.zh ? '子智能体' : 'Subagents'
   if (kind === 'new') return props.zh ? '新标签页' : 'New tab'
   return props.zh ? '工作区' : 'Workspace'
 }
@@ -334,8 +337,8 @@ function kindHint(kind: ChatDockTabKind): string {
   }
   if (kind === 'plan') {
     return props.zh
-      ? '计划：智能体用 update_plan 维护的执行计划（已有计划标签时不会再出现这个选项）'
-      : 'Plan: the plan maintained by the agent via update_plan (hidden once a Plan tab exists)'
+      ? '目标与计划：会话目标（GoalBar）和智能体用 update_plan 维护的执行计划'
+      : 'Goal & Plan: the session goal bar and the execution plan maintained by update_plan'
   }
   if (kind === 'trajectory') {
     return props.zh
@@ -351,6 +354,11 @@ function kindHint(kind: ChatDockTabKind): string {
     return props.zh
       ? '知识召回：按对话轮次查看每一轮实际召回的知识片段、相似度与正文'
       : 'Recall: inspect the chunks retrieved for each conversation turn, with scores and content'
+  }
+  if (kind === 'subagents') {
+    return props.zh
+      ? '子智能体：查看本轮父会话派生的子智能体树、运行状态与最近产出，可继续追问或关闭'
+      : 'Subagents: inspect the child-agent tree, status and latest output; continue or close a child'
   }
   return props.zh
     ? '工作区：浏览当前工作区的文件树，可打开文件或把路径插入输入框（要打开某个具体文件请用旁边的「文件」按钮）'
@@ -379,7 +387,7 @@ const availableKinds = computed(() => DOCK_TAB_KINDS.filter((k) => {
 }))
 /** 类型分组：常用工具 vs 唯一面板（分支 / 待办 / 计划 / 轨迹 / 后台任务） */
 const primaryKinds = computed(() => availableKinds.value.filter(k => k === 'files' || k === 'terminal' || k === 'browser'))
-const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall'))
+const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents'))
 /** 空面板（没有标签时）直接建标签；空白新标签页则把当前页转成目标类型 */
 function chooseKind(kind: ChatDockTabKind) {
   const active = props.tabs.find((t) => t.id === props.activeTabId)

@@ -14,7 +14,7 @@
    * 注意：**报错 / 缺配置不走这里**（统一由 globalVoice 用 ElMessage 弹出）——
    * 这个浮层只表示「正在录音 / 正在识别 / 刚写完」，不用红色去显示错误。
    */
-  import { computed, reactive } from 'vue'
+  import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
   import { usestore } from '@/store'
   import { startVoice, stopVoice, voiceOverlayVisible, voiceState } from '@/services/asr/globalVoice'
 
@@ -27,6 +27,15 @@
 
   const store = usestore()
   const zh = computed(() => store.locales === 'zh')
+
+  /** 设置页可调的悬浮框宽度（px；160~600） */
+  const floatWidth = computed(() => {
+    // 主窗口读 store；系统悬浮窗读镜像 voiceState（设置变更会通过状态通道立即同步）
+    const n = Number(voiceState.floatWidth ?? store.AIconfig?.asr?.floatWidth)
+    return Number.isFinite(n) ? Math.max(160, Math.min(600, Math.round(n))) : 270
+  })
+  const overlayStyle = computed(() => ({ maxWidth: `min(${floatWidth.value}px, calc(100vw - 32px))` }))
+  const pillStyle = computed(() => ({ width: `min(${floatWidth.value}px, calc(100vw - 32px))` }))
 
   /**
    * 常驻悬浮麦克风：热键在任何机器上都不一定百分百进到窗口（系统级快捷键与窗口按键两条路径
@@ -147,6 +156,35 @@
     } catch { /* 写盘失败不影响本次隐藏 */ }
   }
 
+  /**
+   * 方块波形：每 50ms 把当前电平推入历史，最新在右侧、旧值向左移动。
+   * 每个采样点画成一个方块，高度 = 该时刻的录音电平。
+   */
+  const BAR_COUNT = 64
+  const waveLevels = ref<number[]>(Array(BAR_COUNT).fill(0))
+  let waveTimer: ReturnType<typeof setInterval> | null = null
+  const startWave = () => {
+    if (waveTimer) return
+    waveLevels.value = Array(BAR_COUNT).fill(0)
+    waveTimer = setInterval(() => {
+      const level = Math.max(0, Math.min(1, Number(voiceState.level) || 0))
+      waveLevels.value = [...waveLevels.value.slice(1), level]
+    }, 50)
+  }
+  const stopWave = () => {
+    if (waveTimer) { clearInterval(waveTimer); waveTimer = null }
+  }
+  watch(() => voiceState.phase, (phase) => {
+    if (phase === 'listening') startWave()
+    else stopWave()
+  }, { immediate: true })
+  onBeforeUnmount(stopWave)
+
+  const barHeight = (i: number): number => {
+    const level = Math.max(0, Math.min(1, Number(waveLevels.value[i] ?? 0)))
+    return 2.5 + level * 13.5
+  }
+
   /** 阶段文案：应用内和系统悬浮窗使用同一套最短状态 */
   const title = computed(() => {
     if (voiceState.phase === 'starting') return zh.value ? '正在启动…' : 'Starting…'
@@ -242,10 +280,11 @@
       <span class="voice-fab-close" :title="zh ? '不再显示悬浮麦克风（可在设置 → 语音 → 输入 里重新打开）' : 'Hide the floating mic (re-enable under Settings → Voice → ASR)'" @pointerdown.prevent.stop @click.stop="hideFloatingMic">×</span>
     </button>
 
-    <div v-if="panelVisible" class="voice-overlay" :class="[`phase-${voiceState.phase}`, { 'voice-overlay-system': props.system }]">
+    <div v-if="panelVisible" class="voice-overlay" :style="overlayStyle" :class="[`phase-${voiceState.phase}`, { 'voice-overlay-system': props.system }]">
       <div
         class="voice-pill"
-        :class="{ 'voice-pill-tappable': canFinish }"
+        :style="pillStyle"
+        :class="{ 'voice-pill-tappable': canFinish, 'voice-pill-compact': !voiceState.partial, 'voice-pill-processing': voiceState.phase === 'processing' }"
         :role="canFinish ? 'button' : undefined"
         :title="canFinish ? finishHint : undefined"
         :aria-label="canFinish ? finishHint : undefined"
@@ -254,26 +293,17 @@
         @pointercancel="onPillPointerCancel"
         @click="onPillClick"
       >
-        <!-- 左侧只放一个动画：录音=跳动波形；启动/识别=转圈。不再同时出现麦克风脉冲。 -->
-        <span class="voice-icon">
-          <span v-if="voiceState.phase === 'listening'" class="voice-wave">
-            <span v-for="i in 5" :key="i" class="voice-wave-dot" :style="{ animationDelay: (i * 0.12) + 's' }"></span>
-          </span>
-          <span v-else class="voice-spin"></span>
-        </span>
-
-        <div class="voice-body">
-          <div class="voice-title">
-            <span class="voice-title-text">{{ title }}</span>
-          </div>
+        <!-- 流式文字在上，方块波形在下；识别时波形冻结、面板发光 -->
+        <div class="voice-stream">
           <div v-if="voiceState.partial" class="voice-partial">{{ voiceState.partial }}</div>
+          <span v-if="voiceState.phase === 'listening' || voiceState.phase === 'processing'" class="voice-wave" :class="{ 'voice-wave-frozen': voiceState.phase === 'processing' }">
+            <span v-for="i in BAR_COUNT" :key="i" class="voice-wave-dot" :style="{ height: barHeight(i - 1) + 'px' }"></span>
+          </span>
+          <span v-else class="voice-icon">
+            <span class="voice-spin"></span>
+          </span>
         </div>
 
-        <!-- 触屏没有悬浮提示可以看：把「点这里结束」做成常驻的小按钮，手指一看就知道能按 -->
-        <span v-if="canFinish" class="voice-finish" aria-hidden="true">
-          <span class="voice-finish-square"></span>
-          <span class="voice-finish-text">{{ zh ? '结束' : 'Finish' }}</span>
-        </span>
       </div>
     </div>
   </Teleport>
@@ -345,29 +375,40 @@
     transform: translateX(-50%);
     z-index: 4000;
     pointer-events: none;
-    max-width: min(560px, calc(100vw - 32px));
+    width: auto;
+    max-width: min(270px, calc(100vw - 32px));
   }
 
   /* 系统级听写的独立悬浮窗：组件是 Teleport 到 body 的，父容器的 deep 样式管不到，
      所以在组件自己身上把面板压到窗口底部（窗口只有 180px 高）。 */
   .voice-overlay.voice-overlay-system {
-    bottom: 12px;
+    /* 给外发光留出窗口内空间；贴底会把阴影裁掉，看起来像被框住 */
+    bottom: 40px;
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+  }
+  .voice-overlay-system .voice-pill {
+    min-width: 0;
   }
 
   /* 应用内与系统共用同一个小面板：固定 64px 高，只显示「左侧动画 + 状态 + 一行实时文字」。
      文字变长时不会再把面板撑高。 */
   .voice-pill {
     pointer-events: auto;
+    position: relative;
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
+    width: min(270px, calc(100vw - 32px));
+    min-width: 0;
     height: 52px;
     box-sizing: border-box;
     padding: 6px 10px;
     border-radius: 9px;
     background-color: var(--menuColor, #2b2b2b);
-    border: 1px solid var(--fontActiveColor, #4c9aff);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    border: 1px solid color-mix(in srgb, var(--fontActiveColor, #4c9aff) 24%, var(--borderColor, #555));
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), 0 0 14px color-mix(in srgb, var(--fontActiveColor, #4c9aff) 16%, transparent);
     color: var(--fontColor, #eee);
     overflow: hidden;
     animation: voice-in 0.16s ease-out;
@@ -383,10 +424,27 @@
     border-color: var(--fontColor, #eee);
     filter: brightness(1.12);
   }
+  /* 识别阶段：不显示旋转图标，整个面板呼吸发光；波形保持最后一帧 */
+  .voice-pill-processing {
+    border-color: color-mix(in srgb, var(--fontActiveColor, #4c9aff) 38%, var(--borderColor, #555));
+    animation: voice-glow 1.8s ease-in-out infinite;
+  }
+  .voice-wave-frozen .voice-wave-dot { transition: none; }
+  @keyframes voice-glow {
+    0%, 100% {
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), 0 0 10px color-mix(in srgb, var(--fontActiveColor, #4c9aff) 20%, transparent);
+    }
+    50% {
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.24), 0 0 26px color-mix(in srgb, var(--fontActiveColor, #4c9aff) 52%, transparent);
+    }
+  }
 
   /* 右侧常驻的「结束」小按钮：给触屏一个看得见、按得到的收尾入口 */
   .voice-finish {
-    flex: 0 0 auto;
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -463,28 +521,49 @@
     text-overflow: ellipsis;
   }
   .voice-wave {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     justify-content: center;
-    gap: 2px;
-    height: 14px;
-    width: 22px;
+    gap: 1px;
+    height: 16px;
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    overflow: hidden;
   }
   .voice-wave-dot {
     display: inline-block;
-    width: 2.5px;
-    height: 3px;
-    border-radius: 2px;
+    width: auto;
+    min-width: 1px;
+    min-height: 2px;
+    border-radius: 1px;
     background: var(--fontActiveColor, #4c9aff);
-    animation: voice-dot 0.6s ease-in-out infinite alternate;
+    transition: height 50ms linear;
+    will-change: height;
+    flex: 1 1 0;
   }
-  @keyframes voice-dot {
-    0% { height: 3px; }
-    50% { height: 12px; }
-    100% { height: 3px; }
+  .voice-pill-compact {
+    height: 40px;
+    padding: 6px 10px;
+    gap: 4px;
   }
+  .voice-pill-compact .voice-finish {
+    height: 24px;
+    padding: 0 7px;
+  }
+  .voice-stream {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+  }
+  .voice-stream .voice-wave { flex: 0 0 16px; width: 100%; }
   .voice-partial {
-    margin-top: 1px;
+    margin-top: 0;
+    max-width: 100%;
     font-size: 11.5px;
     line-height: 1.3;
     opacity: 0.95;
@@ -492,5 +571,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     max-height: 1.3em;
+    text-align: center;
   }
 </style>

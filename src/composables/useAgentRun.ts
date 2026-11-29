@@ -25,9 +25,9 @@ import { modelSupportsVision } from '@/shared/visionSupport'
 // ask_user 结构化问答：弹窗排队在 store/askUser（渲染由全局 AskUserHost 承担）
 import { requestUserAnswers, questionsOf, dismissAsk } from '@/store/askUser'
 // exit_plan_mode 计划评审：弹窗排队在 store/planReview（渲染由全局 PlanReviewHost 承担）
-import { requestPlanReview, dismissPlanReview, hasPlanReview } from '@/store/planReview'
+import { dismissPlanReview } from '@/store/planReview'
 // 会话视图 → 消息投影（与集群模式共用同一实现，保证工具调用/思考/来源样式一致）
-import { projectStepsToUnits, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanReview } from '@/lib/agent/projection'
+import { projectStepsToUnits, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview } from '@/lib/agent/projection'
 import { estimateAgentSeedTokens, resolveLimitFor, getTokenScale, rememberTokenScale, tokenScaleKey } from '@/lib/contextUsage'
 import {
   buildSkillAgentOptions,
@@ -296,7 +296,9 @@ export function useAgentRun(deps: AgentRunDeps) {
           .finally(() => { if (openAskId === q.askId) openAskId = null })
       }
       projectTodos(chatRef ?? getCurrentChat(), v)
-      projectPlan(chatRef ?? getCurrentChat(), v)      // 服务端联网搜索（deepseek-responses）→ 消费 searchEvents 事件队列（按返回时间推进 UI）：
+      projectPlan(chatRef ?? getCurrentChat(), v)
+      projectPlanMode(chatRef ?? getCurrentChat(), v)
+      projectGoal(chatRef ?? getCurrentChat(), v)      // 服务端联网搜索（deepseek-responses）→ 消费 searchEvents 事件队列（按返回时间推进 UI）：
       // reasoning 更新思考段，search/open/done 封口思考段并插入搜索/访问/结果单元，严格交错
       // （事件队列独立于 searchStatus：搜索前的推理事件也在此消费）
       if (v.searchEvents && v.searchEvents.length > consumedSearchEvents) {
@@ -443,16 +445,11 @@ export function useAgentRun(deps: AgentRunDeps) {
       // exit_plan_mode 计划评审：弹窗等用户裁决（Approve / 继续完善 / 关闭），
       // 裁决经同一条 agent:answer 通道回传（message = 裁决，answers[0].custom = 反馈）。
       projectPlanReview(chatRef ?? getCurrentChat(), v)
+      // exit_plan_mode 的评审不再弹全局模态框：计划与裁决都放在右侧栏「目标与计划」，
+      // 由 home.vue 的 plan 标签页直接调用 agentBridge.answer 回传。
       if (v.pendingPlanReview && !handledReviews.has(v.pendingPlanReview.reviewId)) {
         handledReviews.add(v.pendingPlanReview.reviewId)
-        const r = v.pendingPlanReview
-        const who = assistantMsg.model ? '' : (store.locales == 'zh' ? '智能体' : 'Agent')
-        openReviewId = r.reviewId
-        requestPlanReview({ reviewId: r.reviewId, source: who, plan: r.plan })
-          .then(({ verdict, feedback }) =>
-            agentBridge.answer(viewId, r.reviewId, verdict, feedback ? [{ id: 'feedback', selected: [], custom: feedback }] : undefined))
-          .catch(() => { /* 评审已失效（turn 被中止 / 别处已裁决） */ })
-          .finally(() => { if (openReviewId === r.reviewId) openReviewId = null })
+        openReviewId = v.pendingPlanReview.reviewId
       }
       if (openReviewId && !v.pendingPlanReview) {
         dismissPlanReview(openReviewId)
@@ -541,7 +538,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     const chat = getCurrentChat() as any
     const pending = chat?.pendingPlanReview
     if (!pending?.reviewId || !pending.sessionId) return
-    if (restoredReviewIds.has(pending.reviewId) || hasPlanReview(pending.reviewId)) return
+    if (restoredReviewIds.has(pending.reviewId)) return
     restoredReviewIds.add(pending.reviewId)
     // 先与会话事实对账（日志折叠的待评审才是权威）：已裁决过就把存档标记清掉，不再打扰用户
     try {
@@ -554,24 +551,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     } catch {
       // 会话日志不可用（已清理 / 非桌面端）：退回聊天存档，照常问
     }
-    const who = store.locales == 'zh' ? '智能体' : 'Agent'
-    requestPlanReview({ reviewId: pending.reviewId, source: who, plan: pending.plan })
-      .then(async ({ verdict, feedback }) => {
-        const answers = feedback ? [{ id: 'feedback', selected: [], custom: feedback }] : undefined
-        const live = agentBridge.get(pending.sessionId)
-        const sessionAlive = !!live && live.status !== 'disposed'
-        try {
-          await agentBridge.answer(pending.sessionId, pending.reviewId, verdict, answers)
-        } catch {
-          // 会话已不在（补记也失败）：不影响把决策留给下一轮
-        }
-        if (!sessionAlive) {
-          chat.planDecision = { verdict, feedback: feedback || undefined, plan: pending.plan }
-        }
-        if (chat.pendingPlanReview?.reviewId === pending.reviewId) chat.pendingPlanReview = null
-        saveChats?.()
-      })
-      .catch(() => { /* 界面被别处收起：保留存档，下次再问 */ })
+    // 不再弹全局模态框：保留 chat.pendingPlanReview，由右侧栏「目标与计划」展示并裁决。
   }
 
   /**
@@ -717,6 +697,8 @@ export function useAgentRun(deps: AgentRunDeps) {
     chat.agentSessionId = null
     chat.agentSessionSignature = null
     chat.agentPlan = null
+    chat.agentPlanMode = false
+    chat.agentGoal = null
     chat.agentTodos = []
     chat.agentLastTool = null
     chat.pendingPlanReview = null
@@ -1177,6 +1159,8 @@ export function useAgentRun(deps: AgentRunDeps) {
    */
   const planTodoSeed = (chat: Chat) => ({
     ...(typeof chat.agentPlan === 'string' && chat.agentPlan.trim() ? { seedPlan: chat.agentPlan } : {}),
+    ...(chat.agentPlanMode ? { seedPlanMode: true } : {}),
+    ...(chat.agentGoal ? { seedGoal: chat.agentGoal } : {}),
     ...(Array.isArray(chat.agentTodos) && chat.agentTodos.length ? { seedTodos: chat.agentTodos } : {}),
     // 进程结束后用户补答的那条评审裁决：交给新会话（写成一条已记录的 user 消息）
     ...(chat.planDecision ? { seedPlanDecision: chat.planDecision } : {}),

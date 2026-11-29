@@ -24,18 +24,29 @@
       <i class="fa fa-search"></i>
       <input v-model="keyword" :placeholder="zh ? '搜索插件…' : 'Search plugins…'" @keydown.esc="keyword = ''" />
       <i v-if="keyword" class="fa fa-times-circle" @click="keyword = ''"></i>
+      <select
+        v-if="categoryOptions.length > 1"
+        v-model="category"
+        class="plg-category-select"
+        :title="zh ? '按分类筛选插件' : 'Filter plugins by category'"
+      >
+        <option value="">{{ zh ? '全部分类' : 'All categories' }}</option>
+        <option v-for="c in categoryOptions" :key="c" :value="c">{{ categoryLabel(c) }}</option>
+      </select>
       <i class="fa fa-cogs plg-settings" :title="zh ? '插件管理设置' : 'Plugin settings'" @click="$emit('settings')"></i>
     </div>
 
     <div v-if="!filteredEntries.length" class="plg-empty">
       <i class="fa fa-puzzle-piece plg-empty-icon"></i>
-      <div class="plg-empty-title">{{ keyword ? (zh ? '没有匹配的插件' : 'No matching plugin') : (zh ? '没有启用中的插件面板' : 'No enabled plugin panel') }}</div>
+      <div class="plg-empty-title">{{ keyword || category ? (zh ? '没有匹配的插件' : 'No matching plugin') : (showDisabled ? (zh ? '没有未启用的插件' : 'No disabled plugins') : (zh ? '没有启用中的插件面板' : 'No enabled plugin panel')) }}</div>
       <div class="plg-empty-text">
-        {{ keyword
-          ? (zh ? '换个关键词试试。' : 'Try another keyword.')
-          : (zh
-            ? '插件启用后，它的主面板会出现在这里。可前往「设置 → 插件 → 管理」启用插件。'
-            : 'Once a plugin is enabled, its main panel shows up here. Enable plugins under Settings → Plugins → Manage.') }}
+        {{ keyword || category
+          ? (zh ? '换个关键词或分类试试。' : 'Try another keyword or category.')
+          : (showDisabled
+            ? (zh ? '所有插件都已启用。' : 'All plugins are enabled.')
+            : (zh
+              ? '插件启用后，它的主面板会出现在这里。可前往「设置 → 插件 → 管理」启用插件。'
+              : 'Once a plugin is enabled, its main panel shows up here. Enable plugins under Settings → Plugins → Manage.')) }}
       </div>
     </div>
 
@@ -45,15 +56,16 @@
         v-for="e in filteredEntries"
         :key="e.key"
         class="plg-card"
-        :class="{ active: e.key === highlight }"
-        :title="e.description ? `${e.title} — ${e.description}` : e.title"
-        @click="$emit('select', e.key)"
+        :class="{ active: e.key === highlight, disabled: e.disabled }"
+        :title="e.disabled ? (zh ? `点击启用 ${e.title}` : `Click to enable ${e.title}`) : (e.description ? `${e.title} — ${e.description}` : e.title)"
+        @click="onCardClick(e)"
       >
         <!-- 第一行：图标 + 标题 + 「在新窗口打开」按钮（按钮只避开卡片点击，标题点击行为不变） -->
         <div class="plg-card-head">
           <div class="plg-card-icon"><i :class="e.icon"></i></div>
           <div class="plg-card-title">{{ e.title }}</div>
           <button
+            v-if="!e.disabled"
             class="plg-card-open"
             type="button"
             :title="zh ? '在新窗口打开' : 'Open in new window'"
@@ -71,19 +83,18 @@
     <!-- 底部状态栏：与知识库 knowRAG 的 prep-status-panel 同款（menuColor 底 + 上边框 + 小字号） -->
     <div class="plg-status">
       <span class="plg-status-item">
-        <i class="fa fa-puzzle-piece"></i>
-        {{ zh ? `共 ${totalCount} 个插件` : `${totalCount} plugins` }}
+        {{ zh ? `${totalCount} 个插件 · ${enabledCount} 已启用` : `${totalCount} plugins · ${enabledCount} enabled` }}
       </span>
-      <span class="plg-status-sep"></span>
-      <span class="plg-status-item on">
-        <i class="fa fa-check-circle"></i>
-        {{ zh ? `已启用 ${enabledCount} 个` : `${enabledCount} enabled` }}
-      </span>
-      <span v-if="disabledCount > 0" class="plg-status-item">
-        <i class="fa fa-pause-circle"></i>
-        {{ zh ? `未启用 ${disabledCount} 个` : `${disabledCount} disabled` }}
-      </span>
-      <span class="plg-status-hint">{{ zh ? '点击卡片在子窗口打开' : 'Click a card to open it in a window' }}</span>
+      <button
+        v-if="disabledPlugins.length || showDisabled"
+        class="plg-status-toggle"
+        :class="{ on: showDisabled }"
+        type="button"
+        :title="showDisabled ? (zh ? '返回已启用的插件面板' : 'Back to enabled plugin panels') : (zh ? '显示未启用的插件，点击卡片即可启用' : 'Show disabled plugins; click a card to enable it')"
+        @click="toggleDisabled"
+      >
+        {{ showDisabled ? (zh ? '返回已启用' : 'Enabled only') : (zh ? `未启用 ${disabledPlugins.length}` : `${disabledPlugins.length} disabled`) }}
+      </button>
     </div>
   </div>
 </template>
@@ -93,6 +104,13 @@
  * 入口条目：与 `panel.main` 槽位条目同源（key / 图标 / 标题），另加归属插件的描述。
  * 用独立的普通 `<script>` 导出类型：`<script setup>` 里不允许 export。
  */
+export interface PluginLauncherDisabledPlugin {
+  id: string
+  name: string
+  description?: string
+  category?: string
+}
+
 export interface PluginLauncherEntry {
   key: string
   icon: string
@@ -101,11 +119,15 @@ export interface PluginLauncherEntry {
   pluginName?: string
   /** 所属插件描述（清单里的 description；空串表示没有描述，描述行整行不渲染） */
   description?: string
+  /** 插件所在分类目录（空串 = 未分类 / 根目录） */
+  category?: string
+  /** 启动器里展示的「未启用」卡片：点击走启用而不是打开 */
+  disabled?: boolean
 }
 </script>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -118,26 +140,60 @@ const props = withDefaults(
     totalCount?: number
     /** 已启用的插件数 */
     enabledCount?: number
+    /** 未启用的插件（状态栏「查看未启用」列表） */
+    disabledPlugins?: PluginLauncherDisabledPlugin[]
   }>(),
-  { zh: true, highlight: '', totalCount: 0, enabledCount: 0 },
+  { zh: true, highlight: '', totalCount: 0, enabledCount: 0, disabledPlugins: () => [] },
 )
 
-defineEmits<{
+const emit = defineEmits<{
   (e: 'select', key: string): void
   (e: 'open-window', key: string): void
   (e: 'settings'): void
+  (e: 'enable-plugin', id: string): void
 }>()
 
-/** 未启用 = 总数 - 已启用（负数不出，避免调用方传错时显示成 "-1 个"） */
-const disabledCount = computed(() => Math.max(0, props.totalCount - props.enabledCount))
-
 const keyword = ref('')
-const filteredEntries = computed(() => {
+const category = ref('')
+const showDisabled = ref(false)
+const categoryLabel = (c: string) => c || (props.zh ? '未分类' : 'Uncategorized')
+const categoryOptions = computed(() => {
+  const set = new Set<string>()
+  const list = showDisabled.value ? props.disabledPlugins : props.entries
+  for (const e of list) set.add(String(e.category || ''))
+  return Array.from(set).sort((a, b) => categoryLabel(a).localeCompare(categoryLabel(b), props.zh ? 'zh-Hans-CN' : 'en'))
+})
+const typedDisabledCards = computed<PluginLauncherEntry[]>(() => props.disabledPlugins.map((p) => ({
+  key: p.id,
+  icon: 'fa fa-puzzle-piece',
+  title: p.name,
+  pluginName: p.name,
+  description: p.description || '',
+  category: p.category || '',
+  disabled: true,
+})))
+const matchesFilter = (title: string, pluginName: string, description: string, cat: string) => {
+  if (category.value && cat !== category.value) return false
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return props.entries
-  return props.entries.filter(e =>
-    `${e.title || ''} ${e.pluginName || ''} ${e.description || ''}`.toLowerCase().includes(kw),
-  )
+  if (!kw) return true
+  return `${title} ${pluginName} ${description}`.toLowerCase().includes(kw)
+}
+const filteredEntries = computed(() => {
+  const base = showDisabled.value ? typedDisabledCards.value : props.entries
+  return base.filter((e) => matchesFilter(e.title || '', e.pluginName || '', e.description || '', String(e.category || '')))
+})
+const toggleDisabled = () => {
+  showDisabled.value = !showDisabled.value
+  keyword.value = ''
+  category.value = ''
+}
+const onCardClick = (e: PluginLauncherEntry) => {
+  if (e.disabled) emit('enable-plugin', e.key)
+  else emit('select', e.key)
+}
+// 分类被移除（插件停用 / 卸载）后回到全部分类，避免空白页
+watch(categoryOptions, (opts) => {
+  if (category.value && !opts.includes(category.value)) category.value = ''
 })
 </script>
 
@@ -157,7 +213,7 @@ const filteredEntries = computed(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  margin: 8px 12px 0;
+  margin: 5px;
   height: 30px;
   padding: 0 9px;
   border: 1px solid var(--borderColor);
@@ -177,6 +233,21 @@ const filteredEntries = computed(() => {
   color: var(--fontColor);
   font-size: 12px;
 }
+.plg-search .plg-category-select {
+  flex: 0 1 auto;
+  max-width: 118px;
+  min-width: 74px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-left: 1px solid var(--borderColor);
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fontColor);
+  font-size: 12px;
+  cursor: pointer;
+}
 
 /* 插件卡片网格：按可用宽度自动换列（最小 200px），窗口越宽列越多。
    卡片比原来高（第一行图标+标题，下面三行描述），列宽也相应放大 */
@@ -188,7 +259,7 @@ const filteredEntries = computed(() => {
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   grid-auto-rows: min-content;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 5px;
 }
 .plg-card {
   display: flex;
@@ -208,6 +279,8 @@ const filteredEntries = computed(() => {
   color: var(--fontActiveColor);
   transform: translateY(-1px);
 }
+.plg-card.disabled { opacity: .72; border-style: dashed; }
+.plg-card.disabled:hover { opacity: 1; }
 /* 第一行：图标 + 标题 */
 .plg-card-head {
   display: flex;
@@ -320,6 +393,28 @@ const filteredEntries = computed(() => {
   flex-shrink: 0;
 }
 /* 右侧提示：靠右、更淡，空间不够时可被压缩截断 */
+.plg-status-toggle {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--borderColor);
+  border-radius: 4px;
+  background: var(--backgroundColor);
+  color: var(--fontColor);
+  font-size: 11px;
+  cursor: pointer;
+}
+.plg-status-toggle:hover,
+.plg-status-toggle.on {
+  border-color: var(--fontActiveColor);
+  color: var(--fontActiveColor);
+}
+.plg-status-toggle > i { font-size: 11px; }
+.plg-status-toggle + .plg-status-hint { margin-left: 0; }
 .plg-status-hint {
   margin-left: auto;
   flex-shrink: 1;

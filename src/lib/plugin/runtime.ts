@@ -299,10 +299,19 @@ export function pluginDisplayName(id: string): string {
  */
 export const pluginDescriptions = ref<Record<string, string>>({})
 
+/** 插件 id → 分类目录（插件所在文件夹；空串表示直接放在插件根目录） */
+export const pluginCategories = ref<Record<string, string>>({})
+
 /** 插件描述（没有记录时返回空串，由调用方决定回退文案） */
 export function pluginDescription(id: string): string {
   if (!id) return ''
   return pluginDescriptions.value[id] || ''
+}
+
+/** 插件分类（没有记录 / 直接放在根目录时返回空串） */
+export function pluginCategory(id: string): string {
+  if (!id) return ''
+  return pluginCategories.value[id] || ''
 }
 
 /**
@@ -327,6 +336,19 @@ export const pluginTotalCount = computed(() => Object.keys(pluginStatuses.value)
 export const pluginEnabledCount = computed(
   () => Object.values(pluginStatuses.value).filter((s) => s === 'active').length,
 )
+
+/** 未启用的插件（启动器状态栏的「查看未启用」用；invalid 不列入，无法直接启用） */
+export const pluginDisabledPlugins = computed(() => {
+  return Object.entries(pluginStatuses.value)
+    .filter(([, status]) => status === 'disabled')
+    .map(([id]) => ({
+      id,
+      name: pluginDisplayNames.value[id] || id,
+      description: pluginDescriptions.value[id] || '',
+      category: pluginCategories.value[id] || '',
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+})
 
 // ---------------------------------------------------------------------------
 // 宿主服务：文案 + 快捷键（进程内单例，所有插件共用）
@@ -737,14 +759,17 @@ async function doSync(provided?: PluginSnapshot[] | null): Promise<void> {
   //    底部状态栏还要显示「共 N 个 / 已启用 M 个」；槽位条目的 owner 只有 id）
   const names: Record<string, string> = {}
   const descs: Record<string, string> = {}
+  const categories: Record<string, string> = {}
   const statuses: Record<string, PluginStatus> = {}
   for (const p of plugins) {
     names[p.id] = p.name || p.id
     descs[p.id] = p.description || ''
+    categories[p.id] = String((p as any).folder || '')
     statuses[p.id] = p.status
   }
   pluginDisplayNames.value = names
   pluginDescriptions.value = descs
+  pluginCategories.value = categories
   pluginStatuses.value = statuses
 
   // 1) 插件工具同步（已激活插件的工具 → 智能体可见集）

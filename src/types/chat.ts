@@ -9,6 +9,7 @@ import type { DslDocument } from '@/features/workflow/dsl/types'
 import type { EditDiffPreview } from '@/shared/editDiff'
 import type { PtcRunPreview } from '@/types/tool'
 import type { ChatDockState } from '@/shared/chatDock'
+import type { AgentGoal } from '@/types/agent'
 
 /** 聊天模式（每条聊天独立）
  *  code = 旧「主页 PTC 模式」（已下线，存档载入时迁移为 agent + 内置「PTC 智能体」预设，见 home.vue loadChatsFromStorage） */
@@ -353,6 +354,10 @@ export interface Chat {
    * 使「只记日志、最后一条胜出」的状态在跨进程后依旧延续（见 agentPlanState.ts）。
    */
   agentPlan?: string | null
+  /** 计划模式：只读调查，批准后才解除写文件 / 执行命令限制 */
+  agentPlanMode?: boolean
+  /** 会话级目标（create_goal / update_goal 维护；GoalBar 与自动轮次） */
+  agentGoal?: AgentGoal | null
   /**
    * 待用户裁决的计划评审（exit_plan_mode）——**聊天存档级的恢复源**。
    *

@@ -20,6 +20,7 @@ import * as PDFJS from 'pdfjs-dist/legacy/build/pdf.mjs'
 import xlsx from 'xlsx'
 import { toolRegistry, defineTool } from '@/shared/toolRegistry'
 import type { ToolResult, ToolExecutionContext } from '@/types/tool'
+import type { SubagentCatalogEntry, SubagentCatalogSnapshot } from '@/shared/subagentCatalog'
 import * as chatStore from './chat-store'
 import {
   createTask as createScheduledTask,
@@ -59,7 +60,7 @@ import {
   type WebFetchConfig,
 } from '@/shared/webFetch'
 import { skillService } from './skill-service'
-import { requestQuestions, requestPlanReview, setAgentPlan, setAgentTodos, setAgentRunReport, getAgentTodos, createAgent, getAgent, disposeAgent, awaitAgentTurn, requestRendererTask } from './agent-loop'
+import { requestQuestions, requestPlanReview, setAgentPlan, setAgentTodos, setAgentRunReport, getAgentTodos, setAgentGoal, getAgentGoal, setAgentPlanMode, getAgentPlanMode, notifySubagentChanged, getAgentState, createAgent, getAgent, disposeAgent, awaitAgentTurn, requestRendererTask } from './agent-loop'
 import { globFilesInRoot, searchFilesInRoot, SEARCH_FILES_DESCRIPTION } from './file-search'
 import { saveSpillText } from './tool-spill'
 import { jobRegistry } from './job-registry'
@@ -2122,6 +2123,21 @@ async function askUser(input: any, ctx: ToolExecutionContext): Promise<ToolResul
  * - **继续完善** → 返回**失败**并把用户反馈带回（模型据此修订后重新提交）；
  * - **关闭评审** → 返回**失败**并说明用户接手（模型不要擅自继续推进）。
  */
+async function enterPlanMode(_input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  if (!ctx.agentId) return { ok: false, error: 'enter_plan_mode 只能在 agent 会话内使用' }
+  if (getAgentPlanMode(ctx.agentId)) {
+    return { ok: true, value: { enabled: true, message: '已处于计划模式：当前只能只读调查和写计划。' } }
+  }
+  setAgentPlanMode(ctx.agentId, true)
+  return {
+    ok: true,
+    value: {
+      enabled: true,
+      message: '已进入计划模式：写文件 / 执行命令 / PTC / 导出均被禁止。请先只读调查，用 update_plan 写出计划，再调用 exit_plan_mode 请求用户批准。',
+    },
+  }
+}
+
 async function exitPlanMode(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   if (!ctx.agentId) return { ok: false, error: 'exit_plan_mode 只能在 agent 会话内使用' }
   const raw = input?.plan
@@ -2138,7 +2154,10 @@ async function exitPlanMode(input: any, ctx: ToolExecutionContext): Promise<Tool
   try {
     const outcome = await requestPlanReview(ctx.agentId, plan)
     const verdict = planReviewMessage(outcome)
-    if (verdict.ok) return { ok: true, value: { approved: true, plan, message: verdict.text } }
+    if (verdict.ok) {
+      setAgentPlanMode(ctx.agentId, false)
+      return { ok: true, value: { approved: true, plan, message: verdict.text } }
+    }
     return { ok: false, error: verdict.text }
   } catch (e: any) {
     return { ok: false, error: `计划评审未完成：${e?.message || '已取消'}` }
@@ -2192,6 +2211,50 @@ async function updatePlan(input: any, ctx: ToolExecutionContext): Promise<ToolRe
  * 参照 DSH `todo_write` 的工具逻辑：整表替换 + 写入前强校验 + 单活跃项 + 返回计数。
  * 校验失败一律 fail-loud（返回 ok:false 让模型重写），避免脏数据进 UI / 存档。
  */
+async function createGoal(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  if (!ctx.agentId) return { ok: false, error: 'create_goal 只能在 agent 会话内使用' }
+  const text = String(input?.goal ?? input?.text ?? '').trim()
+  if (!text) return { ok: false, error: 'goal 参数必填：用一句话写清可验收的完成状态' }
+  if (text.length > 2000) return { ok: false, error: 'goal 过长（上限 2000 字符）：请写成可验收的一句话目标' }
+  const goal = setAgentGoal(ctx.agentId, { text, status: 'active', rounds: 0, maxRounds: Number(input?.max_rounds ?? input?.maxRounds) || 8 })
+  if (!goal) return { ok: false, error: '创建目标失败' }
+  return {
+    ok: true,
+    value: {
+      goal,
+      message: `已创建目标（最多 ${goal.maxRounds} 轮自动推进）。本轮完成后若目标仍未完成，会自动开始下一轮；完成或确实无法继续时调用 update_goal。`,
+    },
+  }
+}
+
+async function updateGoal(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  if (!ctx.agentId) return { ok: false, error: 'update_goal 只能在 agent 会话内使用' }
+  const current = getAgentGoal(ctx.agentId)
+  if (!current) return { ok: false, error: '当前会话没有目标：先调用 create_goal' }
+  const statusRaw = String(input?.status ?? '').trim()
+  const status = ['active', 'paused', 'completed'].includes(statusRaw) ? statusRaw as any : undefined
+  const text = typeof input?.goal === 'string' ? input.goal.trim() : (typeof input?.text === 'string' ? input.text.trim() : undefined)
+  if (text !== undefined && !text) return { ok: false, error: 'goal 不能是空字符串（要清除目标请用 status="completed"）' }
+  const maxRounds = input?.max_rounds ?? input?.maxRounds
+  const goal = setAgentGoal(ctx.agentId, {
+    ...(text !== undefined ? { text } : {}),
+    ...(status ? { status } : {}),
+    ...(maxRounds !== undefined ? { maxRounds: Number(maxRounds) || current.maxRounds } : {}),
+  })
+  if (!goal) return { ok: false, error: '更新目标失败' }
+  return {
+    ok: true,
+    value: {
+      goal,
+      message: status === 'completed'
+        ? '目标已标记完成，不再自动推进。'
+        : status === 'paused'
+          ? '目标已暂停；用户恢复后会继续。'
+          : `目标已更新（${goal.rounds}/${goal.maxRounds} 轮）。`,
+    },
+  }
+}
+
 async function updateTodo(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   if (!ctx.agentId) return { ok: false, error: 'update_todo 只能在 agent 会话内使用' }
   const parsed = parseTodoList(input?.todos, getAgentTodos(ctx.agentId))
@@ -3614,6 +3677,86 @@ const SUBAGENT_MAX_TIMEOUT_MS = 60 * 60 * 1000
 const subagentJobs = new Map<string, { childId: string; label: string; owner: string; startedAt: number }>()
 /** 活跃子代理（含前台/后台），用于容量限制与 list_agents */
 const activeSubagents = new Map<string, { label: string; owner: string; startedAt: number; background: boolean }>()
+/**
+ * 可续聊的子代理（通用子代理目录）。
+ * 前台子代理结束后不再立刻销毁：父代理可 resume_subagent 继续追问，直到父会话释放或 LRU 淘汰。
+ */
+const resumableSubagents = new Map<string, { child: any; label: string; owner: string; lastOutput: string; updatedAt: number }>()
+const MAX_RESUMABLE_SUBAGENTS = 20
+const RESUMABLE_TTL_MS = 2 * 60 * 60 * 1000
+
+/** 跨重启保留的子智能体目录（只用于展示历史；live 会话仍以内存为准） */
+interface PersistedSubagent {
+  id: string
+  parentId: string
+  label: string
+  lastOutput: string
+  startedAt: number
+  updatedAt: number
+  promptTokens?: number
+  completionTokens?: number
+}
+const historicalSubagents = new Map<string, PersistedSubagent>()
+let historicalLoaded = false
+
+function subagentCatalogFile(): string {
+  try { return path.join(app.getPath('userData'), 'subagent-catalog.json') } catch { return '' }
+}
+
+function loadHistoricalSubagents(): void {
+  if (historicalLoaded) return
+  historicalLoaded = true
+  const file = subagentCatalogFile()
+  if (!file || !fs.existsSync(file)) return
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const list = Array.isArray(raw?.entries) ? raw.entries : []
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue
+      const id = String(e.id || '')
+      const parentId = String(e.parentId || '')
+      if (!id || !parentId) continue
+      historicalSubagents.set(id, {
+        id, parentId,
+        label: String(e.label || 'subagent'),
+        lastOutput: String(e.lastOutput || '').slice(-4000),
+        startedAt: Number(e.startedAt) || Date.now(),
+        updatedAt: Number(e.updatedAt) || Date.now(),
+        promptTokens: Number(e.promptTokens) || 0,
+        completionTokens: Number(e.completionTokens) || 0,
+      })
+    }
+  } catch { /* 损坏文件不阻塞 */ }
+}
+
+function persistHistoricalSubagents(): void {
+  const file = subagentCatalogFile()
+  if (!file) return
+  try {
+    const entries = [...historicalSubagents.values()].slice(-200)
+    fs.writeFileSync(file, JSON.stringify({ version: 1, entries }, null, 2), 'utf8')
+  } catch { /* 持久化失败不影响当前会话 */ }
+}
+
+function rememberHistoricalSubagent(parentId: string, childId: string, label: string, lastOutput: string, startedAt: number, promptTokens = 0, completionTokens = 0): void {
+  loadHistoricalSubagents()
+  historicalSubagents.set(childId, {
+    id: childId,
+    parentId,
+    label,
+    lastOutput: String(lastOutput || '').slice(-4000),
+    startedAt,
+    updatedAt: Date.now(),
+    promptTokens,
+    completionTokens,
+  })
+  persistHistoricalSubagents()
+}
+
+function forgetHistoricalSubagent(childId: string): void {
+  loadHistoricalSubagents()
+  if (historicalSubagents.delete(childId)) persistHistoricalSubagents()
+}
 const MAX_ACTIVE_SUBAGENTS = 8
 
 function clampSubagentTimeout(v: unknown): number {
@@ -3645,6 +3788,176 @@ const SUBAGENT_DEFAULT_SYSTEM_PROMPT =
   '你是一个子代理（subagent），负责独立完成父任务分配给你的子任务：自己做调研、自己动手改文件，' +
   '最后直接输出可被父代理采用的结果（结论 + 依据 + 涉及的文件路径）。不要反问父代理，信息不足时按最合理的假设推进并说明假设。'
 
+function pruneResumableSubagents(): void {
+  const now = Date.now()
+  for (const [id, entry] of resumableSubagents) {
+    if (now - entry.updatedAt > RESUMABLE_TTL_MS) {
+      resumableSubagents.delete(id)
+      void disposeAgent(id)
+    }
+  }
+  while (resumableSubagents.size > MAX_RESUMABLE_SUBAGENTS) {
+    const oldest = resumableSubagents.keys().next().value
+    if (typeof oldest !== 'string') break
+    resumableSubagents.delete(oldest)
+    void disposeAgent(oldest)
+  }
+}
+
+function rememberResumable(child: any, label: string, owner: string, lastOutput: string): void {
+  resumableSubagents.delete(child.id)
+  resumableSubagents.set(child.id, { child, label, owner, lastOutput, updatedAt: Date.now() })
+  rememberHistoricalSubagent(owner, child.id, label, lastOutput, Date.now())
+  pruneResumableSubagents()
+  notifySubagentChanged(owner)
+}
+
+function findResumable(ref: string, owner?: string): { id: string; entry: any } | null {
+  const key = String(ref || '').trim()
+  if (!key) return null
+  const direct = resumableSubagents.get(key)
+  if (direct && (!owner || direct.owner === owner)) return { id: key, entry: direct }
+  for (const [id, entry] of resumableSubagents) {
+    if (owner && entry.owner !== owner) continue
+    if (entry.label === key || entry.label.endsWith(`:${key}`)) return { id, entry }
+  }
+  return null
+}
+
+/** 读取父会话下的子智能体树（右侧栏「子智能体」标签；只读投影） */
+export function getSubagentCatalog(parentIdInput: string): SubagentCatalogSnapshot {
+  const parentId = String(parentIdInput || '').trim()
+  loadHistoricalSubagents()
+  const raw = new Map<string, {
+    id: string; label: string; owner: string; startedAt: number; updatedAt: number; background?: boolean; lastOutput: string; historical?: boolean
+    promptTokens?: number; completionTokens?: number
+  }>()
+  for (const [id, e] of historicalSubagents) {
+    raw.set(id, {
+      id, label: e.label, owner: e.parentId, startedAt: e.startedAt, updatedAt: e.updatedAt,
+      lastOutput: e.lastOutput, historical: true, promptTokens: e.promptTokens, completionTokens: e.completionTokens,
+    })
+  }
+  for (const [id, v] of activeSubagents) {
+    raw.set(id, { id, label: v.label, owner: v.owner, startedAt: v.startedAt, updatedAt: Date.now(), background: v.background, lastOutput: '' })
+  }
+  for (const [id, v] of resumableSubagents) {
+    raw.set(id, { id, label: v.label, owner: v.owner, startedAt: v.updatedAt, updatedAt: v.updatedAt, lastOutput: v.lastOutput, historical: false })
+  }
+  const childrenOf = (owner: string) => [...raw.values()].filter((e) => e.owner === owner)
+  const seen = new Set<string>()
+  const build = (owner: string, depth: number): SubagentCatalogEntry[] => {
+    if (depth > SUBAGENT_MAX_DEPTH + 2) return []
+    return childrenOf(owner).map((e) => {
+      if (seen.has(e.id)) return null
+      seen.add(e.id)
+      const active = activeSubagents.get(e.id)
+      const agent = getAgent(e.id)
+      const live = getAgentState(e.id)
+      const state = agent?.status
+      const status: SubagentCatalogEntry['status'] = active
+        ? 'running'
+        : state === 'disposed' ? 'cancelled'
+          : (e.lastOutput.trim() ? 'completed' : 'idle')
+      return {
+        id: e.id,
+        parentId: e.owner,
+        label: e.label,
+        name: e.label.replace(/^subagent:/, ''),
+        mode: e.historical ? 'one-shot' as const : 'local' as const,
+        resumable: !e.historical,
+        ...(e.historical ? { historical: true } : {}),
+        status,
+        background: e.background,
+        startedAt: e.startedAt,
+        updatedAt: e.updatedAt,
+        durationMs: Math.max(0, (active ? Date.now() : e.updatedAt) - e.startedAt),
+        turn: Number(live?.turn) || 0,
+        promptTokens: Number(live?.tokenUsage?.promptTokens) || Number(e.promptTokens) || 0,
+        completionTokens: Number(live?.tokenUsage?.completionTokens) || Number(e.completionTokens) || 0,
+        lastOutput: String(e.lastOutput || live?.lastAssistantContent || '').slice(-4000),
+        children: build(e.id, depth + 1),
+      }
+    }).filter(Boolean) as SubagentCatalogEntry[]
+  }
+  const entries = parentId ? build(parentId, 0) : []
+  const count = (list: SubagentCatalogEntry[]): number => list.reduce((n, x) => n + 1 + count(x.children), 0)
+  const running = (list: SubagentCatalogEntry[]): number => list.reduce((n, x) => n + (x.status === 'running' ? 1 : 0) + running(x.children), 0)
+  return { parentId, entries, total: count(entries), running: running(entries) }
+}
+
+/** 父会话释放时回收它创建的全部可续聊子代理（防止会话对象泄漏） */
+export async function disposeSubagentsForOwner(owner: string): Promise<number> {
+  let n = 0
+  for (const [id, entry] of [...resumableSubagents]) {
+    if (entry.owner !== owner) continue
+    resumableSubagents.delete(id)
+    activeSubagents.delete(id)
+    forgetHistoricalSubagent(id)
+    try { await disposeAgent(id) } catch { /* 忽略 */ }
+    n += 1
+  }
+  return n
+}
+
+/** 右侧栏续聊：复用 resume_subagent 的同一套校验与执行 */
+export async function resumeSubagentForParent(parentId: string, childId: string, message: string): Promise<ToolResult> {
+  return resumeSubagent({ agent_id: childId, message }, { agentId: parentId })
+}
+
+/** 右侧栏关闭子智能体 */
+export async function closeSubagentForParent(parentId: string, childId: string): Promise<ToolResult> {
+  return closeSubagent({ agent_id: childId }, { agentId: parentId })
+}
+
+async function resumeSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const parentId = ctx.agentId || ctx.sessionId
+  if (!parentId) return { ok: false, error: 'resume_subagent 只能在 agent 会话内使用' }
+  const ref = String(input?.agent_id ?? input?.agentId ?? input?.name ?? '').trim()
+  if (!ref) return { ok: false, error: 'agent_id 参数必填（run_subagent 返回的 agentId 或 label）' }
+  const message = String(input?.message ?? '').trim()
+  if (!message) return { ok: false, error: 'message 参数必填：给该子代理的后续指令或追问' }
+  const found = findResumable(ref, parentId)
+  if (!found) return { ok: false, error: `没有可续聊的子代理：${ref}（只有本会话创建过、且未被淘汰的子代理才能续聊）` }
+  const { child } = found.entry
+  activeSubagents.set(child.id, { label: found.entry.label, owner: parentId, startedAt: Date.now(), background: false })
+  try {
+    const r = await awaitAgentTurn(child.id, message, {
+      timeoutMs: clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs),
+      signal: ctx.signal,
+      source: 'subagent',
+    })
+    found.entry.lastOutput = r.output || found.entry.lastOutput
+    found.entry.updatedAt = Date.now()
+    resumableSubagents.delete(found.id)
+    resumableSubagents.set(found.id, found.entry)
+    rememberHistoricalSubagent(parentId, found.id, found.entry.label, found.entry.lastOutput, found.entry.updatedAt)
+    if (!r.ok) {
+      return { ok: false, error: `${r.error || '子代理未正常完成'}${r.output ? `\n\n部分输出：\n${r.output}` : ''}` }
+    }
+    return { ok: true, value: { agentId: found.id, label: found.entry.label, output: r.output, resumable: true } }
+  } catch (e: any) {
+    return { ok: false, error: `子代理续聊失败：${e?.message || String(e)}` }
+  } finally {
+    activeSubagents.delete(child.id)
+    notifySubagentChanged(parentId)
+  }
+}
+
+async function closeSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const parentId = ctx.agentId || ctx.sessionId
+  const ref = String(input?.agent_id ?? input?.agentId ?? input?.name ?? '').trim()
+  const found = findResumable(ref, parentId)
+  if (!found) return { ok: false, error: `没有可关闭的子代理：${ref}` }
+  const owner = found.entry.owner
+  resumableSubagents.delete(found.id)
+  activeSubagents.delete(found.id)
+  forgetHistoricalSubagent(found.id)
+  await disposeAgent(found.id)
+  notifySubagentChanged(owner)
+  return { ok: true, value: { closed: found.id } }
+}
+
 async function listActiveAgents(): Promise<ToolResult> {
   const agents = Array.from(activeSubagents.entries()).map(([id, v]) => ({
     id,
@@ -3653,7 +3966,20 @@ async function listActiveAgents(): Promise<ToolResult> {
     background: v.background,
     startedAt: v.startedAt,
     runningMs: Date.now() - v.startedAt,
+    status: 'running',
   }))
+  for (const [id, v] of resumableSubagents) {
+    if (activeSubagents.has(id)) continue
+    agents.push({
+      id,
+      label: v.label,
+      owner: v.owner,
+      background: false,
+      startedAt: v.updatedAt,
+      runningMs: 0,
+      status: 'idle',
+    } as any)
+  }
   return { ok: true, value: { agents, maxActive: MAX_ACTIVE_SUBAGENTS } }
 }
 
@@ -3740,6 +4066,7 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
   })
 
   activeSubagents.set(child.id, { label, owner: parentId, startedAt: Date.now(), background: input?.run_in_background === true })
+  notifySubagentChanged(parentId)
 
   const timeoutMs = clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs)
   const background = input?.run_in_background === true
@@ -3776,6 +4103,7 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
         subagentJobs.delete(job.id)
         activeSubagents.delete(child.id)
         await disposeAgent(child.id)
+        notifySubagentChanged(parentId)
       }
     })()
     return {
@@ -3803,20 +4131,22 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
     if (!partial) {
       return { ok: false, error: '子代理没有产出任何文本结果（可能只调用了工具就结束了）：请把任务描述写得更具体，或在 prompt 中要求它直接给出结论' }
     }
+    rememberResumable(child, label, parentId, partial)
     return {
       ok: true,
       value: {
         kind: 'foreground',
         agentId: child.id,
         output: partial,
+        resumable: true,
         ...(memberName ? { member: memberName } : {}),
       },
     }
   } catch (e: any) {
+    rememberResumable(child, label, parentId, '')
     return { ok: false, error: `子代理执行失败: ${e?.message || String(e)}` }
   } finally {
     activeSubagents.delete(child.id)
-    await disposeAgent(child.id)
   }
 }
 
@@ -4662,7 +4992,29 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('list_agents', '列出当前仍在运行的子代理（前台/后台）。用于确认还有哪些子任务没结束，再决定继续派生还是先收结果。', listActiveAgents, { inputSchema: { type: 'object', properties: {} } }),
+    defineTool('resume_subagent', '继续一个已结束但仍可续聊的子代理：把新的指令/追问发给它，保留它之前的上下文与工作成果。适用于实现后复核、补充调研、让同一个子代理接着改。传入 run_subagent 返回的 agentId 或 label；不要重新派生一个全新的子代理。', resumeSubagent, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent_id: { type: 'string', description: 'run_subagent 返回的 agentId（也可传 label）' },
+          message: { type: 'string', description: '给子代理的后续指令或追问（它记得之前做过什么）' },
+          timeout_ms: { type: 'number', description: '可选。超时毫秒数（默认 10 分钟，上限 1 小时）' },
+        },
+        required: ['agent_id', 'message'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('close_subagent', '关闭一个可续聊的子代理并释放它的上下文。确认不再需要它继续工作时使用。', closeSubagent, {
+      inputSchema: {
+        type: 'object',
+        properties: { agent_id: { type: 'string', description: 'run_subagent 返回的 agentId 或 label' } },
+        required: ['agent_id'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('list_agents', '列出当前仍在运行的子代理（前台/后台）以及可续聊的空闲子代理。用于确认还有哪些子任务没结束，再决定继续派生还是先收结果。', listActiveAgents, { inputSchema: { type: 'object', properties: {} } }),
   )
 
   toolRegistry.register(
@@ -4737,6 +5089,9 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
+    defineTool('enter_plan_mode', '进入计划模式：只读调查并写计划，禁止改文件、执行命令、PTC 与导出；完善后用 update_plan 写出计划并调用 exit_plan_mode 请求批准。用户明确要求“先计划、不要动”时使用。', enterPlanMode, { inputSchema: { type: 'object', properties: {} } }),
+  )
+  toolRegistry.register(
     defineTool('exit_plan_mode', '把已完成的计划提交给用户评审（Approve / 继续完善）。改动大、不可逆、或方向需要用户拍板的任务，先用 update_plan 画出计划，再用本工具请求批准；用户批准后才开始动手。计划要用 Markdown 从标题开始书写、步骤各占一行。若用户选择「继续完善」，工具会失败并带回反馈，请据此修订后重新提交。', exitPlanMode, {
       inputSchema: {
         type: 'object',
@@ -4779,6 +5134,30 @@ export function registerCoreTools(): void {
               required: ['id', 'question'],
             },
           },
+        },
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('create_goal', '为当前会话创建一个可验收的长期目标。多轮、跨步骤、需要自动继续的任务使用；普通一次问答不要用。目标创建后，本轮结束时若仍未完成，会自动进入下一轮，最多 max_rounds 轮；完成或确实无法继续时必须调用 update_goal。', createGoal, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: '要达成的结果（一句话，可验收；不要写过程）' },
+          max_rounds: { type: 'number', description: '最多自动推进轮数（默认 8，范围 1–50）' },
+        },
+        required: ['goal'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('update_goal', '更新当前会话目标：标记 completed / paused / 恢复 active，或调整目标文本与轮次上限。目标完成、被用户叫停、或确实无法继续时调用。', updateGoal, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['active', 'paused', 'completed'], description: '目标状态；completed 表示已验收完成，不再自动推进' },
+          goal: { type: 'string', description: '可选：修订后的目标文本' },
+          max_rounds: { type: 'number', description: '可选：新的轮次上限（1–50）' },
         },
       },
     }),
@@ -4890,12 +5269,16 @@ export function registerCoreTools(): void {
     search_files: 90_000,
     shell: 130_000,
     run_subagent: 3_900_000,
+    resume_subagent: 3_900_000,
+    close_subagent: 30_000,
     job_output: 360_000,
     job_kill: 30_000,
     kb_search: 60_000,
     skill: 30_000,
     export_word: 120_000,
     update_plan: 15_000,
+    create_goal: 15_000,
+    update_goal: 15_000,
     update_todo: 15_000,
     report_run: 15_000,
     mcp_call: 120_000,

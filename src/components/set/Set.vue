@@ -2278,7 +2278,7 @@ onBeforeUnmount(() => {
 
 .settings-nav {
   width: 170px;
-  height: calc(100% - 10px);
+  height: 100%;
   box-sizing: border-box;
   background-color: var(--menuColor);
   border-right: 1px solid var(--borderColor);

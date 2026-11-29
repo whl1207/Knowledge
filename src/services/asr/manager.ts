@@ -6,6 +6,7 @@ import { Qwen3SegmentMicSession } from '@/services/asr/qwen3-stream-mic'
 import { encodeWavPcm16, runQwen3Gradio, toWav16k, type Qwen3GradioOptions } from '@/services/asr/qwen3-gradio'
 import { getPlatform, hasCapability } from '@/platform'
 import { aikmIpcAvailable } from '@/lib/aikmIpc'
+import { openMicrophone } from '@/services/asr/micDevice'
 
 export type ASRType = 'whisper-api' | 'whisper-local' | 'onnx-whisper' | 'qwen3-asr' | 'funasr-online'
 
@@ -153,7 +154,7 @@ class WhisperAPIRecognizer {
     if (this.isRecording) return
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      this.stream = await openMicrophone()
       this.mediaRecorder = new MediaRecorder(this.stream, {
         mimeType: MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
       })
@@ -358,7 +359,7 @@ class Qwen3ASRRecognizer {
     if (this.isRecording) return
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      this.stream = await openMicrophone()
       this.mediaRecorder = new MediaRecorder(this.stream, {
         mimeType: MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
       })
@@ -550,7 +551,7 @@ class WhisperLocalRecognizer {
     if (this.isRecording) return
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      this.stream = await openMicrophone()
       this.mediaRecorder = new MediaRecorder(this.stream, {
         mimeType: MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
       })
@@ -947,13 +948,11 @@ class OnnxWhisperRecognizer {
     try {
       // 复用已获得的麦克风流，避免每次按住都重新开启设备（设备启动延迟会导致开头语音丢失）
       if (!this.cachedStream || !this.cachedStream.getAudioTracks().some(t => t.readyState === 'live')) {
-        this.cachedStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            sampleRate: this.SAMPLE_RATE,
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true
-          }
+        this.cachedStream = await openMicrophone({
+          sampleRate: this.SAMPLE_RATE,
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
         })
       }
       this.stream = this.cachedStream
@@ -2362,7 +2361,9 @@ export async function transcribeAudioBlob(
     } finally {
       try { recognizer.destroy() } catch (e) { /* ignore */ }
     }
-    return parts.join('\n').trim()
+    // 与 ASRManager.stop() 同一套标点流程：插件侧文件转写也跟随
+    // asr.punctMode / asr.puncDir（none / local ct-punc / llm）。
+    return maybePolishText(config, parts.join('\n').trim())
   }
 
   if (config.type === 'whisper-api' || config.type === 'qwen3-asr') {
@@ -2378,7 +2379,7 @@ export async function transcribeAudioBlob(
       if (text) parts.push(text)
       options.onProgress?.({ done: i + 1, total })
     }
-    return parts.join('\n').trim()
+    return maybePolishText(config, parts.join('\n').trim())
   }
 
   throw asrError(

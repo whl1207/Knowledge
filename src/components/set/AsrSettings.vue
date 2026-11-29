@@ -6,7 +6,8 @@ import { usestore } from '@/store'
 import { DEFAULT_ASR_SHORTCUT } from '@/shared/asrShortcut'
 import { getPlatform, hasCapability } from '@/platform'
 // 全局语音输入的运行状态（热键注册形式 / 引擎自检 / 最近一次触发）——用于本页的排查行
-import { voiceState, retryVoiceShortcut } from '@/services/asr/globalVoice'
+import { voiceState, retryVoiceShortcut, resetVoiceMicrophone } from '@/services/asr/globalVoice'
+import { getAsrInputDeviceId, setAsrInputDeviceId, listAudioInputDevices, openMicrophone, type AudioInputDevice } from '@/services/asr/micDevice'
 
 const store = usestore()
 
@@ -339,6 +340,22 @@ const shortcutStatusText = computed(() => {
   return zh ? `快捷键 ${configured}（注册结果未返回）` : `shortcut ${configured} (no result yet)`
 })
 
+/**
+ * 状态行文字：引擎配置自检 + 系统级快捷键注册情况 + 最近一次触发。
+ * 原来单独占一行（label「状态」+ 重试按钮），现压进「选项」面板右上角；
+ * 面板宽度有限，所以这里只拼纯文本，不再带任何控件。
+ */
+const statusLine = computed(() => {
+  const zh = store.locales === 'zh'
+  const engine = voiceState.ready
+    ? (zh ? '引擎配置：已就绪' : 'Engine config: ready')
+    : (zh ? '引擎配置：还缺必填项（见下方对应引擎的参数）' : 'Engine config: missing required fields')
+  const trigger = voiceState.lastTrigger
+    ? (zh ? '上次触发：' : 'last trigger: ') + voiceState.lastTrigger
+    : (zh ? '上次触发：无（按下快捷键没有到达软件）' : 'last trigger: none (the shortcut never reached the app)')
+  return `${engine} · ${shortcutStatusText.value} · ${trigger}`
+})
+
 // 选择 ONNX 模型文件
 async function selectOnnxModel() {
   try {
@@ -378,8 +395,57 @@ async function selectOnnxModel() {
 // 快捷键的注册 / 注销统一由全局语音输入（services/asr/globalVoice.ts）按窗口焦点负责：
 // 窗口在前台时故意不注册（按键进窗口，能识别「按住 / 松开」），切到后台才注册系统级快捷键。
 // 这里不再自己注册，否则会把前台那条更准的路径顶掉（Windows 上系统级快捷键按住会不停重复触发）。
+// ================ 录音设备（多麦克风） ================
+const audioInputs = ref<AudioInputDevice[]>([])
+const audioInputId = ref(getAsrInputDeviceId() || String(store.AIconfig.asr.inputDeviceId || ''))
+const audioDeviceBusy = ref(false)
+const audioDeviceError = ref('')
+
+async function refreshAudioInputs(requestPermission = false) {
+  audioDeviceBusy.value = true
+  audioDeviceError.value = ''
+  try {
+    if (requestPermission) {
+      const stream = await openMicrophone()
+      for (const track of stream.getTracks()) track.stop()
+    }
+    audioInputs.value = await listAudioInputDevices()
+    // 已保存的设备不在了：回退系统默认，避免每次录音都 OverconstrainedError
+    if (audioInputId.value && !audioInputs.value.some((d) => d.id === audioInputId.value)) {
+      applyAudioInput('')
+      audioDeviceError.value = store.locales == 'zh'
+        ? '之前选择的录音设备已不可用，已回退到系统默认设备。'
+        : 'The previously selected microphone is unavailable; using the system default.'
+    }
+  } catch (e: any) {
+    audioDeviceError.value = e?.message || String(e)
+  } finally {
+    audioDeviceBusy.value = false
+  }
+}
+
+function setFloatWidth(raw: string) {
+  const n = Math.round(Number(raw))
+  const width = Number.isFinite(n) ? Math.max(160, Math.min(600, n)) : 270
+  store.AIconfig.asr.floatWidth = width
+  store.saveConfig()
+}
+
+function applyAudioInput(id: string) {
+  audioInputId.value = id
+  setAsrInputDeviceId(id)
+  store.AIconfig.asr.inputDeviceId = id
+  store.saveConfig()
+  // 已启动的管理器/测试会话会缓存旧麦克风流：销毁并让下一次录音按新设备重建
+  try { asrTestManager?.destroy?.() } catch { /* 忽略 */ }
+  asrTestManager = null
+  asrTestManagerType = ''
+  resetVoiceMicrophone()
+}
+
 onMounted(() => {
   void refreshSystemStatus()
+  void refreshAudioInputs(false)
 })
 
 onBeforeUnmount(() => {
@@ -421,6 +487,41 @@ onBeforeUnmount(() => {
         <option value="ru-RU">{{ store.locales=='zh'?'俄语' : 'Russian' }}</option>
         <option value="auto">{{ store.locales=='zh'?'自动检测' : 'Auto Detect' }}</option>
       </select>
+    </div>
+
+    <!-- 录音设备（多麦克风时避免录到没有声音的设备） -->
+    <div class="form-group">
+      <label>{{ store.locales=='zh'?'录音设备' : 'Microphone' }}</label>
+      <div style="flex:1;min-width:0;display:flex;gap:6px;align-items:center">
+        <select
+          :value="audioInputId"
+          style="flex:1;min-width:0;width:100%"
+          :disabled="audioDeviceBusy"
+          @change="applyAudioInput(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="">{{ store.locales=='zh'?'系统默认设备' : 'System default' }}</option>
+          <option v-for="d in audioInputs" :key="d.id" :value="d.id">{{ d.label }}</option>
+        </select>
+        <div class="button" style="width:25px;" :class="{ disabled: audioDeviceBusy }"
+             :title="store.locales=='zh'?'刷新录音设备' : 'Refresh microphones'"
+             @click="audioDeviceBusy ? undefined : refreshAudioInputs(true)">
+          <i class="fa" :class="audioDeviceBusy ? 'fa-spinner fa-spin' : 'fa-refresh'"></i>
+        </div>
+      </div>
+      <div v-if="audioDeviceError" class="form-hint" style="margin-top:4px;color:#e6a23c">{{ audioDeviceError }}</div>
+    </div>
+
+    <div class="form-group">
+      <label>{{ store.locales=='zh'?'悬浮框宽度' : 'Floating width' }}</label>
+      <input
+        type="number"
+        min="160"
+        max="600"
+        step="10"
+        :value="store.AIconfig.asr.floatWidth ?? 270"
+        @change="setFloatWidth(($event.target as HTMLInputElement).value)"
+      />
+      <span class="field-hint" style="margin-left:8px;flex:0 0 auto">px</span>
     </div>
 
     <!-- Whisper API 配置 -->
@@ -542,23 +643,6 @@ onBeforeUnmount(() => {
           <option value="webgl">{{ store.locales=='zh'?'WebGL（GPU加速）' : 'WebGL (GPU acceleration)' }}</option>
         </select>
       </div>
-      <div class="form-group">
-        <label>{{ store.locales=='zh'?'选项' : 'Options' }}</label>
-        <div class="checkbox-group">
-          <label class="checkbox-label" style="width: 100%">
-            <input type="checkbox" v-model="store.AIconfig.asr.onnx.useLocalWasm" @change="store.saveConfig" />
-            {{ store.locales=='zh'?'使用本地 WASM 文件（离线）' : 'Use local WASM files (offline)' }}
-          </label>
-          <label class="checkbox-label" style="width: 100%">
-            <input type="checkbox" v-model="store.AIconfig.asr.continuous" />
-            {{ store.locales=='zh'?'连续识别（说话时持续识别，无需反复按键）' : 'Continuous recognition' }}
-          </label>
-          <label class="checkbox-label" style="width: 100%">
-            <input type="checkbox" v-model="store.AIconfig.asr.autoSend" />
-            {{ store.locales=='zh'?'识别后自动发送（停止说话后自动发送消息）' : 'Auto-send after recognition' }}
-          </label>
-        </div>
-      </div>
       <div class="form-group" v-if="store.AIconfig.asr.onnx.modelLoaded">
         <div class="onnx-model-status">
           <i class="fa fa-check-circle" style="color:#2ecc71"></i>
@@ -648,80 +732,31 @@ onBeforeUnmount(() => {
           @keydown="captureShortcut"
           readonly
         />
-        <div class="button" style="width:25px;" @click="resetShortcut" 
-            :title="store.locales=='zh'?'恢复默认快捷键' : 'Reset to default shortcut'">
+        <div class="button" style="width:25px;" @click="resetShortcut"
+             :title="store.locales=='zh'?'恢复默认快捷键' : 'Reset to default shortcut'">
           <i class="fa fa-undo"></i>
         </div>
-        <div class="button" style="width:25px;" @click="clearShortcut" 
-            :title="store.locales=='zh'?'清空（不用系统级快捷键，只留悬浮麦克风）' : 'Clear (no global shortcut; floating mic only)'">
+        <div class="button" style="width:25px;" @click="clearShortcut"
+             :title="store.locales=='zh'?'清空快捷键（只留悬浮麦克风）' : 'Clear shortcut (floating mic only)'">
           <i class="fa fa-ban"></i>
+        </div>
+        <!-- 重新注册系统级快捷键：放在「快捷按键」这一行的最右端，样式与左侧两个小按钮完全一致 -->
+        <div class="button" style="width:25px;" @click="retryVoiceShortcut()"
+             :title="store.locales=='zh'?'重新注册系统级快捷键' : 'Re-register the global shortcut'">
+          <i class="fa fa-repeat"></i>
         </div>
       </div>
     </div>
 
-    <!-- 输入方式 -->
-    <div class="form-group">
-      <label>{{ store.locales=='zh'?'系统级听写' : 'System input' }}</label>
-      <label class="check-line"
-             :title="hasCapability('shell.systemInput') ? hints.systemWide : (store.locales=='zh'?'当前系统暂不支持系统级输入' : 'System-wide input is not supported on this platform')">
-        <input type="checkbox" :checked="store.AIconfig.asr.systemWide !== false"
-               :disabled="!hasCapability('shell.systemInput')"
-               @change="setSystemWide(($event.target as HTMLInputElement).checked)" />
-        <span>{{ store.locales=='zh'?'在其它应用中直接输入' : 'Type into other apps' }}</span>
-      </label>
-    </div>
     <div v-if="store.AIconfig.asr.systemWide !== false" class="form-group">
       <label :title="hints.inputMode">{{ store.locales=='zh'?'触发方式' : 'Trigger' }}</label>
       <select v-model="store.AIconfig.asr.systemInputMode" :title="hints.inputMode" @change="store.saveConfig">
-        <option value="toggle">{{ store.locales=='zh'?'单点开关（按一次开始 / 再按一次结束）' : 'Toggle (press once to start / again to finish)' }}</option>
+        <option value="toggle">{{ store.locales=='zh'?'单击开关（按一次开始 / 再按一次结束）' : 'Toggle (press once to start / again to finish)' }}</option>
         <option value="hold">{{ store.locales=='zh'?'长按说话（按住开始 / 松开结束）' : 'Hold to talk (hold to start / release to finish)' }}</option>
       </select>
     </div>
-    <div v-if="store.AIconfig.asr.systemWide !== false" class="form-group">
-      <label>{{ store.locales=='zh'?'剪贴板' : 'Clipboard' }}</label>
-      <label class="check-line" :title="hints.clipboard">
-        <input type="checkbox" v-model="store.AIconfig.asr.restoreClipboard" @change="store.saveConfig" />
-        <span>{{ store.locales=='zh'?'粘贴后恢复剪贴板' : 'Restore clipboard after pasting' }}</span>
-      </label>
-    </div>
-    <div v-if="store.AIconfig.asr.systemWide !== false && hasCapability('shell.systemInput') && systemStatus && !systemStatus.supported" class="form-group">
-      <label></label>
-      <div class="field-hint warn"
-           :title="systemStatus.error || (store.locales=='zh'?'当前环境不支持系统级输入' : 'System-wide input is unavailable in this environment')">
-        <i class="fa fa-exclamation-triangle"></i>
-      </div>
-    </div>
 
-    <div class="form-group">
-      <label>{{ store.locales=='zh'?'悬浮麦克风' : 'Floating Mic' }}</label>
-      <label class="check-line" :title="hints.floatButton">
-        <input type="checkbox" :checked="store.AIconfig.asr.floatButton !== false"
-               @change="setFloatButton(($event.target as HTMLInputElement).checked)" />
-        <span>{{ store.locales=='zh'?'显示悬浮麦克风' : 'Show floating mic' }}</span>
-      </label>
-    </div>
-
-    <!-- 状态：配置自检 + 系统级快捷键注册情况 + 最近一次触发（按了没反应时看这一行） -->
-    <div class="form-group status-row">
-      <label>{{ store.locales=='zh'?'状态' : 'Status' }}</label>
-      <div class="asr-diag">
-        {{
-          (voiceState.ready
-            ? (store.locales=='zh'?'引擎配置：已就绪' : 'Engine config: ready')
-            : (store.locales=='zh'?'引擎配置：还缺必填项（见下方对应引擎的参数）' : 'Engine config: missing required fields'))
-          + ' · '
-          + shortcutStatusText
-          + ' · '
-          + (voiceState.lastTrigger
-            ? (store.locales=='zh'?'上次触发：' : 'last trigger: ') + voiceState.lastTrigger
-            : (store.locales=='zh'?'上次触发：无（按下快捷键没有到达软件）' : 'last trigger: none (the shortcut never reached the app)'))
-        }}
-      </div>
-      <div class="button mini" @click="retryVoiceShortcut()"
-           :title="store.locales=='zh'?'重新注册系统级快捷键' : 'Re-register the global shortcut'">
-        <i class="fa fa-refresh"></i> {{ store.locales=='zh'?'重试' : 'Retry' }}
-      </div>
-    </div>
+    <!-- 状态文字已移到「选项」面板右上角（.asr-option-head），这里不再单独占一行 -->
 
     <!-- 测试功能：与语音合成页一致，放在最后 -->
     <div class="form-group">
@@ -752,6 +787,50 @@ onBeforeUnmount(() => {
     <div v-if="asrTestError" class="asr-test-result error">
       <div class="result-content scoll">
         <strong>{{ store.locales=='zh'?'识别失败：' : 'Recognition Failed:' }}</strong>{{ asrTestError }}
+      </div>
+    </div>
+
+    <!-- 选项与快捷操作：三个选项放在一起 -->
+    <div class="asr-option-card">
+      <div class="asr-option-head">
+        <span class="asr-option-title">{{ store.locales=='zh'?'选项' : 'Options' }}</span>
+        <!-- 状态：引擎自检 + 系统级快捷键注册情况 + 最近一次触发（按了没反应时看这里） -->
+        <span class="asr-option-status">{{ statusLine }}</span>
+      </div>
+      <div class="asr-option-list">
+        <label class="check-line" :title="hasCapability('shell.systemInput') ? hints.systemWide : (store.locales=='zh'?'当前系统暂不支持系统级输入' : 'System-wide input is not supported on this platform')">
+          <input type="checkbox" :checked="store.AIconfig.asr.systemWide !== false"
+                 :disabled="!hasCapability('shell.systemInput')"
+                 @change="setSystemWide(($event.target as HTMLInputElement).checked)" />
+          <span>{{ store.locales=='zh'?'在其他应用中输入' : 'Type into other apps' }}</span>
+        </label>
+        <label v-if="store.AIconfig.asr.systemWide !== false" class="check-line" :title="hints.clipboard">
+          <input type="checkbox" v-model="store.AIconfig.asr.restoreClipboard" @change="store.saveConfig" />
+          <span>{{ store.locales=='zh'?'粘贴后恢复剪贴板' : 'Restore clipboard' }}</span>
+        </label>
+        <label class="check-line" :title="hints.floatButton">
+          <input type="checkbox" :checked="store.AIconfig.asr.floatButton !== false"
+                 @change="setFloatButton(($event.target as HTMLInputElement).checked)" />
+          <span>{{ store.locales=='zh'?'显示悬浮麦克风' : 'Show floating mic' }}</span>
+        </label>
+        <template v-if="store.AIconfig.asr.type === 'onnx-whisper'">
+          <label class="check-line">
+            <input type="checkbox" v-model="store.AIconfig.asr.onnx.useLocalWasm" @change="store.saveConfig" />
+            <span>{{ store.locales=='zh'?'使用本地 WASM' : 'Use local WASM' }}</span>
+          </label>
+          <label class="check-line">
+            <input type="checkbox" v-model="store.AIconfig.asr.continuous" />
+            <span>{{ store.locales=='zh'?'连续识别' : 'Continuous recognition' }}</span>
+          </label>
+          <label class="check-line">
+            <input type="checkbox" v-model="store.AIconfig.asr.autoSend" />
+            <span>{{ store.locales=='zh'?'识别后自动发送' : 'Auto-send' }}</span>
+          </label>
+        </template>
+      </div>
+      <div v-if="store.AIconfig.asr.systemWide !== false && hasCapability('shell.systemInput') && systemStatus && !systemStatus.supported" class="field-hint warn"
+           :title="systemStatus.error || (store.locales=='zh'?'当前环境不支持系统级输入' : 'System-wide input is unavailable in this environment')">
+        <i class="fa fa-exclamation-triangle"></i>
       </div>
     </div>
 
@@ -841,13 +920,67 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* 状态行：说明占满剩余宽度，重试按钮不再把行撑高 */
-.status-row {
+/* 选项与快捷操作：三个选项 + 四个图标按钮 */
+.asr-option-card {
+  margin: 6px 0;
+  padding: 7px 8px;
+  border: 1px solid var(--borderColor);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--menuColor) 55%, transparent);
+}
+.asr-option-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.asr-option-title { flex: 0 0 auto; }
+/* 状态文字（引擎自检 / 快捷键注册 / 最近一次触发）：面板右上角，常规字重、右对齐 */
+.asr-option-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.45;
+  opacity: 0.7;
+  text-align: right;
+  word-break: break-word;
+}
+.asr-action-icons { display: flex; align-items: center; gap: 5px; margin-top: 6px; flex: 0 0 auto; }
+.asr-icon-btn {
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex: 0 0 25px;
+  border: 1px solid var(--borderColor);
+  border-radius: 5px;
+  background: var(--menuColor);
+  color: var(--fontColor);
+  cursor: pointer;
+  transition: all 0.2s ease;
 }
-.status-row .asr-diag {
-  align-self: center;
+.asr-icon-btn:hover { background: var(--menuActiveColor); color: var(--fontActiveColor); }
+.asr-icon-btn.disabled { opacity: .5; cursor: default; }
+.asr-icon-btn i { font-size: 13px; }
+.asr-option-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 4px 14px;
 }
+.asr-option-list .check-line { width: auto; min-width: 0; flex: 1 1 auto; font-size: 12px; }
+.asr-option-trigger { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
+.asr-option-trigger-label { width: 120px; min-width: 120px; flex: 0 0 120px; font-size: 12px; }
+.asr-option-trigger select { flex: 1 1 auto; min-width: 0; }
+
+/* 状态文字与重试按钮原为独立「状态」行，现已拆走：
+   文字 → .asr-option-status（选项面板右上角），按钮 → 「快捷按键」行末尾 */
 .button.mini {
   flex: 0 0 auto;
   width: auto;
@@ -864,16 +997,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-
-/* 状态行（引擎自检 / 快捷键注册 / 最近一次触发） */
-.asr-diag {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 11px;
-  line-height: 1.6;
-  opacity: 0.75;
-  word-break: break-word;
 }
 
 .form-group label {

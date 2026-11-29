@@ -51,6 +51,8 @@ import type {
   AgentStepUsage,
   AgentSummary,
   AgentStateView,
+  AgentGoal,
+  AgentGoalStatus,
   TodoItem,
   AskUserQuestion,
   AskUserAnswer,
@@ -507,8 +509,23 @@ const REPEAT_TRACK_EXCLUDE = new Set([
   'export_word',
   'update_todo',
   'update_plan',
+  'create_goal',
+  'update_goal',
   'job_output',
   'ask_user',
+])
+
+/** Agent Teams 专用工具：普通单智能体不可见；仅在 swarm/team 会话中按技能白名单放行 */
+const TEAM_TOOL_NAMES = new Set([
+  'send_message', 'post_artifact', 'team_spawn', 'team_shutdown', 'team_delete',
+  'team_task_create', 'team_task_list', 'team_task_update', 'team_task_claim', 'team_task_delete',
+])
+
+/** 计划模式只读：写文件 / 执行命令 / 导出 / PTC 都在批准前不可用 */
+const PLAN_MODE_BLOCKED_TOOLS = new Set([
+  'write_file', 'replace_in_file', 'multi_replace', 'apply_patch',
+  'shell', 'run_code', 'export_word', 'post_artifact',
+  'schedule_create', 'schedule_edit', 'mcp_call',
 ])
 
 const backendInflight = new Map<string, number>()
@@ -692,6 +709,8 @@ class AgentImpl implements AgentControl {
    * （本地后端尤其明显；见 contextBudget.calibrateTokenScale）。压缩重写历史后锚点失效 → 置空。
    */
   private tokenAnchor: TokenAccountingAnchor | null = null
+  /** 本会话累计真实 token（provider 自报；子智能体面板展示） */
+  private usageTotals = { promptTokens: 0, completionTokens: 0 }
   /** 估算校准系数（真实 / 估算；渲染层按「来源 + 模型」持久化后回传，跨会话复用） */
   private tokenScale: number
   /** 本次请求的纯估算值（不含系数，含工具 schema）与条目数：step 结束后用于校准与锚点 */
@@ -727,6 +746,16 @@ class AgentImpl implements AgentControl {
       // 计划与待办从同一份日志折叠（最后一条胜出），turn 编号接着已有记录走。
       const replay = sessionLog.projectAgentState(this.id)
       this._plan = replay.plan
+      if (options.seedPlanMode) agentPlanModes.add(this.id)
+      if (options.seedGoal) agentGoals.set(this.id, { ...options.seedGoal })
+      // 目标也从会话日志恢复（最后一条 goal/write 胜出）；seed 仅作为新会话兜底
+      try {
+        let remembered: AgentGoal | null = null
+        for (const ev of sessionLog.readAll(this.id)) {
+          if (ev.type === 'goal/write') remembered = (ev as any).goal || null
+        }
+        if (remembered) agentGoals.set(this.id, remembered)
+      } catch { /* 旧日志没有目标事件 */ }
       this._todos = replay.todos
       this.turnCount = sessionLog.countTurns(this.id)
       this.lastAssistantContent = sessionLog.lastAssistantContent(this.id)
@@ -1090,6 +1119,8 @@ class AgentImpl implements AgentControl {
         // 用它建立「锚点 + 新增内容估算」的口径，并更新估算系数（本地后端 tokenizer 偏差由此消除）。
         // lastRequestEntries < 0 表示本 step 内发生过压缩重放（条目序号已重排）→ 本轮不建锚点。
         const realPromptTokens = Number(result.usage?.promptTokens) || 0
+        this.usageTotals.promptTokens += realPromptTokens
+        this.usageTotals.completionTokens += Number(result.usage?.completionTokens) || 0
         if (realPromptTokens > 0 && this.lastRequestEntries >= 0) {
           this.tokenAnchor = { entryCount: this.lastRequestEntries, promptTokens: realPromptTokens }
           if (this.lastRequestEstimate > 0) {
@@ -1199,6 +1230,32 @@ class AgentImpl implements AgentControl {
         // 但连续多次仍撞上限（truncatedGiveUp）时不再继续，避免无意义地重试。
         owesWork = (!truncatedGiveUp && toolCallsCount > 0) || !!pendingSteer || truncation.shouldContinue
         item = pendingSteer
+
+        // Goal round driver：本轮已经没有工具调用 / 排队输入，但目标仍未完成 → 自动推进下一轮。
+        // 只在 active 且还有轮次预算时继续；达到上限则暂停，交给用户决定。
+        if (!owesWork && !aborted && !truncatedGiveUp) {
+          const goal = getAgentGoal(this.id)
+          if (goal && goal.status === 'active') {
+            if (goal.rounds >= goal.maxRounds) {
+              setAgentGoal(this.id, { status: 'paused' })
+              this.emit('agent/notice', {
+                kind: 'goal-rounds',
+                message: `目标已完成 ${goal.rounds}/${goal.maxRounds} 轮，已暂停自动推进；可在右侧目标栏继续或调整轮次。`,
+              })
+            } else {
+              const next = setAgentGoal(this.id, { rounds: goal.rounds + 1 })
+              if (next) {
+                owesWork = true
+                item = {
+                  kind: 'user',
+                  source: 'goal',
+                  content: `继续推进当前目标（第 ${next.rounds}/${next.maxRounds} 轮）：${next.text}\n`
+                    + '先检查已完成的部分，只做剩余工作，不要重复已完成的操作；完成后调用 update_goal 标记 completed，需要用户输入时调用 ask_user。',
+                }
+              }
+            }
+          }
+        }
       }
     } catch (err: any) {
       aborted = this.turnController.signal.aborted
@@ -1712,6 +1769,12 @@ class AgentImpl implements AgentControl {
    * 展示的正是这份清单，必须与下发给模型的那份**同源** —— 否则面板会显示一个模型根本拿不到的
    * 集合，或反过来漏掉插件工具（历史实现两样都犯过，见 `listAgentTools`）。
    */
+  /** 当前会话是否属于 Agent Teams（普通单智能体默认 false） */
+  private isTeamSession(): boolean {
+    const label = String(this.options.label || '')
+    return label.startsWith('swarm:') || Boolean((this.options as any).swarmMembers)
+  }
+
   visibleToolDefs(): ToolDefinition[] {
     const defs = toolRegistry.list(this.options.scope)
     const whitelist = this.options.tools
@@ -1747,7 +1810,14 @@ class AgentImpl implements AgentControl {
     // 统一由本地工具层提供（能力插槽仍通过 tools 白名单生效）
     // run_code 是 PTC（Code Mode）专属呈现工具：仅在 toolsPresentation==='code' 时可见，
     // native 模式一律隐藏（fail-closed），避免 tools=null（全部工具）时泄漏到普通智能体
-    return selected.filter((d) => d.name !== 'run_code')
+    const team = this.isTeamSession()
+    const planMode = getAgentPlanMode(this.id)
+    return selected.filter((d) => {
+      if (d.name === 'run_code') return false
+      if (!team && TEAM_TOOL_NAMES.has(String(d.name))) return false
+      if (planMode && PLAN_MODE_BLOCKED_TOOLS.has(String(d.name))) return false
+      return true
+    })
   }
 
   /** 本 turn 模型实际可见的工具名（PTC 坍缩后只有 run_code） */
@@ -2252,6 +2322,20 @@ class AgentImpl implements AgentControl {
     const rawArgs = call?.arguments ?? call?.function?.arguments
     let args = parseToolArgs(rawArgs)
     let name = String(call?.name || call?.function?.name || '')
+    if (TEAM_TOOL_NAMES.has(name) && !this.isTeamSession()) {
+      return {
+        callId,
+        name,
+        result: { ok: false, code: 'TEAM_TOOL_OUT_OF_SCOPE', error: `${name} 仅在 Agent Teams 会话中可用；普通智能体不应调用团队工具` },
+      }
+    }
+    if (getAgentPlanMode(this.id) && PLAN_MODE_BLOCKED_TOOLS.has(name)) {
+      return {
+        callId,
+        name,
+        result: { ok: false, code: 'PLAN_MODE_READ_ONLY', error: `计划模式为只读：${name} 在计划批准前不可执行。请先用 update_plan 完善计划，再调用 exit_plan_mode 请求批准。` },
+      }
+    }
     // 有的 provider 会把 XML 形态的参数原文塞进 arguments：能从 <parameter=...> 里
     // 提出真实参数时直接修复，不要因为 JSON 不合法就拒绝整个调用。
     if (args && typeof args === 'object' && typeof args._raw === 'string') {
@@ -2725,6 +2809,9 @@ class AgentImpl implements AgentControl {
       turn: this.turnCount,
       step: this.stepInTurn,
       plan: this._plan,
+      planMode: getAgentPlanMode(this.id),
+      tokenUsage: { ...this.usageTotals },
+      goal: getAgentGoal(this.id),
       todos: this._todos,
       runReport: this._runReport,
       lastError: this.lastError,
@@ -3007,6 +3094,7 @@ export function requestQuestions(agentId: string, questions: AskUserQuestion[], 
  * 若回调 `requestQuestions` 会再次进入拦截链，形成 "next() → 再拦截" 的递归。
  */
 export function requestQuestionsDirect(agentId: string, questions: AskUserQuestion[], digest?: string): Promise<AskUserAnswer[]> {
+  pauseGoalForHuman(agentId)
   return new Promise<AskUserAnswer[]>((resolve, reject) => {
     const askId = `ask-${randomUUID()}`
     let map = pendingQuestions.get(agentId)
@@ -3028,8 +3116,10 @@ export function resolveAnswer(agentId: string, askId: string, answer: string, an
   if (isPlanReviewId(askId)) {
     // 计划评审走同一条通道（id 前缀 review-）：message 是裁决，answers[0].custom 是反馈。
     // 会话还活着 → 交给挂起的工具；已经结束（进程重启后恢复的那条）→ 补记裁决进日志。
-    return resolvePlanReview(agentId, askId, answer, answers)
+    const ok = resolvePlanReview(agentId, askId, answer, answers)
       || recordPlanReviewForFinishedSession(agentId, askId, answer, answers)
+    if (ok) resumeGoalAfterHuman(agentId)
+    return ok
   }
   const map = pendingQuestions.get(agentId)
   const p = map?.get(askId)
@@ -3040,6 +3130,7 @@ export function resolveAnswer(agentId: string, askId: string, answer: string, an
     ? coerceAskAnswers(answers, p.questions)
     : coerceAskAnswers([{ id: p.questions[0]?.id, selected: [], custom: answer }], p.questions)
   p.resolve(batch)
+  resumeGoalAfterHuman(agentId)
   return true
 }
 
@@ -3088,6 +3179,7 @@ const pendingPlanReviews = new Map<string, Map<string, PendingPlanReview>>()
  * 因此"待评审"是日志折叠出来的事实——进程重启后仍能被恢复，而不是凭空消失。
  */
 export function requestPlanReview(agentId: string, plan: string): Promise<PlanReviewOutcome> {
+  pauseGoalForHuman(agentId)
   return new Promise<PlanReviewOutcome>((resolve, reject) => {
     const reviewId = `${PLAN_REVIEW_ID_PREFIX}${randomUUID()}`
     let map = pendingPlanReviews.get(agentId)
@@ -3277,6 +3369,8 @@ export function getAgentState(id: string): AgentStateView | undefined {
     turn: 0,
     step: 0,
     plan: replay.plan,
+    planMode: getAgentPlanMode(id),
+    goal: getAgentGoal(id),
     todos: replay.todos,
     runReport: replay.runReport,
   }
@@ -3501,4 +3595,85 @@ export function setAgentRunReport(agentId: string, report: RunReport | null): bo
 export function getAgentTodos(agentId: string): TodoItem[] {
   const agent = agents.get(agentId)
   return agent ? agent.getTodos() : []
+}
+
+// ---------------------------------------------------------------------------
+// Goal 模式：会话级持久目标 + 自动轮次驱动（对齐 DSH 的 goal / goal-round-driver）
+// ---------------------------------------------------------------------------
+const agentGoals = new Map<string, AgentGoal>()
+const agentPlanModes = new Set<string>()
+
+/** 因等待人工输入/计划评审而自动暂停的目标（回答后自动恢复） */
+const goalPausedForHuman = new Set<string>()
+
+function pauseGoalForHuman(agentId: string): void {
+  const goal = getAgentGoal(agentId)
+  if (!goal || goal.status !== 'active') return
+  setAgentGoal(agentId, { status: 'paused' })
+  goalPausedForHuman.add(agentId)
+}
+
+function resumeGoalAfterHuman(agentId: string): void {
+  if (!goalPausedForHuman.delete(agentId)) return
+  const goal = getAgentGoal(agentId)
+  if (goal?.status === 'paused') setAgentGoal(agentId, { status: 'active' })
+}
+
+/** 子智能体目录变更通知（供右侧栏实时刷新，不必轮询） */
+export function notifySubagentChanged(parentId: string): void {
+  if (!parentId) return
+  emitTo(parentId as any, 'agent/subagent', { parentId })
+}
+
+export function getAgentPlanMode(agentId: string): boolean {
+  return agentPlanModes.has(agentId)
+}
+
+/** 开关计划模式并广播；进入后写文件 / 执行命令类工具在模型可见集与执行层都会被拒绝 */
+export function setAgentPlanMode(agentId: string, enabled: boolean): boolean {
+  if (!agentId) return false
+  if (enabled) agentPlanModes.add(agentId)
+  else agentPlanModes.delete(agentId)
+  emitTo(agentId as any, 'agent/plan-mode', { enabled: !!enabled })
+  return true
+}
+
+export function getAgentGoal(agentId: string): AgentGoal | null {
+  return agentGoals.get(agentId) || null
+}
+
+/**
+ * 创建 / 更新 / 清除目标并广播。
+ * - patch 为 null：清除
+ * - 新建时缺省 active；maxRounds 夹在 1..50
+ */
+export function setAgentGoal(
+  agentId: string,
+  patch: Partial<Omit<AgentGoal, 'id' | 'createdAt' | 'updatedAt'>> | null,
+): AgentGoal | null {
+  if (patch === null) {
+    agentGoals.delete(agentId)
+    try { sessionLog.append(agentId, 'goal/write', { goal: null }) } catch { /* 忽略 */ }
+    emitTo(agentId as any, 'agent/goal', { goal: null })
+    return null
+  }
+  const prev = agentGoals.get(agentId) || null
+  const text = String(patch.text ?? prev?.text ?? '').trim()
+  if (!text) return prev
+  const status = (patch.status ?? prev?.status ?? 'active') as AgentGoalStatus
+  const maxRounds = Math.max(1, Math.min(50, Math.round(Number(patch.maxRounds ?? prev?.maxRounds ?? 8) || 8)))
+  const rounds = Math.max(0, Math.min(maxRounds, Math.round(Number(patch.rounds ?? prev?.rounds ?? 0) || 0)))
+  const next: AgentGoal = {
+    id: prev?.id || `goal-${randomUUID()}`,
+    text,
+    status,
+    rounds,
+    maxRounds,
+    createdAt: prev?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+  }
+  agentGoals.set(agentId, next)
+  try { sessionLog.append(agentId, 'goal/write', { goal: next }) } catch { /* 日志不可用时仍保留内存状态 */ }
+  emitTo(agentId as any, 'agent/goal', { goal: next })
+  return next
 }

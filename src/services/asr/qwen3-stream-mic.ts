@@ -10,6 +10,7 @@
 // 客户端分段：体感为「说完一句、停顿约 0.5~1.5s 出字」，而非逐字上屏。
 
 import { pcm16kToWavBlob, runQwen3Gradio, type Qwen3GradioOptions } from '@/services/asr/qwen3-gradio'
+import { openMicrophone } from '@/services/asr/micDevice'
 
 const RATE = 16000
 
@@ -111,13 +112,11 @@ export class Qwen3SegmentMicSession {
     if (this.processor) return
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前环境不支持麦克风')
     if (!this.micStream || !this.micStream.getAudioTracks().some((t) => t.readyState === 'live')) {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          sampleRate: RATE,
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-        },
+      this.micStream = await openMicrophone({
+        sampleRate: RATE,
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
       })
     }
     const audioContext = new AudioContext({ sampleRate: RATE })

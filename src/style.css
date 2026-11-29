@@ -486,6 +486,10 @@ p{
   height: 100%;
   overflow: hidden;
   position: relative;
+  /* 与顶部 mainPanel 组成完整外框；中间共用的那条边只由 mainPanel 的底边绘制，避免 2px 双线 */
+  box-sizing: border-box;
+  border: 1px solid var(--borderColor);
+  border-top: none;
 }
 
 .button{ /*按钮样式*/

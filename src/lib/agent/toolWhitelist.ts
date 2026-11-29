@@ -10,7 +10,7 @@
  */
 
 import { AGENT_TOOL_REGISTRY, type AgentToolInfo } from '@/services/agentSkills'
-import { getPluginToolNames } from '@/lib/agent/capabilities'
+import { getPluginToolNames, pluginToolsRevision } from '@/lib/agent/capabilities'
 import { pluginDisplayName, pluginToolScopes } from '@/lib/plugin/runtime'
 
 /** 工具行：静态注册表项，或插件提供的工具（后者带来源标签） */
@@ -47,6 +47,8 @@ export function pluginToolRows(
 
 /** 内置行 + 插件行的合并列表（界面按这个渲染，启用判定也按它） */
 export function whitelistToolRows(): WhitelistToolRow[] {
+  // 读取响应式版本号：插件工具晚于工具管理挂载时，allRows computed 仍会重建
+  void pluginToolsRevision.value
   return [
     ...(AGENT_TOOL_REGISTRY as WhitelistToolRow[]),
     ...pluginToolRows(getPluginToolNames(), pluginToolScopes.value),

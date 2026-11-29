@@ -9,6 +9,7 @@
 
 import { FunasrOnlineRuntime } from '@/services/asr/funasr-online'
 import { loadFunasrOnline } from '@/services/asr/funasr-online-ipc'
+import { openMicrophone } from '@/services/asr/micDevice'
 
 const STEP = 9600 // 600ms @16k
 /** 能量（RMS）阈值：超过算「有声」 */
@@ -129,13 +130,11 @@ export class FunasrOnlineMicSession {
     if (this.processor) return
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('当前环境不支持麦克风')
     if (!this.micStream || !this.micStream.getAudioTracks().some((t) => t.readyState === 'live')) {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          sampleRate: 16000,
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true
-        }
+      this.micStream = await openMicrophone({
+        sampleRate: 16000,
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
       })
     }
     const audioContext = new AudioContext({ sampleRate: 16000 })

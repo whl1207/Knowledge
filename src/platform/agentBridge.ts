@@ -12,7 +12,7 @@
  * 列表，执行细节（循环/工具/状态）都在 agent 循环 + 本桥接层。
  */
 
-import type { AgentEvent, AgentOptions, AgentStateView, AgentStatus, AgentStepUsage, TodoItem, AgentCompactionKind, AskUserAnswer, AskUserQuestion, RunReport } from '@/types/agent'
+import type { AgentEvent, AgentOptions, AgentStateView, AgentStatus, AgentStepUsage, TodoItem, AgentCompactionKind, AskUserAnswer, AskUserQuestion, RunReport, AgentGoal } from '@/types/agent'
 import type { EditDiffPreview } from '@/shared/editDiff'
 import type { PtcRunPreview } from '@/types/tool'
 import { lanAgentTransport } from '@/platform/lanAgentClient'
@@ -32,6 +32,12 @@ interface AgentTransport {
   inject(id: string, content: string): Promise<{ success: boolean }>
   cancel(id: string, cause?: string, keepInbox?: boolean): Promise<{ success: boolean }>
   answer(id: string, askId: string, message?: string, answers?: AskUserAnswer[]): Promise<{ success: boolean }>
+  setGoal?(id: string, patch: Record<string, unknown> | null): Promise<{ goal: AgentGoal | null }>
+  setPlanMode?(id: string, enabled: boolean): Promise<{ enabled: boolean }>
+  subagents?(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot>
+  subagentTranscript?(id: string): Promise<Array<{ role: string; content: string; name?: string }>>
+  resumeSubagent?(parentId: string, childId: string, message: string): Promise<any>
+  closeSubagent?(parentId: string, childId: string): Promise<any>
   dispose(id: string): Promise<{ success: boolean }>
   list(): Promise<any[]>
   state(id: string): Promise<AgentStateView>
@@ -136,6 +142,8 @@ export interface AgentSessionView {
   step: number
   inbox: number
   plan: string | null
+  planMode: boolean
+  goal: AgentGoal | null
   todos: TodoItem[]
   /** 最近一个 turn 的步骤时间线 */
   steps: StepView[]
@@ -225,6 +233,8 @@ function createView(id: string, label?: string): AgentSessionView {
     step: 0,
     inbox: 0,
     plan: null,
+    planMode: false,
+    goal: null,
     todos: [],
     steps: [],
     currentStream: '',
@@ -363,6 +373,8 @@ class AgentBridge {
     view.turn = state.turn
     view.step = state.step
     view.plan = state.plan
+    view.planMode = !!state.planMode
+    view.goal = state.goal
     view.todos = state.todos
     view.inbox = state.pendingInbox
     view.lastError = state.lastError
@@ -429,6 +441,49 @@ class AgentBridge {
 
   async cancel(id: string, cause?: string, keepInbox?: boolean): Promise<void> {
     await this.dshAgent().cancel(id, cause, keepInbox)
+  }
+
+  async setGoal(id: string, patch: Record<string, unknown> | null): Promise<AgentGoal | null> {
+    const t = this.dshAgent()
+    if (!t.setGoal) throw new Error('当前运行方式不支持修改目标')
+    const res = await t.setGoal(id, patch)
+    return res.goal ?? null
+  }
+
+  /** 订阅原始 agent 事件（子智能体目录等轻量 UI 用；调用方负责退订） */
+  onAgentEvent(cb: (ev: AgentEvent) => void): () => void {
+    return this.dshAgent().onEvent(cb)
+  }
+
+  async setPlanMode(id: string, enabled: boolean): Promise<boolean> {
+    const t = this.dshAgent()
+    if (!t.setPlanMode) throw new Error('当前运行方式不支持计划模式')
+    const r = await t.setPlanMode(id, enabled)
+    return !!r?.enabled
+  }
+
+  async subagents(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot> {
+    const t = this.dshAgent()
+    if (!t.subagents) throw new Error('当前运行方式不支持子智能体目录')
+    return await t.subagents(id)
+  }
+
+  async subagentTranscript(id: string): Promise<Array<{ role: string; content: string; name?: string }>> {
+    const t = this.dshAgent()
+    if (!t.subagentTranscript) throw new Error('当前运行方式不支持子智能体会话记录')
+    return await t.subagentTranscript(id)
+  }
+
+  async resumeSubagent(parentId: string, childId: string, message: string): Promise<any> {
+    const t = this.dshAgent()
+    if (!t.resumeSubagent) throw new Error('当前运行方式不支持续聊子智能体')
+    return await t.resumeSubagent(parentId, childId, message)
+  }
+
+  async closeSubagent(parentId: string, childId: string): Promise<any> {
+    const t = this.dshAgent()
+    if (!t.closeSubagent) throw new Error('当前运行方式不支持关闭子智能体')
+    return await t.closeSubagent(parentId, childId)
   }
 
   async answer(id: string, askId: string, message?: string, answers?: AskUserAnswer[]): Promise<void> {
@@ -778,6 +833,12 @@ class AgentBridge {
         break
       case 'agent/plan':
         view.plan = ev.payload.plan
+        break
+      case 'agent/plan-mode':
+        view.planMode = !!ev.payload.enabled
+        break
+      case 'agent/goal':
+        view.goal = ev.payload.goal
         break
       case 'agent/todos':
         view.todos = ev.payload.todos

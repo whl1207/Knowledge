@@ -7,6 +7,28 @@
 
 ---
 
+## 2026-11-28
+
+### Added
+
+- **Goal mode**: a session keeps a persistent goal in the session log, advances rounds automatically while unfinished, and pauses at the limit; Goal & Plan shows status and rounds and supports editing the limit, pause, resume, complete and clear.
+- **Subagents panel**: a new right-sidebar Subagents tab shows the child-agent tree, status, duration, tokens, full transcript and output, with follow-up, stop and close actions; the catalog survives restarts as read-only history.
+- **Subagent continuation**: added `resume_subagent` and `close_subagent`; foreground children keep their context after finishing, and `list_agents` also shows idle continuable children.
+- **Plan mode**: a new read-only plan mode blocks file writes, command execution, PTC and export until the plan is approved; the Goal & Plan tab can toggle it.
+- **Plan review in the sidebar**: plans no longer open a global modal; approve, revise and dismiss now happen in the right-sidebar Goal & Plan tab.
+
+### Improved
+
+- **Grouped drag ordering**: conversations can be reordered inside workspace groups and groups can be reordered; dragging across groups moves the conversation to that workspace.
+- **Tool management coverage**: added the scheduled-task, plan-mode and Agent Teams tools, so tool management lists 88 available tools; Agent Teams tools default to off.
+
+### Fixed
+
+- **Grouped order reverting**: dragging inside a workspace group now keeps the new order.
+- **Tool count mismatch**: resolved the 87 registered vs 73 manageable tool discrepancy.
+
+---
+
 ## 2026-11-27
 
 ### Added

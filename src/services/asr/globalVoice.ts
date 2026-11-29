@@ -24,6 +24,7 @@ import { formatBinding, matchesKeyboardEvent, normalizeEventKey, parseBinding } 
 // 备选组合与默认值同源（见 src/shared/asrShortcut.ts），别在这里再写一份
 import { ASR_SHORTCUT_FALLBACKS } from '@/shared/asrShortcut'
 import { createASRManager, type ASRManager } from './manager'
+import { onMicLevel, setMicLevelActive } from './micLevel'
 import {
   installVoiceTargetTracking,
   insertVoiceText,
@@ -45,6 +46,10 @@ export const voiceState = reactive({
   /** 落点是否已锁定（没有落点时结果只能复制到剪贴板） */
   hasTarget: false,
   /** 流式引擎的实时文本（这句话还没落定时显示在浮层里） */
+  /** 麦克风实时电平（0..1）：浮层波形随说话大小变化 */
+  level: 0,
+  /** 设置页配置的悬浮框宽度（同步到系统悬浮窗，改完立即生效） */
+  floatWidth: 270,
   partial: '',
   /** 浮层里的一次性短提示（如「已输入」）；错误 / 配置缺失一律走 ElMessage，不在浮层显示 */
   notice: '',
@@ -79,6 +84,8 @@ let pendingDeliveries = 0
 /** 引擎是否已经回到空闲（流式引擎会先给文本、随后才 idle） */
 let engineIdle = true
 let stopConfigWatch: (() => void) | null = null
+let micLevelOff: (() => void) | null = null
+let micLevelPhaseStop: (() => void) | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let inited = false
 /** 刚刚失败（缺配置 / 报错）后的冷却截止时间：这段时间内不再重试，避免按住时提示刷屏 */
@@ -103,6 +110,8 @@ function serializeVoiceState() {
     mode: voiceState.mode,
     targetLabel: voiceState.targetLabel,
     hasTarget: voiceState.hasTarget,
+    level: voiceState.level,
+    floatWidth: voiceState.floatWidth,
     partial: voiceState.partial,
     notice: voiceState.notice,
     shortcutDisplay: voiceState.shortcutDisplay,
@@ -290,6 +299,7 @@ async function deliverFinal(text: string): Promise<void> {
 /** 结束会话：复位全部会话态（浮层随之收起） */
 function finishSession(): void {
   voiceState.phase = 'idle'
+  voiceState.level = 0
   voiceState.partial = ''
   sessionTarget = null
   voiceState.hasTarget = false
@@ -480,6 +490,15 @@ export function cancelVoice(): void {
   engineIdle = true
   finishSession()
   publishVoiceState(true)
+}
+
+/** 设置页切换录音设备后：结束当前会话并丢弃缓存的麦克风流，下一次录音用新设备重建 */
+export function resetVoiceMicrophone(): void {
+  if (overlayMirror) return
+  cancelVoice()
+  try { manager?.destroy() } catch { /* 忽略 */ }
+  manager = null
+  engineIdle = true
 }
 
 /** 热键的一次触发：录音中 → 结束；空闲 → 开始（桌面系统级快捷键只有「按下」，无法探测弹起） */
@@ -816,12 +835,28 @@ export function initGlobalVoice(storeInstance: any): void {
   installHotkeyListeners()
   if (!inited) {
     inited = true
+    micLevelOff?.()
+    micLevelOff = onMicLevel((level) => {
+      voiceState.level = voiceState.phase === 'listening' ? level : 0
+    })
+    micLevelPhaseStop?.()
+    micLevelPhaseStop = watch(
+      () => voiceState.phase,
+      (phase) => { setMicLevelActive(phase === 'listening') },
+      { immediate: true },
+    )
     // 设置里改了快捷键 / 引擎参数：立刻生效（不需要重启）
+    {
+      const n = Number(storeInstance?.AIconfig?.asr?.floatWidth)
+      voiceState.floatWidth = Number.isFinite(n) ? Math.max(160, Math.min(600, Math.round(n))) : 270
+    }
     stopConfigWatch = watch(
       () => JSON.stringify(storeInstance?.AIconfig?.asr || {}),
       (_json, prev) => {
         if (prev === undefined) return // 首次只建立基线
         manager?.updateConfig?.(storeInstance.AIconfig.asr)
+        const n = Number(storeInstance?.AIconfig?.asr?.floatWidth)
+        voiceState.floatWidth = Number.isFinite(n) ? Math.max(160, Math.min(600, Math.round(n))) : 270
         void syncShortcut()
       },
     )
@@ -842,6 +877,12 @@ export function disposeGlobalVoice(): void {
     removeHotkeyListeners()
     stopConfigWatch?.()
     stopConfigWatch = null
+    micLevelOff?.()
+    micLevelOff = null
+    micLevelPhaseStop?.()
+    micLevelPhaseStop = null
+    setMicLevelActive(false)
+    voiceState.level = 0
     // 刻意不注销宿主快捷键：快捷键注册在**主进程**（整个应用一份），
     // 而本函数可能因为某个窗口（设置 / 文件窗口）关闭而被调用——那样会把主窗口的热键一起注销掉。
     // 主进程随应用退出自然回收，改键走 syncShortcut() 的先注销再注册。

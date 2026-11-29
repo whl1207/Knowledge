@@ -12,7 +12,7 @@
  * `electron/main/session-log.ts`。
  */
 
-import type { RunReport, TodoItem } from '@/types/agent'
+import type { AgentGoal, RunReport, TodoItem } from '@/types/agent'
 
 // ---------------------------------------------------------------------------
 // 事件目录
@@ -38,6 +38,7 @@ export type SessionEventType =
   | 'context/compaction' // 上下文压缩（旧轮次摘要；deriveMessages 据此替换被覆盖区间）
   | 'agent/status' // agent 生命周期状态（idle/running/stopping/disposed）
   | 'plan/write' // 执行计划整值写入（update_plan / exit_plan_mode；最后一条胜出）
+  | 'goal/write' // 会话目标整值写入（create_goal / update_goal；最后一条胜出，null = 清除）
   | 'todo/write' // 待办清单整值写入（update_todo；最后一条胜出）
   | 'report/write' // 运行状态整值写入（report_run；最后一条胜出，null = 清除）
   | 'plan/review' // 计划评审开启（exit_plan_mode 提交，等待用户裁决）
@@ -200,6 +201,7 @@ export interface SessionEventMap {
    * 单一写入口：`AgentImpl.setPlan()`（update_plan / exit_plan_mode 工具都经过它）。
    */
   'plan/write': { plan: string | null }
+  'goal/write': { goal: AgentGoal | null }
   /**
    * 待办清单写入（整值替换，最后一条胜出）。`todos=[]` = 清单已清空。
    * 单一写入口：`AgentImpl.setTodos()`（update_todo 工具）。

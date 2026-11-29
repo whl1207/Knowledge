@@ -1024,6 +1024,10 @@ export const usestore = defineStore('data', {
             asr: {
                 type: 'onnx-whisper' as 'whisper-api' | 'whisper-local' | 'onnx-whisper' | 'qwen3-asr' | 'funasr-online',
                 language: 'zh-CN',
+                // 录音设备（麦克风）设备 id；空 = 系统默认。多麦克风时用于避免选错设备
+                inputDeviceId: '',
+                // 语音输入悬浮框宽度（px；160~600）
+                floatWidth: 270,
                 continuous: false,
                 autoSend: false,
                 // 标点校验模式（全局，对所有识别引擎生效）：none=无 / local=本地ct-punc / llm=大模型

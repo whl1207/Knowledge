@@ -221,6 +221,16 @@ export function projectTodos(ownerChat: any, v: any): void {
  * 与待办清单同样随聊天存档落盘：会话日志是会话内的事实源，
  * 聊天存档是跨会话的事实源；重开聊天时后者作为 seed 回到新会话（再落盘一条 plan/write）。
  */
+export function projectPlanMode(ownerChat: any, v: any): void {
+  if (!ownerChat) return
+  ownerChat.agentPlanMode = !!v?.planMode
+}
+
+export function projectGoal(ownerChat: any, v: any): void {
+  if (!ownerChat) return
+  ownerChat.agentGoal = v?.goal ?? null
+}
+
 export function projectPlan(ownerChat: any, v: any): void {
   if (!ownerChat) return
   if (typeof v.plan === 'string') ownerChat.agentPlan = v.plan
