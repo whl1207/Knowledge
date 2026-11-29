@@ -704,7 +704,7 @@ import {
 import { ensureDefaultAgentPresetFolder, resetAgentPresetFolderToDefault, isDefaultAgentPresetFolder } from '@/composables/useDefaultStorage'
 import { renderLoopSections, SKILL_AGENT_DEFAULT_TOOLS } from '@/lib/agent/skill'
 import { assembleAgentSystemPrompt } from '@/lib/agent/promptContext'
-import { estimateTokens } from '@/shared/contextBudget'
+import { estimateAgentSeedTokens, getTokenScale } from '@/lib/contextUsage'
 import { AGENT_MAX_STEPS_MAX, DEFAULT_AGENT_MAX_STEPS } from '@/shared/agent-loop-rounds'
 import { BUILTIN_AGENT_PRESET_IDS, isBuiltinAgentPreset, resetBuiltinAgentPreset, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
 import { FOLLOW_DEFAULT_LLM, deepSeekStyleOf, normalizeLlmTypeList, presetFollowsDefaultLlm } from '@/shared/llmSources'
@@ -1498,16 +1498,25 @@ const promptTokenEstimate = computed(() => {
     provider: p.llmType || undefined,
     workspace: store.root || undefined,
   })
-  return estimateTokens(assembled.systemPrompt)
+  // 与实际请求同一口径：system prompt + 每个工具的 function schema。
+  // 之前只算 Prompts 文本，通用智能体少算了整套工具 schema，所以显示值明显偏小。
+  const base = estimateAgentSeedTokens({
+    systemPrompt: assembled.systemPrompt,
+    tools: assembled.tools,
+  })
+  // 本地模型 tokenizer 与字符启发式有系统偏差，沿用运行期记住的校准系数。
+  const provider = p.llmType || store.AIconfig?.llm?.type
+  const model = p.model || (store.AIconfig?.llm as any)?.model
+  return Math.ceil(base * Math.max(1, getTokenScale(provider, model)))
 })
 const promptTokenLabel = computed(() => {
   const zh = store.locales === 'zh'
   const n = promptTokenEstimate.value.toLocaleString()
-  return zh ? `系统提示词 ≈ ${n} tokens` : `System prompt ≈ ${n} tokens`
+  return zh ? `系统提示词 + 工具 schema ≈ ${n} tokens` : `System prompt + tool schemas ≈ ${n} tokens`
 })
 const promptTokenTitle = computed(() => store.locales === 'zh'
-  ? '按当前系统提示词 / 工具 / 技能 / 知识库配置实时估算（不含对话历史与工具 schema）'
-  : 'Live estimate from the current system prompt / tools / skills / knowledge-base config (excludes chat history and tool schemas)')
+  ? '按当前系统提示词、工具 function schema、技能 / 知识库配置实时估算（不含对话历史）'
+  : 'Live estimate from the current system prompt, tool function schemas, skills and knowledge-base config (excludes chat history)')
 /** 预览：渲染指令段为最终 system prompt */
 const loopPromptPreview = computed(() => {
   const p = selected.value
