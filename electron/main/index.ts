@@ -327,6 +327,24 @@ let crashDialogOpen = false
 app.on('render-process-gone', (_event, webContents, details) => {
   const reason = String(details?.reason || 'unknown')
   appendCrashLog(`render-process-gone reason=${reason} exitCode=${details?.exitCode}`)
+  // 下次再遇到 OOM 时至少能知道是哪个页面 / 哪个 URL，而不是只有一行 reason。
+  try {
+    appendCrashLog(`renderer url=${webContents.getURL() || ''} title=${webContents.getTitle() || ''}`)
+    const memoryInfo = (webContents as any).getProcessMemoryInfo?.()
+    if (memoryInfo?.then) {
+      void memoryInfo.then((info) => {
+        appendCrashLog(`renderer memory=${JSON.stringify(info)}`)
+      }).catch(() => { /* 进程已退出 */ })
+    }
+    try {
+      const metrics = app.getAppMetrics().map((m) => ({
+        pid: m.pid,
+        type: m.type,
+        memoryKB: m.memory?.workingSetSize || 0,
+      }))
+      appendCrashLog(`app metrics=${JSON.stringify(metrics)}`)
+    } catch { /* 忽略 */ }
+  } catch { /* 忽略 */ }
   if (reason === 'clean-exit') return
   if (crashDialogOpen) return
   const target = BrowserWindow.fromWebContents(webContents)

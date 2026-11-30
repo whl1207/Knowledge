@@ -1249,14 +1249,22 @@
 
   // ---- 展开状态持久化（按仓库根路径隔离，避免切换仓库后残留旧路径） ----
   const EXPAND_STORAGE_KEY = 'treeExpanded'
+  /**
+   * 单仓库最多恢复多少个展开目录。
+   * 展开状态会持久化，超大工作区里用户可能累计展开成千上万个目录；启动时逐个 lazy load
+   * 会让渲染进程同时持有大量节点并持续发 IPC，是已知的 OOM 来源之一。
+   * 超过上限时只保留最近展开的目录（数组尾部）。
+   */
+  const MAX_EXPANDED_KEYS = 500
 
   /** 读取指定仓库的展开状态 */
   const loadExpandedKeys = (root: string) => {
     try {
       const map = JSON.parse(localStorage.getItem(EXPAND_STORAGE_KEY) || '{}')
-      const keys = Array.isArray(map[root]) ? map[root] : []
+      const raw = Array.isArray(map[root]) ? map[root].filter((k: any) => typeof k === 'string' && k) : []
+      const keys = raw.slice(-MAX_EXPANDED_KEYS)
       // 右侧栏只有当前工作区一个根：默认展开它，打开就是文件列表，而不是一个折叠的根目录
-      expandedKeys.value = scoped.value && root && !keys.includes(root) ? [root, ...keys] : keys
+      expandedKeys.value = scoped.value && root && !keys.includes(root) ? [root, ...keys].slice(-MAX_EXPANDED_KEYS) : keys
     } catch {
       expandedKeys.value = []
     }
@@ -1268,7 +1276,7 @@
     if (!root) return
     try {
       const map = JSON.parse(localStorage.getItem(EXPAND_STORAGE_KEY) || '{}')
-      map[root] = [...expandedKeys.value]
+      map[root] = [...expandedKeys.value].slice(-MAX_EXPANDED_KEYS)
       localStorage.setItem(EXPAND_STORAGE_KEY, JSON.stringify(map))
     } catch { /* 忽略存储异常 */ }
   }
@@ -1307,6 +1315,9 @@
     if (data?.remote) return
     if (!expandedKeys.value.includes(data.path)) {
       expandedKeys.value.push(data.path);
+      if (expandedKeys.value.length > MAX_EXPANDED_KEYS) {
+        expandedKeys.value = expandedKeys.value.slice(-MAX_EXPANDED_KEYS)
+      }
       saveExpandedKeys();
     }
   };
