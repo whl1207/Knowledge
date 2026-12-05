@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as fs from 'node:fs'
+import { app } from 'electron'
 import { logInfo } from './log'
 import { registerOwnedAgent, unregisterOwnedAgent } from './plugin-owned-agents'
 import { hasPluginWaterfall, runPluginWaterfall } from './plugin-waterfall'
@@ -608,6 +609,14 @@ async function acquireBackendLease(key: string): Promise<() => void> {
 
 type InboxItem = { kind: 'user' | 'steer' | 'inject'; content: string; source?: string; images?: string[] }
 
+/** 把智能体事件绑定到所属聊天的唯一物理日志（chats/<id>/session.jsonl） */
+function bindAgentChatLog(sessionId: string, chatId?: string): void {
+  const id = String(chatId || '').trim()
+  if (!id) return
+  const safe = encodeURIComponent(id).replace(/%/g, '_')
+  sessionLog.bindSessionFile(sessionId, join(app.getPath('userData'), 'chats', safe, 'session.jsonl'))
+}
+
 class AgentImpl implements AgentControl {
   readonly id: AgentId
   readonly options: AgentOptions
@@ -737,6 +746,7 @@ class AgentImpl implements AgentControl {
 
   constructor(options: AgentOptions, init: { id?: string; resume?: boolean } = {}) {
     this.id = brand(init.id || `agent-${randomUUID()}`)
+    bindAgentChatLog(this.id, options.chatId)
     this.options = { ...options, sessionId: this.id, resume: false }
     this.sessionSignature = agentSessionSignature(options)
     // 估算校准系数的初始值：渲染层按「来源 + 模型」记住上次实测值（本地后端 tokenizer 偏差可达 ±30%）
@@ -1187,7 +1197,15 @@ class AgentImpl implements AgentControl {
         }
 
         sessionLog.append(this.id, 'step/end', { turn, step, toolCalls: toolCallsCount })
-        this.emit('agent/step-end', { turn, step, toolCalls: toolCallsCount, usage: result.usage, tokenScale: this.tokenScale, genMs })
+        this.emit('agent/step-end', {
+          turn,
+          step,
+          toolCalls: toolCallsCount,
+          usage: result.usage,
+          tokenScale: this.tokenScale,
+          genMs,
+          ttftMs: result.ttftMs,
+        })
 
         // 工具调用欠一次请求（继续下一 step 携带工具结果），
         // 或运行期间收到了 steer（转向下一 step）→ 继续
@@ -1900,7 +1918,7 @@ class AgentImpl implements AgentControl {
    * （最多 OVERFLOW_RETRY_LIMIT 次）。把原本的“直接中断”变成自愈；
    * 压缩不可行（可压缩内容不足 / 摘要失败）时抛回原错误，不掩盖真实原因。
    */
-  private async runStepWithOverflowRetry(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string }> {
+  private async runStepWithOverflowRetry(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string; ttftMs?: number }> {
     let current = messages
     for (let attempt = 0; ; attempt++) {
       try {
@@ -1955,7 +1973,7 @@ class AgentImpl implements AgentControl {
    * runStep 外层：对远程自托管后端做在途并发限流——
    * 多个 agent（批量多线程）同时压向同一远端 LM Studio 时排队请求，避免空回/500。
    */
-  private async runStep(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string }> {
+  private async runStep(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string; ttftMs?: number }> {
     const provider = this.options.provider
     const cfg: any = this.options.config || {}
     // 自托管后端取实际服务地址（lmstudio/openai/... 用 base_url；ollama 用 model_url；custom 用 api_url/base_url）
@@ -1972,7 +1990,7 @@ class AgentImpl implements AgentControl {
     }
   }
 
-  private async runStepInner(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string }> {
+  private async runStepInner(messages: any[]): Promise<{ content: string; toolCalls: any[]; reasoning?: string; usage?: AgentStepUsage; finishReason?: string; ttftMs?: number }> {
     const { provider, config } = this.options
     this.lastRequestRoute = {
       provider,
@@ -2010,12 +2028,18 @@ class AgentImpl implements AgentControl {
       let reasoning: string | undefined
       // 结束原因（finish_reason）：length = 被 max_tokens / 模型上下文截断（“没推理完就结束”的典型原因）
       let finishReason = ''
+      // 首 token 延迟：预填充/解码速度拆分的分母。必须是第一个 reasoning/tool/正文增量，
+      // 不能等 onComplete，否则会把整个解码阶段算进预填充。
+      const attemptStartedAt = Date.now()
+      let firstTokenAt = 0
+      const markFirstToken = () => { if (!firstTokenAt) firstTokenAt = Date.now() }
 
       const callbacks: any = {
         signal,
         tools,
         toolChoice: 'auto',
         onStream: (chunk: string) => {
+          markFirstToken()
           content += chunk
           this.queueAssistantChunk(chunk)
           this.emit('assistant/chunk', { content: chunk })
@@ -2025,18 +2049,21 @@ class AgentImpl implements AgentControl {
           }
         },
         onReasoning: (text: string) => {
+          markFirstToken()
           reasoning = text
           logInfo('agent-reasoning', `id=${this.id} chars=${text.length}`)
           // 思维链流式：把全量累积文本广播给渲染进程（前端按 step 时间线插入思考单元）
           this.emit('assistant/reasoning', { text })
         },
         onToolCalls: (calls: any[]) => {
+          markFirstToken()
           toolCalls = calls || []
         },
         // 工具参数流式增量（function calling）：write_file 等长内容工具在模型生成参数期间
         // 实时透传渲染进程，前端立即显示 tool-box + 流式代码内容（不再等整段参数生成完）。
         // 同时在本进程累积原文：部分本地网关最终 tool_calls 会丢参/截断，用它兜底。
         onToolCallArgs: (callId: string, name: string, argsFragment: string) => {
+          markFirstToken()
           const id = String(callId || '')
           if (id) {
             const prev = this.streamedArgs.get(id) || ''
@@ -2206,7 +2233,14 @@ class AgentImpl implements AgentControl {
           // 被 max_tokens / 模型上下文截断：正文可能为空或不完整，明确告警而不是静默当作正常完成
           console.warn(`[agent] LLM 输出被截断（finish_reason=length，provider=${provider}，正文 ${(content || '').length} 字符）：请增大 max_tokens，或在本地推理服务中提高模型加载的上下文长度`)
         }
-        return { content, toolCalls, reasoning, usage: stepUsage, finishReason }
+        return {
+        content,
+        toolCalls,
+        reasoning,
+        usage: stepUsage,
+        finishReason,
+        ttftMs: firstTokenAt ? Math.max(1, firstTokenAt - attemptStartedAt) : undefined,
+      }
       } catch (err: any) {
         const msg = err?.message || String(err)
         // 仅当失败前未产出任何内容（内容/工具/推理均为空）时重试——
@@ -2466,6 +2500,19 @@ class AgentImpl implements AgentControl {
         name,
         diagnostic: true,
         result: { ok: false, error: 'run_code 只在 PTC（代码模式）下可用；请按当前工具列表逐项调用', code: 'DENIED' },
+      }
+    }
+
+    // DSH checkpoint：tool/call 必须先真正落盘，再执行可能产生外部副作用的工具。
+    // flush 失败时 fail-closed，不进入工具 body。
+    try {
+      await sessionLog.flush(this.id)
+    } catch (e: any) {
+      return {
+        callId,
+        name,
+        diagnostic: true,
+        result: { ok: false, error: `工具调用日志落盘失败，已阻止执行：${e?.message || String(e)}`, code: 'CHECKPOINT_FAILED' },
       }
     }
 

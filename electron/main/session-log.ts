@@ -88,13 +88,47 @@ class SessionLogStore {
   private needsLeadingNewline = new Set<string>()
   /** 目录只建一次（append 是热路径） */
   private dirReady = false
+  /** 聊天绑定的自定义文件：同一个聊天下聊天事件与智能体事件共用这一份 JSONL */
+  private sessionFiles = new Map<string, string>()
+  /** 同一物理文件内的全局 seq（聊天事件 + 智能体事件共用一个计数器） */
+  private nextFileSeq = new Map<string, number>()
 
   private dir(): string {
     return join(app.getPath('userData'), 'session-logs')
   }
 
   private file(sessionId: string): string {
-    return join(this.dir(), `${sanitizeSessionId(sessionId)}.jsonl`)
+    return this.sessionFiles.get(sessionId)
+      || join(this.dir(), `${sanitizeSessionId(sessionId)}.jsonl`)
+  }
+
+  /** 把某个 session 固定到指定文件（聊天存档用：chats/<id>/session.jsonl） */
+  bindSessionFile(sessionId: string, file: string): void {
+    if (!sessionId || !file) return
+    this.sessionFiles.set(sessionId, file)
+  }
+
+  unbindSessionFile(sessionId: string): void {
+    this.sessionFiles.delete(sessionId)
+  }
+
+  /**
+   * 追加一条**原始行**（聊天层自己的事件类型，不走 SessionEvent 类型收窄）。
+   * 与智能体事件共用同一个待写队列，保证同一文件内的行不会交叉。
+   */
+  appendRaw(sessionId: string, line: string): void {
+    this.ensureDir()
+    const file = this.file(sessionId)
+    const seq = this.ensureFileSeq(file)
+    this.nextFileSeq.set(file, seq + 1)
+    try {
+      const value = JSON.parse(line)
+      if (value && typeof value === 'object' && !Number.isInteger(Number(value.seq))) {
+        value.seq = seq
+        line = JSON.stringify(value)
+      }
+    } catch { /* 非 JSON 行按原文追加 */ }
+    this.enqueue(sessionId, line)
   }
 
   private ensureDir(): void {
@@ -233,6 +267,25 @@ class SessionLogStore {
    * 追加一个会话事件（只追加；顺序号自动分配）。
    * 这是唯一写入口——所有模型可见事实都必须经由此处落盘。
    */
+  private ensureFileSeq(file: string): number {
+    const known = this.nextFileSeq.get(file)
+    if (known) return known
+    let max = 0
+    try {
+      const raw = fs.readFileSync(file, 'utf-8')
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const ev = JSON.parse(line)
+          const seq = Number(ev?.seq)
+          if (Number.isInteger(seq) && seq > max) max = seq
+        } catch { /* 忽略损坏行 */ }
+      }
+    } catch { /* 新文件 */ }
+    this.nextFileSeq.set(file, max + 1)
+    return max + 1
+  }
+
   append<K extends SessionEventType>(
     sessionId: string,
     type: K,
@@ -240,7 +293,11 @@ class SessionLogStore {
   ): SessionEvent {
     this.ensureDir()
     const list = this.load(sessionId)
-    const seq = this.nextSeq.get(sessionId) ?? (list.length ? list[list.length - 1].seq + 1 : 1)
+    // seq 是「物理文件内」的全局序号，不是 sessionId 内序号：
+    // 同一聊天文件里的聊天事件和智能体事件必须共享一个递增序列。
+    const file = this.file(sessionId)
+    const seq = this.ensureFileSeq(file)
+    this.nextFileSeq.set(file, seq + 1)
     this.nextSeq.set(sessionId, seq + 1)
     const event = {
       seq,
@@ -379,7 +436,10 @@ class SessionLogStore {
   /** 删除某会话的事件日志（释放会话时调用） */
   remove(sessionId: string): void {
     this.flushAllSync()
+    const boundFile = this.file(sessionId)
+    this.sessionFiles.delete(sessionId)
     this.nextSeq.delete(sessionId)
+    this.nextFileSeq.delete(boundFile)
     this.events.delete(sessionId)
     this.pending.delete(sessionId)
     this.needsLeadingNewline.delete(sessionId)
@@ -507,6 +567,70 @@ class SessionLogStore {
    * - `assistant/chunk` 不参与派生（仅 UI 保真）；
    * - `plan/write` / `todo/write` 不参与派生（会话状态，不是模型消息）。
    */
+  /**
+   * 普通聊天投影：只读 chat/start、chat/update、chat/message 三类事件。
+   * 与 deriveMessages 分开：聊天 UI 是另一份投影，不把 UI 字段塞进模型历史。
+   */
+  projectChat(sessionId: string): any | null {
+    let chat: any = null
+    let messageSeqs: number[] = []
+    const file = this.file(sessionId)
+    let text = ''
+    try { text = fs.readFileSync(file, 'utf-8') } catch { return null }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      let ev: any
+      try { ev = JSON.parse(line) } catch { continue }
+      const type = String(ev?.type || '')
+      const t = String(ev?.t || '')
+      const seq = Number(ev?.seq) || 0
+      if (type === 'chat/start' || t === 'meta' || t === 'snapshot') {
+        const next = type === 'chat/start' ? ev.chat : ev.chat
+        chat = next && typeof next === 'object'
+          ? { ...next, messages: Array.isArray(next.messages) ? next.messages : [] }
+          : { messages: [] }
+        messageSeqs = chat.messages.map(() => 0)
+      } else if ((type === 'chat/update' || t === 'patch') && chat) {
+        chat = { ...chat, ...((type === 'chat/update' ? ev.patch : ev.p) || {}) }
+      } else if ((type === 'chat/message' || t === 'msg') && chat) {
+        const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+        const index = Number(type === 'chat/message' ? ev.index : ev.i)
+        const op = String(type === 'chat/message' ? ev.op : ev.op || '')
+        const message = type === 'chat/message' ? ev.message : ev.m
+        if (op === 'append') {
+          list.push(message)
+          messageSeqs.push(seq)
+        } else if (op === 'replace' && Number.isInteger(index) && index >= 0 && index < list.length) {
+          list[index] = message
+          messageSeqs[index] = seq
+        } else if (op === 'delete' && Number.isInteger(index) && index >= 0 && index < list.length) {
+          list.splice(index, 1)
+          messageSeqs.splice(index, 1)
+        }
+        chat = { ...chat, messages: list }
+      } else if ((t === 'compaction' || t === 'compaction/summary') && chat) {
+        const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+        const fromSeq = Number(ev.fromSeq) || 0
+        const toSeq = Number(ev.toSeq) || 0
+        const from = fromSeq > 0 ? Math.max(0, messageSeqs.findIndex((s) => s >= fromSeq)) : Math.max(0, Number(ev.from) || 0)
+        let to = toSeq > 0 ? -1 : Math.min(list.length - 1, Number(ev.to) || 0)
+        if (toSeq > 0) for (let i = list.length - 1; i >= 0; i -= 1) if (messageSeqs[i] <= toSeq) { to = i; break }
+        if (from >= 0 && to >= from && list.length) {
+          list.splice(from, to - from + 1, {
+            role: 'assistant',
+            content: String(ev.summary || ''),
+            timestamp: Number(ev.ts) || Date.now(),
+            compacted: true,
+          })
+          messageSeqs.splice(from, to - from + 1, seq)
+        }
+        chat = { ...chat, messages: list }
+      }
+    }
+    if (chat) chat.__messageSeqs = messageSeqs
+    return chat
+  }
+
   deriveMessages(sessionId: string): DerivedMessage[] {
     return this.deriveEntries(sessionId).map((e) => e.msg)
   }
@@ -666,7 +790,16 @@ class SessionLogStore {
 
   /** 运行时不变式校验：seq 连续、类型合法、事件有序 */
   assertIntegrity(sessionId: string): SessionLogIntegrity {
-    const events = this.readAll(sessionId)
+    // seq 是「物理文件」内全局序号（聊天事件 + 智能体事件共用），
+    // 不能只检查按 sessionId 过滤后的模型事件，否则聊天事件会造成假空洞。
+    let events: any[] = []
+    try {
+      const raw = fs.readFileSync(this.file(sessionId), 'utf-8')
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue
+        try { events.push(JSON.parse(line)) } catch { /* 半行 */ }
+      }
+    } catch { /* 文件不存在 */ }
     let expected = 1
     for (const ev of events) {
       if (ev.seq !== expected) {

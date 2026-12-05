@@ -1,31 +1,32 @@
 /**
- * chat-store.ts — 聊天存档的主进程存储（**单一事实源**）
+ * chat-store.ts — 聊天存档的主进程存储。
  *
- * 背景：聊天存档原先在渲染层 localStorage（`ai-chats`），设置独立窗口、主窗口、
- * 诊断与备份各自读写同一份 JSON。存档会涨到十几 MB，localStorage 的配额与
- * 「多窗口最后写者赢」都扛不住；自动化任务又需要一份**宿主侧**的存档来投递。
- * 因此把它搬到这里：
+ * 参照 DSH 的 append-only 日志语义：
+ * - 聊天事件和智能体事件共用 chats/<id>/session.jsonl；
+ * - 任何时候都不按文件大小重写日志；
+ * - 旧消息通过一条 compaction 事件在投影层折叠，原始事件仍保留；
+ * - 历史格式只读迁移，迁移后的数据继续追加写入。
  *
- * - 文件：`<userData>/chats.json`，封套 `{ version, savedAt, chats }`；
- * - 写：原子写（`atomic-write`）+ **合并写**（流式回答期间渲染层会高频保存，
- *   这里保证同一时刻只有一次落盘，且总是写最新一份，不排队堆积）；
- * - 读：损坏时**先备份** `chats.json.corrupt-<ts>` 再返回空，绝不静默丢档；
- * - 兼容：旧文件若是裸数组也认；渲染层首次迁移时由它把 localStorage 的存档
- *   通过 `chats:save` 灌进来。
+ * 目录：
+ *   <userData>/chats-index.json          # 会话摘要（不含 messages）
+ *   <userData>/chats/<encoded-id>/session.jsonl
+ *   <userData>/chats/<encoded-id>/chat.jsonl     # 旧版，仅迁移读取
+ *   <userData>/chats.json                        # 旧版单文件，仅首次迁移
  *
- * 与渲染层的关系：渲染层启动时 `chats:load` 读一次，之后每次保存 `chats:save`
- * （防抖）。桌面端 localStorage 不再保存聊天正文；浏览器 / 安卓端没有 IPC，
- * 仍回退 localStorage（见 `src/lib/chatArchive.ts`）。
+ * 兼容：旧 API（loadChats / saveChats / saveChatsSync / clearChats / statChats）
+ * 继续可用；渲染层新增 chats:index / chats:get / chats:save-one / chats:delete。
  */
 
 import { app } from 'electron'
-import { promises as fsp } from 'node:fs'
-import { renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { promises as fsp, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { atomicWrite } from './atomic-write'
+import { sessionLog } from './session-log'
 
-const FILE_NAME = 'chats.json'
-const VERSION = 1
+const LEGACY_FILE = 'chats.json'
+const INDEX_FILE = 'chats-index.json'
+const CHAT_DIR = 'chats'
+const VERSION = 2
 
 export interface ChatArchiveInfo {
   chats: any[]
@@ -33,146 +34,604 @@ export interface ChatArchiveInfo {
   exists: boolean
 }
 
-function archivePath(): string {
-  return join(app.getPath('userData'), FILE_NAME)
+export interface ChatIndexInfo {
+  chats: any[]
+  savedAt: number
+  exists: boolean
 }
 
-/** 待写入的最新一份（合并写：只保留最后一次提交的内容） */
-let dirty: any[] | null = null
-/** 正在进行的写循环（null = 空闲） */
-let inFlight: Promise<void> | null = null
+interface ChatState {
+  chat: any
+  bytes: number
+  lines: number
+}
+
+const stateCache = new Map<string, ChatState>()
+const chatQueues = new Map<string, Promise<void>>()
+/** DSH 式轻量压缩锁：同一聊天压缩期间，聊天保存等待，不允许穿插追加。 */
+const compactionLocks = new Map<string, Promise<void>>()
+let indexMap: Map<string, any> | null = null
+let indexWriteChain: Promise<void> = Promise.resolve()
 let lastSavedAt = 0
 let lastBytes = 0
-/** 上一次留备份的时间（每小时最多复制一份，避免每次保存都拷十几 MB） */
-let lastBackupAt = 0
 
-/** 写新档前留一份 `chats.json.bak`（一小时一次）：存档被错误覆盖时还能手工救回 */
-async function maybeBackup(): Promise<void> {
-  if (Date.now() - lastBackupAt < 3_600_000) return
-  const path = archivePath()
-  try {
-    const st = await fsp.stat(path)
-    if (!st.size) return
-    await fsp.copyFile(path, `${path}.bak`)
-    lastBackupAt = Date.now()
-  } catch { /* 没有旧档 / 复制失败都不影响写入 */ }
+function userData(): string {
+  return app.getPath('userData')
+}
+function indexPath(): string {
+  return join(userData(), INDEX_FILE)
+}
+function legacyPath(): string {
+  return join(userData(), LEGACY_FILE)
+}
+function safeId(id: string): string {
+  // 聊天 id 一般是时间戳；encodeURIComponent 不会带路径分隔符，足以防穿越
+  return encodeURIComponent(String(id || '')).replace(/%/g, '_')
+}
+function chatDir(id: string): string {
+  return join(userData(), CHAT_DIR, safeId(id))
+}
+function logPath(id: string): string {
+  return join(chatDir(id), 'chat.jsonl') // 旧版聊天事件日志（只读迁移）
+}
+function sessionPath(id: string): string {
+  return join(chatDir(id), 'session.jsonl') // 聊天 + 智能体共用的唯一物理日志
+}
+function sessionIdFor(id: string, agentSessionId?: string | null): string {
+  return String(agentSessionId || '').trim() || `chat:${id}`
+}
+/** 会话摘要字段：去掉 messages 和内部懒加载标记 */
+function metaOf(chat: any): any {
+  const meta = { ...(chat || {}) }
+  delete meta.messages
+  delete meta._lazy
+  delete meta._messageCount
+  delete meta._lastMessageAt
+  delete meta.__messageSeqs
+  return meta
 }
 
-async function writeArchive(chats: any[]): Promise<void> {
-  await maybeBackup()
+function lastMessageAtOf(chat: any): number {
+  const list = Array.isArray(chat?.messages) ? chat.messages : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const t = Number(list[i]?.timestamp) || 0
+    if (t) return t
+  }
+  return Number(chat?.createdAt) || 0
+}
+
+function summaryOf(chat: any): any {
+  return {
+    ...metaOf(chat),
+    messageCount: Array.isArray(chat?.messages) ? chat.messages.length : 0,
+    lastMessageAt: lastMessageAtOf(chat),
+  }
+}
+
+function applyEvent(chat: any, event: any): any {
+  if (!event || typeof event !== 'object') return chat
+  const seq = Number(event.seq) || 0
+  if (event.t === 'snapshot' || event.t === 'meta') {
+    const next = event.chat && typeof event.chat === 'object' ? event.chat : {}
+    const messages = Array.isArray(next.messages) ? next.messages : []
+    return { ...next, messages, __messageSeqs: messages.map(() => 0) }
+  }
+  if (!chat) return chat
+  if (event.t === 'patch') {
+    return { ...chat, ...(event.p && typeof event.p === 'object' ? event.p : {}) }
+  }
+  if (event.t === 'msg') {
+    const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+    const seqs = Array.isArray(chat.__messageSeqs) ? [...chat.__messageSeqs] : list.map(() => 0)
+    const index = Number(event.i)
+    if (event.op === 'append') {
+      list.push(event.m)
+      seqs.push(seq)
+    } else if (event.op === 'replace' && Number.isInteger(index) && index >= 0 && index < list.length) {
+      list[index] = event.m
+      seqs[index] = seq
+    } else if (event.op === 'delete' && Number.isInteger(index) && index >= 0 && index < list.length) {
+      list.splice(index, 1)
+      seqs.splice(index, 1)
+    }
+    return { ...chat, messages: list, __messageSeqs: seqs }
+  }
+  // 逻辑压缩：只影响投影，不删除原始事件。区间用事件 seq 定位，避免消息下标漂移。
+  if (event.t === 'compaction' || event.t === 'compaction/summary') {
+    const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+    const seqs = Array.isArray(chat.__messageSeqs) ? [...chat.__messageSeqs] : list.map(() => 0)
+    const fromSeq = Number(event.fromSeq) || 0
+    const toSeq = Number(event.toSeq) || 0
+    const from = fromSeq > 0 ? Math.max(0, seqs.findIndex((s) => s >= fromSeq)) : Math.max(0, Number(event.from) || 0)
+    let to = toSeq > 0 ? -1 : Math.min(list.length - 1, Number(event.to) || 0)
+    if (toSeq > 0) for (let i = list.length - 1; i >= 0; i -= 1) if (seqs[i] <= toSeq) { to = i; break }
+    if (from >= 0 && to >= from && list.length) {
+      list.splice(from, to - from + 1, {
+        role: 'assistant',
+        content: String(event.summary || ''),
+        timestamp: Number(event.ts) || Date.now(),
+        compacted: true,
+      })
+      seqs.splice(from, to - from + 1, seq)
+    }
+    return { ...chat, messages: list, __messageSeqs: seqs }
+  }
+  return chat
+}
+
+function parseLog(text: string): { chat: any; lines: number } {
+  let chat: any = null
+  let lines = 0
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim()
+    if (!line) continue
+    try {
+      const event = JSON.parse(line)
+      chat = applyEvent(chat, event)
+      lines += 1
+    } catch {
+      // 崩溃留下的半行：忽略，下一次写入前由压缩/重写修复
+    }
+  }
+  if (!chat) return { chat: null, lines }
+  if (!Array.isArray(chat.messages)) chat.messages = []
+  return { chat, lines }
+}
+
+async function readState(id: string, force = false, agentSessionId?: string | null): Promise<ChatState | null> {
+  if (!force) {
+    const hit = stateCache.get(id)
+    if (hit) return hit
+  }
+  const sid = sessionIdFor(id, agentSessionId)
+  sessionLog.bindSessionFile(sid, sessionPath(id))
+  if (agentSessionId) await migrateLegacyAgentLog({ id, agentSessionId })
+  const projected = sessionLog.projectChat(sid)
+  if (projected) {
+    stateCache.set(id, { chat: projected, bytes: 0, lines: 0 })
+    return stateCache.get(id) || null
+  }
+  // 旧版 chats/<id>/chat.jsonl：读一次并迁移到共用日志
+  try {
+    const parsed = parseLog(await fsp.readFile(logPath(id), 'utf8'))
+    if (!parsed.chat) return null
+    const state: ChatState = { chat: parsed.chat, bytes: 0, lines: parsed.lines }
+    await writeInitial(parsed.chat)
+    stateCache.set(id, state)
+    return state
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return null
+    throw e
+  }
+}
+
+function cloneJSON<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+async function writeIndexNow(): Promise<void> {
+  if (!indexMap) return
+  const chats = [...indexMap.values()].map((entry) => cloneJSON(entry))
   const payload = { version: VERSION, savedAt: Date.now(), chats }
   const text = JSON.stringify(payload)
-  lastBytes = await atomicWrite(archivePath(), text)
+  await fsp.mkdir(userData(), { recursive: true }).catch(() => {})
+  lastBytes = await atomicWrite(indexPath(), text)
   lastSavedAt = payload.savedAt
 }
 
-async function flushLoop(): Promise<void> {
+function scheduleIndexWrite(): void {
+  indexWriteChain = indexWriteChain
+    .then(() => writeIndexNow())
+    .catch((e) => { console.error('[chat-store] 索引写入失败:', e) })
+}
+
+function putSummary(chat: any): void {
+  if (!indexMap) indexMap = new Map()
+  indexMap.set(String(chat.id), summaryOf(chat))
+  scheduleIndexWrite()
+}
+
+function removeSummary(id: string): void {
+  if (!indexMap) return
+  indexMap.delete(String(id))
+  scheduleIndexWrite()
+}
+
+async function ensureIndex(): Promise<Map<string, any>> {
+  if (indexMap) return indexMap
   try {
-    while (dirty) {
-      const data = dirty
-      dirty = null
-      await writeArchive(data)
+    const text = await fsp.readFile(indexPath(), 'utf8')
+    const parsed = JSON.parse(text)
+    const list = Array.isArray(parsed?.chats) ? parsed.chats : []
+    indexMap = new Map(list.map((c: any) => [String(c.id), c]))
+    lastSavedAt = Number(parsed?.savedAt) || 0
+    return indexMap
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT') console.warn('[chat-store] 索引损坏，尝试恢复:', e)
+  }
+  indexMap = new Map()
+  await migrateLegacyOrScan()
+  return indexMap
+}
+
+/** 首次升级：把旧 chats.json 拆成每聊天一个日志；否则扫描已有 chat 目录恢复索引 */
+async function migrateLegacyOrScan(): Promise<void> {
+  if (!indexMap) indexMap = new Map()
+  let migrated = false
+  try {
+    const text = await fsp.readFile(legacyPath(), 'utf8')
+    const parsed = JSON.parse(text)
+    const chats = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.chats) ? parsed.chats : [])
+    for (const chat of chats) {
+      if (!chat?.id) continue
+      await writeInitial(chat)
+      indexMap.set(String(chat.id), summaryOf(chat))
+      migrated = true
     }
-  } catch (e) {
-    console.error('[chat-store] 写入失败:', e)
-  } finally {
-    inFlight = null
-    // 收尾窗口里又来了新提交：继续写，避免「最后一次保存丢失」
-    if (dirty) inFlight = flushLoop()
+    if (migrated) {
+      // 保留旧文件作为人工回滚点，不再作为事实源
+      await fsp.rename(legacyPath(), `${legacyPath()}.migrated-${Date.now()}`).catch(() => {})
+    }
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT') console.warn('[chat-store] 旧存档迁移失败:', e)
+  }
+  if (!migrated) {
+    // 索引丢了但目录还在：扫描每个 chat.jsonl 的 meta
+    try {
+      const root = join(userData(), CHAT_DIR)
+      const dirs = await fsp.readdir(root, { withFileTypes: true }).catch(() => [])
+      for (const dirent of dirs) {
+        if (!dirent.isDirectory()) continue
+        const file = join(root, dirent.name, 'chat.jsonl')
+        try {
+          const parsed = parseLog(await fsp.readFile(file, 'utf8'))
+          if (parsed.chat?.id) indexMap.set(String(parsed.chat.id), summaryOf(parsed.chat))
+        } catch { /* 单个坏文件不影响其它会话 */ }
+      }
+    } catch { /* 尚无 chats 目录 */ }
+  }
+  await writeIndexNow().catch(() => {})
+}
+
+function initialLog(chat: any): string {
+  const meta = metaOf(chat)
+  const lines: string[] = [JSON.stringify({ t: 'meta', chat: meta })]
+  for (const message of Array.isArray(chat?.messages) ? chat.messages : []) {
+    lines.push(JSON.stringify({ t: 'msg', op: 'append', m: message }))
+  }
+  return lines.join('\n') + '\n'
+}
+
+/** 把旧的 session-logs/<agentId>.jsonl 搬进聊天唯一日志（一次性迁移） */
+async function migrateLegacyAgentLog(chat: any): Promise<void> {
+  const agentId = String(chat?.agentSessionId || '').trim()
+  if (!agentId) return
+  const safe = encodeURIComponent(agentId).replace(/%/g, '_')
+  const oldPath = join(userData(), 'session-logs', `${safe}.jsonl`)
+  const target = sessionPath(String(chat.id))
+  if (oldPath === target) return
+  try {
+    const raw = await fsp.readFile(oldPath, 'utf8')
+    if (!raw.trim()) return
+    await fsp.mkdir(dirname(target), { recursive: true })
+    const prefix = raw.endsWith('\n') ? raw : raw + '\n'
+    await fsp.appendFile(target, prefix, 'utf8')
+    await fsp.unlink(oldPath).catch(() => {})
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT') console.warn('[chat-store] 迁移旧智能体日志失败:', e)
   }
 }
 
-/** 保存整份聊天存档（合并写；不抛错——流式保存失败不应打断对话） */
-export async function saveChats(chats: any[]): Promise<void> {
-  const list = Array.isArray(chats) ? chats : []
-  // 空数组不可能是「一份正常存档」：多半是渲染层启动竞态 / 状态没加载完。
-  // 宁可丢掉这次写入，也不能把已有存档清空（明确清空走 clearChats）。
-  if (!list.length) {
-    console.warn('[chat-store] 拒绝用空数组覆盖存档（saveChats）')
+async function writeInitial(chat: any): Promise<ChatState> {
+  const id = String(chat.id)
+  const sid = sessionIdFor(id, chat.agentSessionId)
+  await migrateLegacyAgentLog(chat)
+  await fsp.mkdir(dirname(sessionPath(id)), { recursive: true })
+  sessionLog.bindSessionFile(sid, sessionPath(id))
+  const text = initialLog(chat)
+  for (const line of text.split('\n')) {
+    if (line.trim()) sessionLog.appendRaw(sid, line)
+  }
+  await sessionLog.flush(sid)
+  const projected = sessionLog.projectChat(sid)
+  const state: ChatState = {
+    chat: projected || cloneJSON(chat),
+    bytes: text.length,
+    lines: text.split('\n').filter(Boolean).length,
+  }
+  stateCache.set(id, state)
+  return state
+}
+
+async function appendEvents(id: string, events: any[], agentSessionId?: string | null): Promise<void> {
+  if (!events.length) return
+  const sid = sessionIdFor(id, agentSessionId)
+  await fsp.mkdir(dirname(sessionPath(id)), { recursive: true })
+  sessionLog.bindSessionFile(sid, sessionPath(id))
+  for (const event of events) sessionLog.appendRaw(sid, JSON.stringify(event))
+  await sessionLog.flush(sid)
+}
+
+function diffEvents(oldChat: any, newChat: any): any[] {
+  const events: any[] = []
+  const oldMeta = metaOf(oldChat)
+  const newMeta = metaOf(newChat)
+  const patch: any = {}
+  const keys = new Set([...Object.keys(oldMeta), ...Object.keys(newMeta)])
+  for (const key of keys) {
+    if (JSON.stringify(oldMeta[key]) !== JSON.stringify(newMeta[key])) patch[key] = newMeta[key]
+  }
+  if (Object.keys(patch).length) events.push({ t: 'patch', p: patch })
+
+  const oldMsgs = Array.isArray(oldChat?.messages) ? oldChat.messages : []
+  const newMsgs = Array.isArray(newChat?.messages) ? newChat.messages : []
+  const common = Math.min(oldMsgs.length, newMsgs.length)
+  for (let i = 0; i < common; i += 1) {
+    if (JSON.stringify(oldMsgs[i]) !== JSON.stringify(newMsgs[i])) {
+      events.push({ t: 'msg', op: 'replace', i, m: newMsgs[i] })
+    }
+  }
+  for (let i = common; i < newMsgs.length; i += 1) {
+    events.push({ t: 'msg', op: 'append', m: newMsgs[i] })
+  }
+  // 从尾部删，避免索引错位
+  for (let i = oldMsgs.length - 1; i >= newMsgs.length; i -= 1) {
+    events.push({ t: 'msg', op: 'delete', i })
+  }
+  return events
+}
+
+async function doSaveChat(chat: any): Promise<void> {
+  if (!chat || !chat.id || chat._lazy === true) return
+  const id = String(chat.id)
+  const lock = compactionLocks.get(id)
+  if (lock) await lock.catch(() => {})
+  let state = await readState(id, false, chat.agentSessionId)
+  if (!state) {
+    state = await writeInitial(chat)
+    putSummary(chat)
     return
   }
-  // 全是空会话（没任何消息）也算可疑写入：只在「确实还没有任何存档」时放行，
-  // 否则保留旧档——启动竞态时渲染层很容易拿着一个空聊天来保存
-  const hasContent = list.some((c: any) => Array.isArray(c?.messages) && c.messages.length > 0)
-  if (!hasContent) {
-    const info = await loadChats().catch(() => null)
-    if (info?.chats?.some((c: any) => Array.isArray(c?.messages) && c.messages.length > 0)) {
-      console.warn('[chat-store] 跳过空会话存档写入（旧档里已有会话）')
-      return
-    }
+  const events = diffEvents(state.chat, chat)
+  if (!events.length) {
+    putSummary(chat)
+    return
   }
-  dirty = list
-  if (!inFlight) inFlight = flushLoop()
-  await inFlight
-}
-
-/** 等待当前写入落地（测试 / 退出前用） */
-export async function flushChats(): Promise<void> {
-  if (inFlight) await inFlight
-}
-
-/**
- * **同步**写一份存档：退出前 / 关窗时用。
- * 异步写在进程退场时可能来不及落盘，`before-quit` 里必须走这条。
- */
-export function saveChatsSync(chats: any[]): void {
-  const list = Array.isArray(chats) ? chats : []
-  if (!list.length) return
+  await appendEvents(id, events, chat.agentSessionId)
+  state.lines += events.length
+  state.chat = sessionLog.projectChat(sessionIdFor(id, chat.agentSessionId)) || cloneJSON(chat)
+  // 影子校验：同一个物理日志回放出的聊天投影必须和渲染层提交的聊天一致。
   try {
-    const payload = { version: VERSION, savedAt: Date.now(), chats: list }
-    const path = archivePath()
-    const tmp = `${path}.sync-tmp`
-    writeFileSync(tmp, JSON.stringify(payload), 'utf8')
-    renameSync(tmp, path)
-    lastSavedAt = payload.savedAt
-    lastBytes = 0
+    const projection = state.chat
+    const expectedCount = Array.isArray(chat.messages) ? chat.messages.length : 0
+    const actualCount = Array.isArray(projection?.messages) ? projection.messages.length : 0
+    if (!projection || actualCount !== expectedCount || String(projection.title || '') !== String(chat.title || '')) {
+      console.warn('[chat-store] 聊天投影不一致', {
+        id,
+        expectedCount,
+        actualCount,
+        expectedTitle: chat.title,
+        actualTitle: projection?.title,
+      })
+    }
+  } catch (e) {
+    console.warn('[chat-store] 聊天投影校验失败:', e)
+  }
+  putSummary(chat)
+}
+
+/** 保存单个聊天（渲染层 P1 起的主力入口） */
+export async function saveChat(chat: any): Promise<void> {
+  if (!chat || !chat.id || chat._lazy === true) return
+  const id = String(chat.id)
+  const prev = chatQueues.get(id) || Promise.resolve()
+  const next = prev
+    .catch(() => { /* 前一次失败不阻塞后一次 */ })
+    .then(() => doSaveChat(chat))
+  chatQueues.set(id, next)
+  try {
+    await next
+  } finally {
+    if (chatQueues.get(id) === next) chatQueues.delete(id)
+  }
+}
+
+/** 保持旧 API：保存一批聊天（只写非懒加载的） */
+export async function saveChats(chats: any[]): Promise<void> {
+  const list = Array.isArray(chats) ? chats.filter((c) => c && c.id && c._lazy !== true) : []
+  if (!list.length) return
+  await Promise.all(list.map((chat) => saveChat(chat)))
+}
+
+export async function flushChats(): Promise<void> {
+  const pending = [...chatQueues.values()]
+  if (pending.length) await Promise.allSettled(pending)
+  await indexWriteChain.catch(() => {})
+}
+
+/** 同步保存单个聊天：退出前也走 append 事件，不重写历史日志 */
+function ensureIndexMapSync(): void {
+  if (indexMap) return
+  indexMap = new Map()
+  try {
+    const parsed = JSON.parse(readFileSync(indexPath(), 'utf8'))
+    const list = Array.isArray(parsed?.chats) ? parsed.chats : []
+    for (const entry of list) if (entry?.id) indexMap.set(String(entry.id), entry)
+  } catch { /* 首次运行 / 索引不存在 */ }
+}
+
+function saveChatSync(chat: any): void {
+  if (!chat || !chat.id || chat._lazy === true) return
+  const id = String(chat.id)
+  const sid = sessionIdFor(id, chat.agentSessionId)
+  try {
+    mkdirSync(dirname(sessionPath(id)), { recursive: true })
+    sessionLog.bindSessionFile(sid, sessionPath(id))
+    let previous = stateCache.get(id)?.chat
+    if (!previous) {
+      try {
+        const parsed = parseLog(readFileSync(sessionPath(id), 'utf8'))
+        previous = parsed.chat || undefined
+      } catch { /* 新聊天 / 尚无文件 */ }
+    }
+    const events = previous
+      ? diffEvents(previous, chat)
+      : initialLog(chat).split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    for (const event of events) sessionLog.appendRaw(sid, JSON.stringify(event))
+    sessionLog.flushAllSync()
+    stateCache.set(id, { chat: cloneJSON(chat), bytes: 0, lines: events.length })
+    ensureIndexMapSync()
+    indexMap!.set(id, summaryOf(chat))
   } catch (e) {
     console.error('[chat-store] 退出前同步写失败:', e)
   }
 }
 
-/** 退出前把还没落盘的合并写同步刷掉（`before-quit` 里调用） */
-export function flushChatsSync(): void {
-  if (!dirty) return
-  const data = dirty
-  dirty = null
-  saveChatsSync(data)
+export function saveChatsSync(chats: any[]): void {
+  const list = Array.isArray(chats) ? chats.filter((c) => c && c.id && c._lazy !== true) : []
+  if (!list.length) return
+  for (const chat of list) saveChatSync(chat)
+  ensureIndexMapSync()
+  try {
+    const payload = { version: VERSION, savedAt: Date.now(), chats: [...(indexMap?.values() || [])] }
+    const path = indexPath()
+    const tmp = `${path}.sync-tmp`
+    writeFileSync(tmp, JSON.stringify(payload), 'utf8')
+    renameSync(tmp, path)
+    lastSavedAt = payload.savedAt
+  } catch (e) {
+    console.error('[chat-store] 退出前同步写索引失败:', e)
+  }
 }
 
-export async function loadChats(): Promise<ChatArchiveInfo> {
-  const path = archivePath()
-  let text: string
-  try {
-    text = await fsp.readFile(path, 'utf8')
-  } catch (e: any) {
-    if (e?.code === 'ENOENT') return { chats: [], savedAt: 0, exists: false }
-    throw e
+export function flushChatsSync(): void {
+  // 退出路径只保留已加载聊天；每个聊天追加增量事件，不重写历史
+  ensureIndexMapSync()
+  for (const [id, state] of stateCache) {
+    saveChatSync({ ...state.chat, id })
   }
+}
+
+export async function loadChatIndex(): Promise<ChatIndexInfo> {
+  const map = await ensureIndex()
+  const chats = [...map.values()].map((entry) => cloneJSON(entry))
+  const exists = chats.length > 0
+  return { chats, savedAt: lastSavedAt, exists }
+}
+
+/**
+ * 聊天投影：只从 chat.jsonl 的事件回放得到 Chat。
+ * `chats:get` / 懒加载 / 导出都走这里，不再把 messages 另存一份快照。
+ */
+export async function projectChat(id: string): Promise<any | null> {
+  if (!id) return null
+  const map = await ensureIndex()
+  const summary = map.get(String(id))
+  const state = await readState(String(id), false, summary?.agentSessionId)
+  return state ? cloneJSON(state.chat) : null
+}
+
+/**
+ * 参照 DSH：压缩只追加 compaction 事件，投影隐藏旧消息，原始事件不删除。
+ * fromSeq/toSeq 是消息事件的全局 seq（同一 session.jsonl 内）。
+ */
+export async function compactChat(id: string, fromSeq: number, toSeq: number, summary: string): Promise<void> {
+  const sid = String(id)
+  if (compactionLocks.has(sid)) throw new Error('compaction busy')
+  let release!: () => void
+  const lock = new Promise<void>((resolve) => { release = resolve })
+  compactionLocks.set(sid, lock)
   try {
-    const parsed = JSON.parse(text)
-    const chats = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.chats) ? parsed.chats : null)
-    if (!chats) throw new Error('缺少 chats 数组')
-    return { chats, savedAt: Number(parsed?.savedAt) || 0, exists: true }
+    const state = await readState(sid)
+    if (!state) return
+    const chat = state.chat
+    const agentSessionId = chat.agentSessionId
+    const seqs = Array.isArray(chat.__messageSeqs) ? chat.__messageSeqs : []
+    const headSeq = Number(seqs[seqs.length - 1]) || 0
+    const cid = `compact-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const at = Date.now()
+    // 轻量事务锁：start 记录压缩开始时的消息头 seq，summary 提交前校验范围没有漂移。
+    const start = { t: 'compaction/start', id: cid, headSeq, ts: at }
+    const event = { t: 'compaction/summary', id: cid, fromSeq: Number(fromSeq), toSeq: Number(toSeq), headSeq, summary: String(summary || ''), ts: at }
+    const end = { t: 'compaction/end', id: cid, ts: at }
+    const sessionId = sessionIdFor(sid, agentSessionId)
+    sessionLog.bindSessionFile(sessionId, sessionPath(sid))
+    sessionLog.appendRaw(sessionId, JSON.stringify(start))
+    await sessionLog.flush(sessionId)
+
+    // 提交前重新投影，确认消息头没有变化；变了就放弃本次压缩，不写 summary。
+    const latest = sessionLog.projectChat(sessionId)
+    const latestSeqs = Array.isArray(latest?.__messageSeqs) ? latest.__messageSeqs : []
+    const latestHead = Number(latestSeqs[latestSeqs.length - 1]) || 0
+    if (!latest || latestHead !== headSeq) {
+      sessionLog.appendRaw(sessionId, JSON.stringify({ ...end, error: 'range-changed' }))
+      await sessionLog.flush(sessionId)
+      return
+    }
+
+    for (const item of [event, end]) sessionLog.appendRaw(sessionId, JSON.stringify(item))
+    await sessionLog.flush(sessionId)
+    const next = applyEvent(state.chat, event)
+    state.chat = next
+    stateCache.set(sid, state)
+    putSummary(next)
+  } finally {
+    compactionLocks.delete(sid)
+    release()
+  }
+}
+
+export async function loadChat(id: string): Promise<any | null> {
+  return projectChat(id)
+}
+
+/** 兼容旧 API：返回全部完整聊天（工具 / 导出等低频路径用） */
+export async function loadChats(): Promise<ChatArchiveInfo> {
+  const index = await loadChatIndex()
+  const chats: any[] = []
+  for (const summary of index.chats) {
+    const chat = await loadChat(String(summary.id))
+    if (chat) chats.push(chat)
+  }
+  return { chats, savedAt: index.savedAt, exists: index.exists }
+}
+
+export async function deleteChat(id: string): Promise<void> {
+  if (!id) return
+  const sid = String(id)
+  const queue = chatQueues.get(sid)
+  if (queue) await queue.catch(() => {})
+  const summary = (await ensureIndex()).get(sid)
+  sessionLog.remove(sessionIdFor(sid, summary?.agentSessionId))
+  stateCache.delete(sid)
+  removeSummary(sid)
+  try {
+    await fsp.rm(chatDir(sid), { recursive: true, force: true })
   } catch (e) {
-    // 损坏：先留档（用户还能手工救回来），再返回空
-    try {
-      await fsp.copyFile(path, `${path}.corrupt-${Date.now()}`)
-    } catch { /* 备份失败不影响返回 */ }
-    console.warn('[chat-store] 存档损坏，已备份后按空存档启动:', e)
-    return { chats: [], savedAt: 0, exists: false }
+    console.warn('[chat-store] 删除聊天目录失败:', e)
   }
 }
 
 export async function clearChats(): Promise<void> {
-  dirty = null
-  await flushChats()
-  await fsp.mkdir(app.getPath('userData'), { recursive: true }).catch(() => {})
-  await atomicWrite(archivePath(), JSON.stringify({ version: VERSION, savedAt: Date.now(), chats: [] }))
-  lastSavedAt = Date.now()
-  lastBytes = 0
+  for (const queue of chatQueues.values()) await queue.catch(() => {})
+  await indexWriteChain.catch(() => {})
+  stateCache.clear()
+  indexMap = new Map()
+  // 聊天事件文件在 chats/<id>/session.jsonl，sessionLog 里同样登记了，先清掉内存缓存与映射
+  for (const row of sessionLog.listSessions()) {
+    if (String(row.id).startsWith('chat_')) sessionLog.remove(row.id)
+  }
+  try {
+    await fsp.rm(join(userData(), CHAT_DIR), { recursive: true, force: true })
+  } catch { /* ignore */ }
+  await fsp.mkdir(userData(), { recursive: true }).catch(() => {})
+  const payload = { version: VERSION, savedAt: Date.now(), chats: [] }
+  lastBytes = await atomicWrite(indexPath(), JSON.stringify(payload))
+  lastSavedAt = payload.savedAt
+  try { await fsp.unlink(legacyPath()) } catch { /* ignore */ }
 }
 
-/** 存档概况（诊断页 / 设置页「聊天记录」行用） */
+/** 存档概况：索引消息数 + 目录真实字节 */
 export async function statChats(): Promise<{
   exists: boolean
   chats: number
@@ -180,13 +639,27 @@ export async function statChats(): Promise<{
   bytes: number
   savedAt: number
 }> {
-  const path = archivePath()
+  const index = await loadChatIndex()
+  const messages = index.chats.reduce((n, c: any) => n + (Number(c.messageCount) || 0), 0)
+  let bytes = 0
   try {
-    const st = await fsp.stat(path)
-    const info = await loadChats()
-    const messages = info.chats.reduce((n, c: any) => n + (Array.isArray(c?.messages) ? c.messages.length : 0), 0)
-    return { exists: info.exists, chats: info.chats.length, messages, bytes: st.size, savedAt: info.savedAt || st.mtimeMs }
-  } catch {
-    return { exists: false, chats: 0, messages: 0, bytes: lastBytes, savedAt: lastSavedAt }
+    const root = join(userData(), CHAT_DIR)
+    const dirs = await fsp.readdir(root, { withFileTypes: true })
+    for (const dirent of dirs) {
+      if (!dirent.isDirectory()) continue
+      const sub = join(root, dirent.name)
+      const files = await fsp.readdir(sub, { withFileTypes: true })
+      for (const file of files) {
+        if (!file.isFile()) continue
+        try { bytes += (await fsp.stat(join(sub, file.name))).size } catch { /* ignore */ }
+      }
+    }
+  } catch { /* 尚无目录 */ }
+  return {
+    exists: index.exists,
+    chats: index.chats.length,
+    messages,
+    bytes: bytes || lastBytes,
+    savedAt: index.savedAt || lastSavedAt,
   }
 }

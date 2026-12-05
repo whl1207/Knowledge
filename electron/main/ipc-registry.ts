@@ -181,7 +181,33 @@ export function registerNamespacedIpc(): void {
   })
 
   // ---------------- chats:*（聊天存档：主进程单一事实源） ----------------
-  /** 读整份存档（渲染层启动时唯一入口；不存在时 exists=false，由渲染层决定是否迁移） */
+  /** 只读索引：会话摘要，不含 messages（渲染层 P1 懒加载入口） */
+  registerIpc('chats:index', async () => chatStore.loadChatIndex())
+  /** 按 id 读单个聊天正文 */
+  registerIpc('chats:get', async (payload) => chatStore.loadChat(String(payload?.id || payload || '')))
+  /** 保存单个聊天（增量事件；主进程负责压缩） */
+  registerIpc('chats:save-one', async (payload) => {
+    const chat = payload?.chat
+    if (!chat?.id) throw new IPCError('INVALID_ARGUMENT', '缺少 chat.id')
+    await chatStore.saveChat(chat)
+    return { savedAt: Date.now(), id: String(chat.id) }
+  })
+  /** 删除单个聊天（含目录 / 索引） */
+  registerIpc('chats:delete', async (payload) => {
+    await chatStore.deleteChat(String(payload?.id || payload || ''))
+    return { ok: true }
+  })
+  /** 逻辑压缩聊天投影（仅追加 compaction 事件，不删除原始日志） */
+  registerIpc('chats:compact', async (payload) => {
+    await chatStore.compactChat(
+      String(payload?.id || ''),
+      Number(payload?.from) || 0,
+      Number(payload?.to) || 0,
+      String(payload?.summary || ''),
+    )
+    return { ok: true }
+  })
+  /** 读整份存档（兼容旧调用；新渲染层用 chats:index + chats:get） */
   registerIpc('chats:load', async () => chatStore.loadChats())
   /** 保存整份存档（渲染层防抖后调用；主进程合并写，失败不抛给对话流） */
   registerIpc('chats:save', async (payload) => {

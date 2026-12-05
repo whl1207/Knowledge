@@ -323,6 +323,10 @@ function appendCrashLog(line: string): void {
 }
 
 let crashDialogOpen = false
+let lastRendererTelemetry: any = null
+ipcMain.on('app:renderer-telemetry', (_event, payload) => {
+  if (payload && typeof payload === 'object') lastRendererTelemetry = payload
+})
 
 app.on('render-process-gone', (_event, webContents, details) => {
   const reason = String(details?.reason || 'unknown')
@@ -330,6 +334,7 @@ app.on('render-process-gone', (_event, webContents, details) => {
   // 下次再遇到 OOM 时至少能知道是哪个页面 / 哪个 URL，而不是只有一行 reason。
   try {
     appendCrashLog(`renderer url=${webContents.getURL() || ''} title=${webContents.getTitle() || ''}`)
+    if (lastRendererTelemetry) appendCrashLog(`renderer telemetry=${JSON.stringify(lastRendererTelemetry)}`)
     const memoryInfo = (webContents as any).getProcessMemoryInfo?.()
     if (memoryInfo?.then) {
       void memoryInfo.then((info) => {
@@ -353,9 +358,9 @@ app.on('render-process-gone', (_event, webContents, details) => {
     crashDialogOpen = true
     const opts: Electron.MessageBoxOptions = {
       type: 'error',
-      title: '界面进程已退出',
-      message: '界面进程意外退出（常见原因是目录过大导致内存不足）。',
-      detail: `原因：${reason}\n日志：${join(app.getPath('temp'), 'aikm-main-crash.log')}`,
+      title: '界面进程内存耗尽',
+      message: '界面进程因内存不足退出（OOM）。这不一定是目录过大，也可能是某个页面/插件的一次性大对象。',
+      detail: `原因：${reason}\n页面：${webContents.getTitle() || ''}\n日志：${join(app.getPath('temp'), 'aikm-main-crash.log')}`,
       buttons: ['重新加载', '忽略'],
       defaultId: 0,
       cancelId: 1,

@@ -130,11 +130,15 @@ export const stampText = (): string => {
 
 /** 当前聊天列表（优先内存，回退存档） */
 export const readStoredChats = async (): Promise<any[]> => {
-  if (Array.isArray(chatsRef.value) && chatsRef.value.length) return chatsRef.value
+  // P1 懒加载后，chatsRef 里可能只有摘要（messages 为空）；导出/备份必须读完整存档。
+  if (Array.isArray(chatsRef.value) && chatsRef.value.length && chatsRef.value.every((c: any) => c?._lazy !== true)) {
+    return chatsRef.value
+  }
   try {
     const list = (await loadChatArchive()).chats
-    return Array.isArray(list) ? list : []
-  } catch { return [] }
+    if (Array.isArray(list) && list.length) return list
+  } catch { /* 回退内存 */ }
+  return Array.isArray(chatsRef.value) ? chatsRef.value : []
 }
 
 /** 写回聊天存档；不动 ai-chats-index（主窗口加载时会自行 clamp） */

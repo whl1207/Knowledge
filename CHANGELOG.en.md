@@ -7,6 +7,59 @@
 
 ---
 
+## 2026-12-02
+
+### Added
+
+- **Chat mode settings**: Settings → General → Basic now manages chat modes and the preferred mode; Normal, Knowledge Base, Workflow and Agent are enabled by default, while Swarm is off.
+- **On-demand session loading**: conversations load from an index and fetch history only when opened, so startup and switching no longer read every chat into memory.
+- **Unified conversation and agent log**: a conversation's chat history and execution record share one append-only log, reducing duplicate storage and simplifying recovery.
+- **Logical conversation compaction**: older messages are hidden from the view by a compaction record while the original log is retained, and concurrent writes are blocked during compaction to prevent range drift.
+
+### Improved
+
+- **Voice input waveform**: the floating overlay now uses real-time audio levels, making the waveform more expressive.
+- **Settings navigation**: Embedding and Credentials are merged into Models → Other and shown in Credentials → Embedding order.
+
+### Fixed
+
+- **File viewer chips**: built-in viewers no longer show a "Built-in" tag that could be confused with plugin tags.
+- **Settings panel titles**: removed duplicate titles and nested containers on the Models → Other page.
+- **Local storage after upgrade**: the old full local-storage chat mirror is cleared once the main-process archive is ready, releasing capacity used before the upgrade.
+
+---
+
+## 2026-12-01
+
+### Added
+
+- **Renderer crash diagnostics**: out-of-memory crashes now record the page, process memory and a renderer heartbeat to help locate the scenario.
+
+### Improved
+
+- **Large-directory memory protection**: limits the number of restored expanded folders per workspace, reducing startup memory use.
+- **Voice-note audio loading**: long recordings are read on demand instead of loading every audio chunk when a session opens.
+
+### Fixed
+
+- **Out-of-memory message**: the crash dialog no longer blames large directories by default and shows the log location.
+- **Save on exit**: loaded conversations are saved before the renderer exits, avoiding empty content overwriting stored history.
+
+---
+
+## 2026-11-30
+
+### Added
+
+- **Prompt usage estimate**: the system-prompt estimate now includes tool definitions and measured calibration, so the displayed value is closer to the real request.
+
+### Fixed
+
+- **Voice-note line breaks**: paragraph editing preserves leading and trailing blank lines instead of trimming them on blur.
+- **Voice-note drafts**: edits are saved while typing, so switching away or losing focus no longer loses work.
+
+---
+
 ## 2026-11-28
 
 ### Added

@@ -850,6 +850,8 @@ export function useAgentRun(deps: AgentRunDeps) {
         && !chat.planDecision
       const view = await agentBridge.create({
         ...options,
+        // 智能体事件与聊天事件共用 chats/<chatId>/session.jsonl
+        chatId: String(chat.id),
         ...(canResume
           ? {
               sessionId: chat.agentSessionId!,

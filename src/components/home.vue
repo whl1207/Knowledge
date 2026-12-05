@@ -450,15 +450,12 @@
                 <span>{{ message.kbInfo.relevantBlocks.length }}</span>
               </span>
               <!-- Token 统计 - 仅对 assistant 消息显示 -->
-              <span v-if="message.role === 'assistant' && message.tokenStats" class="token-stats" :title="getTokenTooltip(message)">
-                <span class="token-count">
-                  <i class="fa fa-file-text-o"></i>
-                  {{ message.tokenStats.completionTokens || 0 }}
-                </span>
-                <span v-if="message.tokenStats.speed" class="token-speed">
-                  <i class="fa fa-tachometer"></i>
-                  {{ message.tokenStats.speed.toFixed(1) }} tok/s
-                </span>
+              <span
+                v-if="message.role === 'assistant' && message.tokenStats && (message.tokenStats.prefillSpeed || message.tokenStats.decodeSpeed || message.tokenStats.speed)"
+                class="token-stats token-speed-compact"
+                :title="getTokenTooltip(message)"
+              >
+                <i class="fa fa-tachometer"></i>
               </span>
               
               <!-- 执行耗时 - 对 execution 消息显示 -->
@@ -1865,7 +1862,7 @@
 
 <script setup lang="ts">
 import { aikmIpcAvailable } from '@/lib/aikmIpc'
-import { loadChatArchive, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
+import { loadChatArchive, loadChatIndex, loadChatById, deleteChatById, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
 import SchedulePanel from '@/components/schedule/SchedulePanel.vue'
 import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, type SchedulePendingItem } from '@/lib/scheduleClient'
 import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
@@ -1971,6 +1968,7 @@ import draggable from 'vuedraggable'
 import { getPlatform, hasCapability, isHostGuestRuntime } from '@/platform'
 import { droppedFilePath, isBinaryDocumentName } from '@/platform/droppedFile'
 import { isReadFailureText, readFailureReason } from '@/shared/readText'
+import { readChatModeSettings, CHAT_MODE_DEFS } from '@/shared/chatModes'
 
 const store = usestore()
 
@@ -2414,6 +2412,8 @@ watch(inputText, () => { void nextTick(autoResizeComposer) })
 watch(() => chats.value[currentChatIndex.value]?.id, () => {
   composerManualHeight.value = null
   void nextTick(autoResizeComposer)
+  const chat = chats.value[currentChatIndex.value]
+  if ((chat as any)?._lazy === true) void hydrateChat(chat)
 })
 onMounted(() => { void nextTick(autoResizeComposer) })
 
@@ -2947,7 +2947,8 @@ function chatLastGeneratedAt(chat: Chat): number {
     const t = Number(msgs[i]?.timestamp) || 0
     if (t) return t
   }
-  return Number(chat.createdAt) || 0
+  // 懒加载聊天没有正文：用索引里的 lastMessageAt，避免侧栏排序全部退回创建时间
+  return Number((chat as any)._lastMessageAt) || Number(chat.createdAt) || 0
 }
 
 /** 按当前排序偏好排（新的在前）；manual 保持 chats 数组原顺序（拖动结果） */
@@ -3157,6 +3158,10 @@ onBeforeUnmount(() => {
 // 聊天列表搜索
 const searchActive = ref(false)
 const searchQuery = ref('')
+// 列表搜索会匹配消息正文：用户真的输入关键词时才补齐所有懒加载聊天
+watch(searchQuery, (value) => {
+  if (String(value || '').trim()) void hydrateAllChats()
+})
 
 /** 打开搜索框并聚焦 */
 const openSearch = () => {
@@ -5333,7 +5338,9 @@ const renderBranchTreeSoon = () => {
 
 // D3 树渲染 watcher：分支标签被激活时渲染
 watch(showBranchView, (newVal) => {
-  if (newVal) renderBranchTreeSoon()
+  if (!newVal) return
+  // 分支树要读所有聊天的最后一条消息预览：先补齐懒加载正文，再渲染
+  void hydrateAllChats().then(() => renderBranchTreeSoon())
 })
 
 watch(currentBranchFamily, () => {
@@ -6949,15 +6956,12 @@ const modeSelectValue = computed(() => {
 // 选择「智能体」默认走通用智能体，可在旁边的预设选择器中切换为某个预设。
 const modeOptions = computed(() => {
   const isZh = store.locales == 'zh'
-  const all = [
-    { value: 'normal', label: isZh ? '普通' : 'Normal' },
-    { value: 'retrieval', label: isZh ? '知识库' : 'Knowledge Base' },
-    { value: 'workflow', label: isZh ? '工作流' : 'Workflow' },
-    // 技能模式已并入「智能体」：输入 $技能名 或「技能列表/help」自动识别
-    { value: 'agent', label: isZh ? '智能体' : 'Agent' },
-    // 集群：多 Agent 预设协作（成员 = 预设引用，改预设即改成员）
-    { value: 'swarm', label: isZh ? '集群' : 'Swarm' }
-  ]
+  const settings = readChatModeSettings(store.AIconfig)
+  const enabled = new Set(settings.enabled)
+  const current = modeSelectValue.value
+  const all = CHAT_MODE_DEFS
+    .filter((d) => enabled.has(d.value) || d.value === current)
+    .map((d) => ({ value: d.value, label: isZh ? d.labelZh : d.labelEn }))
   // 浏览器模式（LAN 共享）：可用模式由主机「设置 → 协作 → 权限」的访客白名单决定
   // （默认只读 = 普通 + 知识库）。智能体模式由主机侧桥接（循环在主机跑，工具白名单/沙箱由主机定）。
   if (isBrowser) {
@@ -7652,15 +7656,17 @@ const setStep = (step: string, icon: string, stepClass: string) => {
 // ==================== 保存和加载聊天 ====================
 
 const saveChats = () => {
-  // 存档正文在主进程（`<userData>/chats.json`）：这里只做防抖提交，
-  // 浏览器 / 安卓端由 chatArchive 自动回退 localStorage。
-  scheduleChatArchiveSave(chats.value)
+  // P1 起只提交已加载正文的聊天；索引里的懒加载项不会用空 messages 覆盖磁盘。
+  // 浏览器 / 安卓端仍是整份 localStorage，由 chatArchive 回退。
+  const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
+  if (loaded.length) scheduleChatArchiveSave(loaded)
   localStorage.setItem('ai-chats-index', String(currentChatIndex.value))
 }
 
 /** 关窗 / 刷新前的尽力保存：用 send 不等回包，进程退出时也能送到主进程 */
 const onBeforeUnloadChatArchive = () => {
-  flushChatArchiveSync(chats.value)
+  const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
+  if (loaded.length) flushChatArchiveSync(loaded)
 }
 
 // 任务清单 / 计划：智能体（update_todo / update_plan）第一次产出或内容更新时，
@@ -7722,14 +7728,53 @@ const onChatsChangedRemote = async () => {
 const MAX_TOKENS_MIGRATION_KEY = 'ai-chats-max-tokens-migrated'
 const LEGACY_DEFAULT_MAX_TOKENS = 16_000
 
+/**
+ * P1 懒加载：索引里的聊天只有 meta + messages: []。
+ * 切到某个聊天时再读它的 JSONL，并把完整对象替换回 chats 数组。
+ */
+async function hydrateChat(chat: any): Promise<any> {
+  if (!chat || chat._lazy !== true) return chat
+  const id = String(chat.id || '')
+  const full = await loadChatById(id)
+  if (!full) return chat
+  const index = chats.value.findIndex((c: any) => String(c?.id) === id)
+  if (index < 0) return full
+  const merged = {
+    ...chat,
+    ...full,
+    messages: Array.isArray(full.messages) ? full.messages : [],
+    _lazy: false,
+    _messageCount: undefined,
+    _lastMessageAt: undefined,
+  }
+  chats.value.splice(index, 1, merged)
+  return merged
+}
+
+/** 需要全量扫描（搜索 / 分支树 / 导出）时才把剩余正文补齐 */
+async function hydrateAllChats(): Promise<void> {
+  const lazy = chats.value.filter((chat: any) => chat && chat._lazy === true)
+  if (!lazy.length) return
+  await Promise.all(lazy.map((chat: any) => hydrateChat(chat)))
+}
+
 const loadChatsFromStorage = async () => {
   try {
-    const loadedChats = (await loadChatArchive()).chats
+    const indexInfo = await loadChatIndex()
+    const loadedChats = (indexInfo.chats || []).map((chat: any) => ({
+      ...chat,
+      messages: Array.isArray(chat.messages) ? chat.messages : [],
+      _lazy: !Array.isArray(chat.messages),
+      _messageCount: Number(chat.messageCount) || 0,
+      _lastMessageAt: Number(chat.lastMessageAt) || 0,
+    }))
     if (Array.isArray(loadedChats) && loadedChats.length) {
       chats.value = loadedChats
       // 恢复关闭前的聊天栏（卸载模块回来回到同一栏）
       const savedIdx = parseInt(localStorage.getItem('ai-chats-index') || '0', 10)
       currentChatIndex.value = Number.isFinite(savedIdx) ? Math.min(Math.max(savedIdx, 0), chats.value.length - 1) : 0
+      // 只加载当前聊天正文；其它会话留在索引里，避免启动时把几十 MB 全部读入
+      await hydrateChat(chats.value[currentChatIndex.value])
       // 输出上限迁移只做一次：之后用户手动改回 16000 也不再被抬上去
       let maxTokensMigrated = false
       try { maxTokensMigrated = localStorage.getItem(MAX_TOKENS_MIGRATION_KEY) === '1' } catch { /* 隐私模式忽略 */ }
@@ -7858,7 +7903,7 @@ const loadChatsFromStorage = async () => {
           }
         })
         
-        if (chat.config.workflowPath && chat.config.workflowData && chat.mode === 'workflow') {
+        if ((chat as any)._lazy !== true && chat.config.workflowPath && chat.config.workflowData && chat.mode === 'workflow') {
           setTimeout(() => {
             initWorkflowRunner()
           }, 100)
@@ -7902,7 +7947,8 @@ function createNewChatData(): Chat {
     createdAt: Date.now(),
     online: false,
     isGenerating: false,
-    mode: 'agent2',  // 新对话默认智能体模式（普通聊天仍可在模式菜单切换）
+    // 新对话默认模式来自「设置 → 通用 → 基础 → 对话模式」；旧存档缺省时回退智能体
+    mode: readChatModeSettings(store.AIconfig).default as Chat['mode'],
     // 新聊天默认不使用工作区（不回落全局默认）；需要时在输入框左下角选择
     noWorkspace: true,
     // 右侧栏（每聊天独立）：新聊天默认备好 文件/终端/浏览器 三个标签，但初始收起
@@ -8051,7 +8097,9 @@ const deleteChat = async (index: number) => {
     })
     
     const selectedId = currentChat.value?.id
+    const deletedId = String(chats.value[index]?.id || '')
     chats.value.splice(index, 1)
+    if (deletedId) void deleteChatById(deletedId)
     // 删除位置在当前聊天之前时，数组下标会整体前移：必须按 id 重新定位，
     // 否则顶部 chat-title-input 会继续读旧下标，显示成另一个聊天的标题。
     const nextIndex = selectedId ? chats.value.findIndex(c => c.id === selectedId) : -1
@@ -8167,12 +8215,15 @@ const deleteBranchTree = async (node: any) => {
   // 按从大到小排序，从后往前删除
   const selectedId = currentChat.value?.id
   indicesToRemove.sort((a, b) => b - a)
+  const deletedIds: string[] = []
   for (const idx of indicesToRemove) {
     chats.value[idx].messages.forEach(msg => {
       delete showKbDetails.value[msg.timestamp]
     })
+    deletedIds.push(String(chats.value[idx].id || ''))
     chats.value.splice(idx, 1)
   }
+  for (const id of deletedIds) if (id) void deleteChatById(id)
 
   // 同 deleteChat：删掉前面的分支后，当前聊天要按 id 重新定位，不能沿用旧下标
   const nextIndex = selectedId ? chats.value.findIndex(c => c.id === selectedId) : -1
@@ -9518,6 +9569,11 @@ const genRequestId = (): string => {
   return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+/** 记录首个流式 token 的时间（预填充/解码拆分的 TTFT 分母） */
+const markFirstTokenAt = (message: any) => {
+  if (message && !message._firstTokenAt) message._firstTokenAt = Date.now()
+}
+
 // 完成一条助手回复：写入最终内容 + token 统计 + 清理生成状态（发送与续接共用）
 const completeAssistantReply = (chatData: any, content: string, metadata?: any) => {
   flushStreamRender()
@@ -9548,6 +9604,17 @@ const completeAssistantReply = (chatData: any, content: string, metadata?: any) 
     const totalTokens = Number(meta.total_tokens ?? meta.totalTokens ?? 0) || (promptTokens + completionTokens)
     const duration = Date.now() - (lastMessage._startTime || Date.now())
     const speed = duration > 0 && completionTokens > 0 ? (completionTokens / (duration / 1000)) : 0
+    // 首 token 延迟：优先用流式回调实测，其次用后端 metadata。
+    // 预填充速度 = promptTokens / TTFT；解码速度 = completionTokens / (总耗时 - TTFT)。
+    const reportedTtft = Number(meta.ttft_ms ?? meta.ttftMs ?? 0) || 0
+    const ttftMs = reportedTtft > 0
+      ? reportedTtft
+      : (lastMessage._firstTokenAt && lastMessage._startTime
+        ? Math.max(1, Number(lastMessage._firstTokenAt) - Number(lastMessage._startTime))
+        : 0)
+    const prefillSpeed = ttftMs > 0 && promptTokens > 0 ? promptTokens / (ttftMs / 1000) : 0
+    const decodeMs = ttftMs > 0 && duration > ttftMs ? duration - ttftMs : 0
+    const decodeSpeed = decodeMs > 0 && completionTokens > 0 ? completionTokens / (decodeMs / 1000) : 0
     // 缓存命中（来源回报时才写）：0 命中也要记，界面才会显示「缓存 0%」而不是干脆不显示
     const cachedRaw = meta.cached_tokens ?? meta.cachedTokens
     const cacheReported = meta.cache_reported === true || meta.cacheReported === true || typeof cachedRaw === 'number'
@@ -9558,11 +9625,16 @@ const completeAssistantReply = (chatData: any, content: string, metadata?: any) 
       totalTokens,
       speed: speed || 0,
       duration: duration || 0,
+      ...(ttftMs > 0 ? { ttftMs } : {}),
+      ...(prefillSpeed > 0 ? { prefillSpeed } : {}),
+      ...(decodeMs > 0 ? { decodeMs } : {}),
+      ...(decodeSpeed > 0 ? { decodeSpeed } : {}),
       ...(cacheReported
         ? { cachedTokens, promptTokensTotal: promptTokens, cacheReported: true }
         : {}),
     }
     delete lastMessage._startTime
+    delete lastMessage._firstTokenAt
   }
 
   // 首条有效回复完成：若标题仍是回退值，用首条用户消息做一次 LLM 润色（不阻塞本轮回复）。
@@ -9714,6 +9786,7 @@ const resumeActiveChat = async () => {
     onStream: (chunk: string) => {
       const last = chat.messages[chat.messages.length - 1]
       if (last?.role === 'assistant') {
+        markFirstTokenAt(last)
         last.content = (last.content || '') + chunk
       }
       scheduleAutoScroll()
@@ -9755,6 +9828,7 @@ const resumeActiveChat = async () => {
     onReasoning: (text: string) => {
       const lastMsg = chat.messages[chat.messages.length - 1]
       if (lastMsg?.role === 'assistant') {
+        markFirstTokenAt(lastMsg)
         ;(lastMsg as any).reasoning = text
       }
     },
@@ -10216,6 +10290,7 @@ const sendChatMessageCore = async (message: string) => {
     let pendingOverflow = ''
     const sendCallbacks: any = {
         onStream: (chunk: string) => {
+          markFirstTokenAt(currentChatData.messages[currentChatData.messages.length - 1])
           streamBuffer += chunk
           // 节流渲染：保持 markdown 渲染但限制频率（每 ~100ms 一次）
           scheduleStreamRender(() => {
@@ -10235,6 +10310,7 @@ const sendChatMessageCore = async (message: string) => {
           // 实时写入消息 reasoning，供「💡思考过程」折叠块展示（思考中展开，出结果后自动折叠）
           const last = currentChatData.messages[currentChatData.messages.length - 1]
           if (last?.role === 'assistant') {
+            markFirstTokenAt(last)
             last.reasoning = text
           }
           scheduleAutoScroll()
@@ -10379,7 +10455,11 @@ const getTokenTooltip = (message: ChatMessage): string => {
   if (stats.completionTokens > 0) parts.push(`输出: ${stats.completionTokens} tokens`)
   if (stats.totalTokens > 0) parts.push(`总计: ${stats.totalTokens} tokens`)
   if (stats.duration) parts.push(`耗时: ${(stats.duration / 1000).toFixed(2)}s`)
-  if (stats.speed) parts.push(`速度: ${stats.speed.toFixed(1)} tok/s`)
+  if (stats.speed) parts.push(`总速度: ${stats.speed.toFixed(1)} tok/s`)
+  if (stats.ttftMs) parts.push(`首 token 延迟: ${(stats.ttftMs / 1000).toFixed(2)}s`)
+  if (stats.prefillSpeed) parts.push(`预填充速度: ${stats.prefillSpeed.toFixed(1)} tok/s`)
+  if (stats.decodeSpeed) parts.push(`解码速度: ${stats.decodeSpeed.toFixed(1)} tok/s`)
+  if (stats.decodeMs) parts.push(`解码耗时: ${(stats.decodeMs / 1000).toFixed(2)}s`)
   return parts.join('\n')
 }
 
@@ -16978,6 +17058,25 @@ select {
 
 .token-speed i {
   font-size: 9px;
+}
+
+.token-speed-split {
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.token-speed-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+/* 窄窗口只留一个速度图标，完整读数放进 title */
+.token-speed-compact {
+  display: inline-flex;
+  align-items: center;
+  cursor: default;
 }
 
 /* 消息时间 */

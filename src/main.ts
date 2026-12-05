@@ -1,6 +1,8 @@
 import { createApp } from 'vue'
 import App from '@/App.vue'
 import { aikmDsh, initAikmIpc } from '@/lib/aikmIpc'
+import { usestore } from '@/store'
+import { chatsRef } from '@/store/chats'
 
 // 最早时机领取宿主 IPC 桥（一次性），把桥收进模块作用域 —— 之后 window 上不再有任何通用 IPC 入口，
 // 界面半边插件因此拿不到宿主通道。详见 src/lib/aikmIpc.ts 顶部注释。
@@ -78,6 +80,37 @@ createApp(App)
   .use(pinia)
   .component(ElTree.name!, ElTree)
   .mount('#app')
+
+// 渲染进程内存心跳：OOM 时主进程会把最近一次心跳写进 crash 日志，
+// 用于区分「文件树 / 聊天 / 浏览器 / 插件面板」哪一类页面导致内存膨胀。
+if (!isVoiceOverlayWindow && !isAuxWindowHash(window.location.hash) && (aikmDsh as any)?.ipcRenderer?.send) {
+  const telemetryStore = usestore(pinia)
+  const sendTelemetry = () => {
+    try {
+      const perf = performance as any
+      const memory = perf?.memory
+      let messages = 0
+      try {
+        for (const chat of chatsRef.value || []) messages += Array.isArray(chat?.messages) ? chat.messages.length : 0
+      } catch { /* ignore */ }
+      ;(aikmDsh as any).ipcRenderer.send('app:renderer-telemetry', {
+        at: Date.now(),
+        mainPanel: String(telemetryStore.mainPanel || ''),
+        settingsOpen: !!telemetryStore.settingsOpen,
+        browserOpen: !!telemetryStore.browserPanelOpen,
+        pluginPanel: !!telemetryStore.pluginPanelOverlay,
+        chats: Array.isArray(chatsRef.value) ? chatsRef.value.length : 0,
+        messages,
+        domNodes: (() => { try { return document.querySelectorAll('*').length } catch { return -1 } })(),
+        heapUsed: memory?.usedJSHeapSize ?? null,
+        heapTotal: memory?.totalJSHeapSize ?? null,
+        heapLimit: memory?.jsHeapSizeLimit ?? null,
+      })
+    } catch { /* 遥测不能影响界面 */ }
+  }
+  sendTelemetry()
+  setInterval(sendTelemetry, 15000)
+}
 
 // 渲染层任务接缝：主进程工具（如 export_word）需要 DOM/MathJax/canvas 时
 // 经 `agent/renderer-task` 请求本窗口执行；入口初始化一次，与是否有 agent 会话无关。

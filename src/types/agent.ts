@@ -156,6 +156,8 @@ export interface AgentOptions {
    * 聊天页把返回的 id 存进 `chat.agentSessionId`，下一轮直接复用。
    */
   sessionId?: string
+  /** 归属聊天 id：主进程据此把智能体事件写进同一份 chats/<id>/session.jsonl */
+  chatId?: string
   /** 是否尝试复用 `sessionId` 指向的会话日志（默认 false：新建会话） */
   resume?: boolean
   /** 父 agent id（子代理接缝：父销毁时级联销毁子代理） */
@@ -310,6 +312,11 @@ export interface AgentEventMap {
      * 用于界面显示推理速度（completionTokens / genMs）——「xx tok/s」与 DSH 同口径。
      */
     genMs?: number
+    /**
+     * 首 token 延迟（TTFT，毫秒，从发起本步模型请求到收到第一个 token）。
+     * 预填充速度 = promptTokens / ttftMs，解码速度 = completionTokens / (genMs - ttftMs)。
+     */
+    ttftMs?: number
   }
   'agent/inbox': { pending: number }
   'assistant/chunk': { content: string }

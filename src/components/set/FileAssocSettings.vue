@@ -136,7 +136,7 @@
                 >
                   <i class="fa" :class="o.icon || 'fa-file-o'"></i>
                   <span>{{ zh ? o.titleZh : o.titleEn }}</span>
-                  <em>{{ o.source === 'plugin' ? (zh ? '插件' : 'Plugin') : (zh ? '内置' : 'Built-in') }}</em>
+                  <em v-if="o.source === 'plugin'">{{ zh ? '插件' : 'Plugin' }}</em>
                 </span>
                 <span v-if="!viewOptions(r).length" class="fa-muted">—</span>
               </div>

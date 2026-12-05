@@ -43,6 +43,10 @@ export type SessionEventType =
   | 'report/write' // 运行状态整值写入（report_run；最后一条胜出，null = 清除）
   | 'plan/review' // 计划评审开启（exit_plan_mode 提交，等待用户裁决）
   | 'plan/review-result' // 计划评审裁决（批准 / 继续完善 / 关闭 / 取消）
+  // 普通聊天（chat:<id>）：同一份 SessionEvent 日志承载 UI 聊天投影
+  | 'chat/start' // 聊天初始快照（meta + 首屏 messages）
+  | 'chat/update' // 聊天 meta 补丁（标题 / 模型 / dock / 状态等）
+  | 'chat/message' // 聊天消息增量：append / replace / delete
 
 /** 每个事件的载荷 */
 export interface SessionEventMap {
@@ -226,6 +230,16 @@ export interface SessionEventMap {
    * cancelled（turn 被取消或会话销毁时收口）。`feedback` 仅 keep 时有。
    */
   'plan/review-result': { reviewId: string; verdict: string; feedback?: string }
+  /** 普通聊天初始快照：只用于 UI 聊天投影，不参与模型 deriveMessages */
+  'chat/start': { chat: any }
+  /** 普通聊天 meta 补丁（不含 messages） */
+  'chat/update': { patch: any }
+  /** 普通聊天消息增量 */
+  'chat/message': {
+    op: 'append' | 'replace' | 'delete'
+    index?: number
+    message?: any
+  }
 }
 
 /** 事件基础字段：顺序号 + 时间戳 + 归属会话 */

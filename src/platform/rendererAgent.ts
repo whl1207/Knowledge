@@ -78,6 +78,8 @@ interface StepResult {
     cacheReported?: boolean
   }
   finishReason?: string
+  /** 首 token 延迟（毫秒），用于拆分预填充 / 解码速度 */
+  ttftMs?: number
 }
 
 const MAX_LLM_RETRY = 3
@@ -448,7 +450,14 @@ class RendererAgent {
           }
         }
 
-        this.fire('agent/step-end', { turn, step, toolCalls: toolCallsCount, usage: result.usage, genMs })
+        this.fire('agent/step-end', {
+          turn,
+          step,
+          toolCalls: toolCallsCount,
+          usage: result.usage,
+          genMs,
+          ttftMs: result.ttftMs,
+        })
 
         const pendingSteer = this.claimPendingSteer()
         if (pendingSteer) this.fire('agent/inbox', { pending: this.inbox.length })
@@ -489,20 +498,26 @@ class RendererAgent {
       let reasoning: string | undefined
       let finishReason = ''
       let usage: StepResult['usage']
+      const attemptStartedAt = Date.now()
+      let firstTokenAt = 0
+      const markFirstToken = () => { if (!firstTokenAt) firstTokenAt = Date.now() }
 
       const callbacks: any = {
         signal,
         tools,
         toolChoice: 'auto',
         onStream: (chunk: string) => {
+          markFirstToken()
           content += chunk
           this.fire('assistant/chunk', { content: chunk })
         },
         onReasoning: (text: string) => {
+          markFirstToken()
           reasoning = text
           this.fire('assistant/reasoning', { text })
         },
         onToolCalls: (calls: any[]) => {
+          markFirstToken()
           toolCalls = (calls || []).map((c: any, i: number) => ({
             id: String(c?.id || `call-${this.stepInTurn}-${i}`),
             name: String(c?.name || c?.function?.name || ''),
@@ -510,6 +525,7 @@ class RendererAgent {
           })).filter((c) => c.name)
         },
         onToolCallArgs: (callId: string, name: string, argsFragment: string) => {
+          markFirstToken()
           const id = String(callId || '')
           if (id) {
             const prev = this.streamedArgs.get(id) || ''
@@ -548,7 +564,14 @@ class RendererAgent {
           const { AIUtils } = await import('@/services/ai-utils')
           await AIUtils.sendChat(provider, cfg, llmConfig, this.history, callbacks)
         }
-        return { content, toolCalls, reasoning, usage, finishReason }
+        return {
+          content,
+          toolCalls,
+          reasoning,
+          usage,
+          finishReason,
+          ttftMs: firstTokenAt ? Math.max(1, firstTokenAt - attemptStartedAt) : undefined,
+        }
       } catch (err: any) {
         const msg = String(err?.message || err)
         const clean = content === '' && toolCalls.length === 0 && !reasoning

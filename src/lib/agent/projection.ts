@@ -183,6 +183,21 @@ export function projectUsage(msg: any, v: any): void {
   // 不能用「消息总耗时」当分母 —— 里面还含工具执行与排队，会把速度算低一个量级。
   const stepSpeed = Number(v.lastSpeed) || 0
   if (stepSpeed > 0) tokenStats.speed = stepSpeed
+  // 预填充 / 解码拆分：TTFT 之前算预填充，之后算解码。
+  // ttftMs 缺失（非流式/后端不报首 token）时保持只有总速度，不伪造拆分。
+  const ttftMs = Number(v.lastTtftMs) || 0
+  const genMs = Number(v.lastGenMs) || 0
+  const prompt = Number(tokenStats.promptTokens) || 0
+  const completion = Number(tokenStats.completionTokens) || 0
+  if (ttftMs > 0) {
+    tokenStats.ttftMs = ttftMs
+    if (prompt > 0) tokenStats.prefillSpeed = prompt / (ttftMs / 1000)
+    const decodeMs = genMs > ttftMs ? genMs - ttftMs : 0
+    if (decodeMs > 0 && completion > 0) {
+      tokenStats.decodeMs = decodeMs
+      tokenStats.decodeSpeed = completion / (decodeMs / 1000)
+    }
+  }
   if (v.turnCacheReported === true) {
     tokenStats.cacheReported = true
     tokenStats.cachedTokens = Number(v.turnCachedTotal) || 0

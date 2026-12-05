@@ -124,7 +124,15 @@ export interface ChatMessage {
     promptTokens: number // 输入 token 数
     completionTokens: number // 输出 token 数
     totalTokens: number // 总 token 数
-    speed?: number // 输出速度 (tokens/秒)
+    speed?: number // 总输出速度 (tokens/秒)，保留兼容
+    /** 预填充速度（promptTokens / 首 token 延迟） */
+    prefillSpeed?: number
+    /** 解码速度（completionTokens / 首 token 之后的生成耗时） */
+    decodeSpeed?: number
+    /** 首 token 延迟（毫秒） */
+    ttftMs?: number
+    /** 解码阶段耗时（毫秒） */
+    decodeMs?: number
     duration?: number // 生成耗时 (毫秒)
     /** 输入中命中「前缀缓存」的 token 数（来源不报缓存时为 undefined） */
     cachedTokens?: number

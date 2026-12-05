@@ -1097,6 +1097,12 @@ export const usestore = defineStore('data', {
                 // 可用的语音识别引擎列表
                 availableEngines: [] as string[],
             },
+            // 对话模式管理（设置 → 通用 → 基础）：默认启用前四个，集群默认关闭
+            chatModes: {
+                enabled: ['normal', 'retrieval', 'workflow', 'agent'] as string[],
+                // 新对话默认模式（agent2 = 通用智能体；UI 下拉显示为「智能体」）
+                default: 'agent2' as string,
+            },
         },
 
         // 各模型来源的连接状态（模型设置页左侧列表；持久化，切换模块不丢失）
@@ -2254,6 +2260,10 @@ export const usestore = defineStore('data', {
                     llm: { ...this.AIconfig.llm, ...savedConfig.llm },
                     tts: { ...this.AIconfig.tts, ...savedConfig.tts },
                     asr: savedConfig.asr ? { ...this.AIconfig.asr, ...savedConfig.asr } : this.AIconfig.asr,
+                    chatModes: {
+                        ...(this.AIconfig as any).chatModes,
+                        ...(savedConfig.chatModes || {}),
+                    },
                 }
 
                 // 迁移（生图）：旧存档没有 image 字段时用默认；有则按默认补全新字段
@@ -4262,6 +4272,10 @@ export const usestore = defineStore('data', {
                     llm: { ...this.AIconfig.llm, ...savedConfig.llm },
                     tts: { ...this.AIconfig.tts, ...savedConfig.tts },
                     asr: savedConfig.asr ? { ...this.AIconfig.asr, ...savedConfig.asr } : this.AIconfig.asr,
+                    chatModes: {
+                        ...(this.AIconfig as any).chatModes,
+                        ...(savedConfig.chatModes || {}),
+                    },
                 }
                 // 迁移（与 loadConfig 一致）：Qwen3-ASR 网页服务参数补全（asr 浅合并会整体覆盖 qwen3）
                 if (this.AIconfig.asr?.qwen3 && DEFAULT_AIconfig?.asr?.qwen3) {

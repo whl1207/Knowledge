@@ -4,6 +4,7 @@ import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { usestore, THEMES } from '@/store'
 import { deepSeekApiStyle } from '@/shared/llmSources'
+import { CHAT_MODE_DEFS, readChatModeSettings, chatModeToStored } from '@/shared/chatModes'
 import Help from '@/components/set/Help.vue'
 import McpSettings from '@/components/set/McpSettings.vue'
 import SkillManagement from '@/components/set/SkillManagement.vue'
@@ -62,6 +63,49 @@ import { BACK_ORDER } from '@/platform/backLayers'
 
 const store = usestore()
 
+// ==================== 对话模式管理（通用 → 基础） ====================
+const chatModeSettings = computed(() => readChatModeSettings(store.AIconfig))
+const chatDefaultUi = computed({
+  get: () => {
+    const d = chatModeSettings.value.default
+    return d === 'agent2' ? 'agent' : d
+  },
+  set: (value: string) => {
+    const settings = chatModeSettings.value
+    const stored = chatModeToStored(value)
+    const enabled = settings.enabled.includes((value === 'agent2' ? 'agent' : value) as any)
+      ? settings.enabled
+      : [...settings.enabled, (value === 'agent2' ? 'agent' : value) as any]
+    ;(store.AIconfig as any).chatModes = { enabled, default: stored }
+    store.saveConfig()
+  },
+})
+
+function isChatModeEnabled(value: string): boolean {
+  return chatModeSettings.value.enabled.includes(value as any)
+}
+
+function toggleChatMode(value: string): void {
+  const settings = chatModeSettings.value
+  const enabled = [...settings.enabled]
+  const at = enabled.indexOf(value as any)
+  if (at >= 0) {
+    if (enabled.length <= 1) {
+      ElMessage.warning(store.locales === 'zh' ? '至少保留一个对话模式' : 'Keep at least one chat mode enabled')
+      return
+    }
+    enabled.splice(at, 1)
+  } else {
+    enabled.push(value as any)
+  }
+  const currentDefault = settings.default
+  const defaultMode = enabled.includes((currentDefault === 'agent2' ? 'agent' : currentDefault) as any)
+    ? currentDefault
+    : (enabled.includes('agent') ? 'agent2' : enabled[0])
+  ;(store.AIconfig as any).chatModes = { enabled, default: defaultMode }
+  store.saveConfig()
+}
+
 // 细长窗口（高宽比 > 16:9，如手机竖屏）：导航列表与设置内容不再并排，而是各占满整屏互相切换
 //（与主页「聊天列表 ⇄ 对话」、知识管理「文件树抽屉 ⇄ 视图」同一套做法）
 const isTallLayout = useTallLayout()
@@ -112,11 +156,11 @@ const navTree = ref<NavItem[]>([
     title_en: 'Models',
     children: [
       { id: 'llm', icon: 'fa fa-server', title_zh: '来源', title_en: 'Sources' },
-      { id: 'llm-embed', icon: 'fa fa-cubes', title_zh: '嵌入', title_en: 'Embedding' },
       { id: 'tts', icon: 'fa fa-volume-up', title_zh: '合成', title_en: 'TTS' },
       { id: 'asr', icon: 'fa fa-microphone', title_zh: '输入', title_en: 'ASR' },
       { id: 'imagegen', icon: 'fa fa-image', title_zh: '生图', title_en: 'Image' },
-      { id: 'credentials', icon: 'fa fa-key', title_zh: '凭据', title_en: 'Credentials' },
+      // 原「嵌入」「凭据」合并到这里；页面顺序为 凭据 → 嵌入
+      { id: 'llm-other', icon: 'fa fa-ellipsis-h', title_zh: '其他', title_en: 'Other' },
     ]
   },
   {
@@ -247,8 +291,12 @@ const findGroupByChild = (childId: string): string | undefined => {
 // 应用导航定位（供 store.settingsNav 跳转 / 独立窗口首次定位 / 独立窗口再次跳转共用）
 const applyNav = (nav: string) => {
   if (!nav) return
-  // 旧链接兼容：'features'（功能）已并入 'view'（基础）——历史 ?nav=features / 插件卡片 target 仍然落到基础页
-  activeNav.value = nav === 'features' ? 'view' : nav
+  // 旧链接兼容：'features'（功能）已并入 'view'（基础）；'credentials' / 'llm-embed'
+  // 已合并进模型组的 'llm-other'（页面内顺序：凭据 → 嵌入）
+  const alias = nav === 'features' ? 'view'
+    : (nav === 'credentials' || nav === 'llm-embed') ? 'llm-other'
+      : nav
+  activeNav.value = alias
   // 跳转后只展开目标项所属分组
   const groupId = findGroupByChild(activeNav.value)
   expandedGroups.value = groupId ? new Set([groupId]) : new Set()
@@ -1771,6 +1819,49 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <!-- 对话模式（放在基础页最后；开关样式与「导航与模块」一致） -->
+        <div class="settings-group">
+          <h3>{{ store.locales == 'zh' ? '对话模式' : 'Chat Modes' }}</h3>
+          <div class="config-description" style="margin:0 0 8px 2px;">{{ store.locales == 'zh'
+            ? '管理主页输入框可选的对话模式。默认启用普通、知识库、工作流、智能体；集群默认关闭。'
+            : 'Choose which chat modes appear in the Home composer. Normal, Knowledge Base, Workflow and Agent are on by default; Swarm is off.' }}</div>
+          <div class="nav-switch-list">
+            <div
+              v-for="mode in CHAT_MODE_DEFS"
+              :key="mode.value"
+              class="nav-switch-item"
+              :class="{ disabled: !isChatModeEnabled(mode.value) }"
+            >
+              <div class="nav-switch-icon" :class="{ muted: !isChatModeEnabled(mode.value) }">
+                <i class="fa" :class="mode.icon"></i>
+              </div>
+              <div class="nav-switch-info">
+                <span class="nav-switch-name">{{ store.locales == 'zh' ? mode.labelZh : mode.labelEn }}</span>
+              </div>
+              <div
+                class="nav-switch-toggle"
+                :class="{ on: isChatModeEnabled(mode.value) }"
+                :title="isChatModeEnabled(mode.value)
+                  ? (store.locales == 'zh' ? '点击关闭' : 'Click to disable')
+                  : (store.locales == 'zh' ? '点击开启' : 'Click to enable')"
+                @click="toggleChatMode(mode.value)"
+              >
+                <span class="nav-switch-knob"></span>
+              </div>
+            </div>
+          </div>
+          <div class="form-group" style="margin-top:10px;">
+            <label>{{ store.locales == 'zh' ? '首选模式' : 'Preferred mode' }}</label>
+            <select v-model="chatDefaultUi" class="layout-select">
+              <option
+                v-for="mode in CHAT_MODE_DEFS.filter((m) => isChatModeEnabled(m.value))"
+                :key="mode.value"
+                :value="mode.value"
+              >{{ store.locales == 'zh' ? mode.labelZh : mode.labelEn }}</option>
+            </select>
+          </div>
+        </div>
       </div>
 
       <!-- 数据（通用/数据）：本机数据总览 + 数据清单（独立模块 DataSettings.vue） -->
@@ -1876,8 +1967,10 @@ onBeforeUnmount(() => {
         <LlmSettings section="sources" />
       </div>
 
-      <!-- 嵌入（当前来源无嵌入接口时的向量化兜底来源） -->
-      <div v-if="activeNav === 'llm-embed'" class="settings-section llm-section">
+      <!-- 其他（原「嵌入」+「凭据」合并；页面顺序：凭据 → 嵌入） -->
+      <!-- 两个子面板各自已有标题和 settings-group，外层不要再包一层，避免双标题/嵌套 -->
+      <div v-if="activeNav === 'llm-other'" class="settings-section llm-section">
+        <CredentialsPanel />
         <LlmSettings section="embed" />
       </div>
 
@@ -1953,11 +2046,6 @@ onBeforeUnmount(() => {
       <!-- 日志（独立二级菜单，自带头部与清空按钮） -->
       <div v-if="activeNav === 'sessionlog'" class="settings-section agent-section">
         <SessionLogPanel />
-      </div>
-
-      <!-- 凭据管理（路线图 2.3：凭据接缝，明文只存主进程） -->
-      <div v-if="activeNav === 'credentials'" class="settings-section">
-        <CredentialsPanel />
       </div>
 
       <!-- 插件（P0/P2 主进程插件宿主：发现 / 安装 / 启停 / 重载 / 日志 / 配置 / 详情 / 目录选择） -->

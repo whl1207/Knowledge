@@ -160,7 +160,8 @@
    * 方块波形：每 50ms 把当前电平推入历史，最新在右侧、旧值向左移动。
    * 每个采样点画成一个方块，高度 = 该时刻的录音电平。
    */
-  const BAR_COUNT = 64
+  // 和语音笔记插件保持一致：48 根柱、60ms 采样，柱子更宽，滚动更容易看清
+  const BAR_COUNT = 48
   const waveLevels = ref<number[]>(Array(BAR_COUNT).fill(0))
   let waveTimer: ReturnType<typeof setInterval> | null = null
   const startWave = () => {
@@ -169,7 +170,7 @@
     waveTimer = setInterval(() => {
       const level = Math.max(0, Math.min(1, Number(voiceState.level) || 0))
       waveLevels.value = [...waveLevels.value.slice(1), level]
-    }, 50)
+    }, 60)
   }
   const stopWave = () => {
     if (waveTimer) { clearInterval(waveTimer); waveTimer = null }
@@ -182,7 +183,8 @@
 
   const barHeight = (i: number): number => {
     const level = Math.max(0, Math.min(1, Number(waveLevels.value[i] ?? 0)))
-    return 2.5 + level * 13.5
+    // 与语音笔记插件同一套视觉：2~18px 线性高度，低电平不会被平方根抬得过高
+    return Math.max(2, Math.round(2 + level * 16))
   }
 
   /** 阶段文案：应用内和系统悬浮窗使用同一套最短状态 */
@@ -525,7 +527,7 @@
     align-items: center;
     justify-content: center;
     gap: 1px;
-    height: 16px;
+    height: 20px;
     flex: 1 1 auto;
     width: auto;
     min-width: 0;
@@ -535,10 +537,11 @@
     display: inline-block;
     width: auto;
     min-width: 1px;
-    min-height: 2px;
+    height: 2px;
     border-radius: 1px;
     background: var(--fontActiveColor, #4c9aff);
-    transition: height 50ms linear;
+    align-self: center;
+    transition: height 60ms linear;
     will-change: height;
     flex: 1 1 0;
   }
@@ -560,7 +563,7 @@
     justify-content: center;
     gap: 2px;
   }
-  .voice-stream .voice-wave { flex: 0 0 16px; width: 100%; }
+  .voice-stream .voice-wave { flex: 0 0 20px; width: 100%; }
   .voice-partial {
     margin-top: 0;
     max-width: 100%;

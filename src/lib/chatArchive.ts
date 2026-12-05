@@ -25,6 +25,13 @@ interface ArchivePayload {
   exists: boolean
 }
 
+/** 桌面端会话摘要：不含 messages，用于启动时只加载索引 */
+export interface ChatIndexPayload {
+  chats: any[]
+  savedAt: number
+  exists: boolean
+}
+
 /** 解包 `{ ok, data }` 信封（主进程 registerIpc 的统一返回） */
 async function invokeIpc<T>(channel: string, payload?: any): Promise<T> {
   const res: any = await aikmIpc.invoke(channel, payload)
@@ -83,6 +90,87 @@ function toPlain<T>(value: T): T {
 }
 
 /**
+ * 只读会话索引（桌面端）：启动时不必把全部聊天正文读进渲染进程。
+ * 浏览器 / 安卓没有主进程，回退成整份 localStorage 存档。
+ */
+export async function loadChatIndex(): Promise<ChatIndexPayload> {
+  if (!desktop()) {
+    const chats = readLegacyChats()
+    return { chats, savedAt: 0, exists: chats.length > 0 }
+  }
+  try {
+    const info = await invokeIpc<ChatIndexPayload>('chats:index')
+    // 主进程已有内容：直接返回摘要
+    if (info.chats.length) {
+      // 旧版 localStorage 镜像（ai-chats）可能还有几十 MB；主进程已成为事实源后清理它。
+      // 不清理 ai-chats-index：它只是当前聊天位置的轻量索引。
+      try { localStorage.removeItem(LS_CHATS) } catch { /* 隐私模式忽略 */ }
+      return info
+    }
+    // 首次升级：主进程会自动迁移 chats.json；若没有，再把浏览器旧存档灌进去
+    if (!info.exists) {
+      const legacy = readLegacyChats()
+      if (legacy.length) {
+        await invokeIpc('chats:save', { chats: legacy })
+        try { localStorage.removeItem(LS_CHATS) } catch { /* 忽略 */ }
+        return { chats: legacy, savedAt: Date.now(), exists: true }
+      }
+    }
+    return info
+  } catch (e) {
+    console.warn('[chatArchive] 读取会话索引失败，回退整份存档:', e)
+    const chats = readLegacyChats()
+    return { chats, savedAt: 0, exists: chats.length > 0 }
+  }
+}
+
+/** 读单个聊天正文（桌面端懒加载；浏览器回退从 localStorage 里找） */
+export async function loadChatById(id: string): Promise<any | null> {
+  if (!id) return null
+  if (!desktop()) {
+    return readLegacyChats().find((c: any) => String(c?.id) === String(id)) || null
+  }
+  try {
+    return await invokeIpc<any>('chats:get', { id })
+  } catch (e) {
+    console.warn('[chatArchive] 读取聊天失败:', e)
+    return null
+  }
+}
+
+/** 立即保存单个聊天（主进程增量写日志，浏览器回退仍写整份存档） */
+export async function saveChatNow(chat: any): Promise<void> {
+  if (!chat?.id) return
+  if (!desktop()) {
+    const list = readLegacyChats()
+    const index = list.findIndex((c: any) => String(c?.id) === String(chat.id))
+    if (index >= 0) list[index] = chat
+    else list.push(chat)
+    writeLegacyChats(list)
+    return
+  }
+  try {
+    await invokeIpc('chats:save-one', { chat: toPlain(chat) })
+  } catch (e) {
+    console.warn('[chatArchive] 保存单个聊天失败:', e)
+  }
+}
+
+/** 删除单个聊天（含主进程目录 / 索引） */
+export async function deleteChatById(id: string): Promise<void> {
+  if (!id) return
+  if (!desktop()) {
+    writeLegacyChats(readLegacyChats().filter((c: any) => String(c?.id) !== String(id)))
+    return
+  }
+  try {
+    await invokeIpc('chats:delete', { id })
+  } catch (e) {
+    console.warn('[chatArchive] 删除聊天失败:', e)
+  }
+}
+
+/**
  * 读整份存档。
  * @returns chats + 是否发生了「localStorage → 主进程」的一次性迁移
  */
@@ -90,7 +178,11 @@ export async function loadChatArchive(): Promise<{ chats: any[]; migrated: boole
   if (!desktop()) return { chats: readLegacyChats(), migrated: false }
   try {
     const info = await invokeIpc<ArchivePayload>('chats:load')
-    if (info.chats.length) return { chats: info.chats, migrated: false }
+    if (info.chats.length) {
+      // 主进程已是事实源：清掉旧版整份 localStorage 镜像，释放配额。
+      try { localStorage.removeItem(LS_CHATS) } catch { /* 忽略 */ }
+      return { chats: info.chats, migrated: false }
+    }
     // 主进程存档不存在（首次升级）→ 迁移 localStorage 的旧档
     if (!info.exists) {
       const legacy = readLegacyChats()

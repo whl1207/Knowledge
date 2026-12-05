@@ -200,6 +200,10 @@ export interface AgentSessionView {
    * 与「整条消息耗时」不同：不含工具执行与排队，界面上显示才与 DSH 的 xx tok/s 同口径。
    */
   lastSpeed?: number
+  /** 最近一步模型请求总耗时（毫秒，不含工具执行） */
+  lastGenMs?: number
+  /** 最近一步首 token 延迟（毫秒） */
+  lastTtftMs?: number
   /** 估算校准系数（主进程实测的「真实/估算」比值；渲染层按来源 + 模型持久化后回传复用） */
   tokenScale?: number
   /** 本会话累计消耗 token 数（所有 step 的 totalTokens 之和） */
@@ -610,6 +614,8 @@ class AgentBridge {
         view.lastUsage = undefined
         // 推理速度同理：新 turn 还没跑第一步，不能沿用上一轮的速度读数
         view.lastSpeed = undefined
+        view.lastGenMs = undefined
+        view.lastTtftMs = undefined
         view.turnUsageTotal = 0
         view.turnPromptTotal = 0
         view.turnCachedTotal = 0
@@ -651,6 +657,8 @@ class AgentBridge {
         // 推理速度：只按本步模型请求耗时算（genMs 由 agent loop 计时，不含工具执行）
         const genMs = Number(ev.payload.genMs) || 0
         if (genMs > 0) {
+          view.lastGenMs = genMs
+          view.lastTtftMs = Number(ev.payload.ttftMs) || 0
           const completion = Number(u?.completionTokens) || 0
           if (completion > 0) {
             view.lastSpeed = completion / (genMs / 1000)
