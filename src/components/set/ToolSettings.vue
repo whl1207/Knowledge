@@ -47,11 +47,11 @@
                     <span class="tool-name">{{ row.srcKind === 'plugin' ? row.name : (store.locales === 'zh' ? row.labelZh : row.labelEn) }}</span>
                     <code v-if="row.srcKind !== 'plugin'" class="tool-key">{{ row.name }}</code>
                     <span v-if="row.alwaysOn" class="tool-badge always-on">{{ store.locales === 'zh' ? '核心' : 'Core' }}</span>
-                    <!-- 来源标识：来自某个插件（默认关闭，勾选后通用智能体才能调用） -->
+                    <!-- 来源标识：来自某个插件（默认关闭，勾选后普通模式才能调用） -->
                     <span v-if="row.srcKind === 'plugin'" class="tool-badge plugin-src"
                       :title="store.locales === 'zh'
-                        ? `由插件「${row.srcLabel}」提供；默认关闭，需要在这里勾选后通用智能体才能调用`
-                        : `Provided by plugin “${row.srcLabel}”; off by default — tick it here so the general agent can call it`">
+                        ? `由插件「${row.srcLabel}」提供；默认关闭，需要在这里勾选后普通模式才能调用`
+                        : `Provided by plugin “${row.srcLabel}”; off by default — tick it here so Normal mode can call it`">
                       <i class="fa fa-puzzle-piece"></i> {{ row.srcLabel }}
                     </span>
                   </div>
@@ -96,9 +96,9 @@ const skillManager = getSkillManager(store)
 /**
  * 工具行 = 静态注册表 + **插件工具**（后者带来源标识，见 lib/agent/toolWhitelist.ts）。
  *
- * 为什么必须并进来（方案 B）：插件工具改为"显式勾选才生效"后，**没有选任何预设的通用智能体**
+ * 为什么必须并进来（方案 B）：插件工具改为"显式勾选才生效"后，**没有选任何预设的普通模式**
  * 只受这份全局白名单约束 —— 而这里以前只认静态表 AGENT_TOOL_REGISTRY，于是插件工具
- * 既不显示、还会被当成非法名**过滤掉**，用户在这里根本没有办法让通用智能体用上插件工具。
+ * 既不显示、还会被当成非法名**过滤掉**，用户在这里根本没有办法让普通模式用上插件工具。
  */
 const allRows = computed<WhitelistToolRow[]>(() => whitelistToolRows())
 

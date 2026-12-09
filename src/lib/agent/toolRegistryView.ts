@@ -110,7 +110,7 @@ export function agentLabel(agent: ScopeAgentInput, zh: boolean): string {
   const named = (zhText: string, enText: string, name: string) =>
     `${cut(zh ? zhText : enText)}${name ? ' ' + cut(name) : ''}`
   switch (head) {
-    case 'agent-loop': return named('通用智能体', 'General agent', '')
+    case 'agent-loop': return named('普通模式', 'Normal mode', '')
     case 'lan-guest': return named('局域网访客', 'LAN guest', '')
     case 'skill': return named('技能', 'Skill', tail)
     case 'swarm': return named('集群', 'Swarm', tail)

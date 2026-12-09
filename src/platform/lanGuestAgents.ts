@@ -9,7 +9,7 @@
  *
  * 关键原则（访客侧行为必须与客户端完全一致）：
  * - 系统提示词**就是客户端同一套组装结果**（`assembleAgentSystemPrompt`，与首页
- *   「通用智能体」与「Agent 预设」两个分支同源）；主进程不再另行拼接访客前言，
+ *   「普通模式」与「Agent 预设」两个分支同源）；主进程不再另行拼接访客前言，
  *   否则人格 / 工作方式会与客户端不同；
  * - 下发给访客的**工具** = 客户端工具集 ∩ 访客白名单（先取交集再组装提示词，
  *   使提示词里列出的工具就是访客真正能调的）；
@@ -48,9 +48,9 @@ function purge(list: LanGuestAgentProfile[]): LanGuestAgentProfile[] {
 }
 
 /**
- * 组装下发给访客的智能体档案（首位固定为「通用智能体」，与客户端行为一致）。
+ * 组装下发给访客的智能体档案（首位固定为「普通模式」，与客户端行为一致）。
  * @param store      Pinia store（读取预设、MCP、技能目录、全局工具白名单等）
- * @param presetIds  允许的预设 id（来自访客策略 presetIds；空数组 = 只下发通用智能体）
+ * @param presetIds  允许的预设 id（来自访客策略 presetIds；空数组 = 只下发普通模式）
  * @param deps       技能管理器 + 访客工具白名单
  */
 export async function buildGuestAgentProfiles(
@@ -75,7 +75,7 @@ export async function buildGuestAgentProfiles(
   const activeMcpServers = (store?.mcpServers || []).filter((s: any) => s && s.enabled !== false && s.transport !== 'inmemory')
   const skillManager = deps.skillManager
 
-  // ---------------- ① 通用智能体（与首页 handleAgentLoopMode 的自主规划分支同源） ----------------
+  // ---------------- ① 普通模式（与首页 handleAgentLoopMode 的自主规划分支同源） ----------------
   try {
     const desktopTools = store?.agentTools === null ? [...SKILL_AGENT_DEFAULT_TOOLS] : [...(store?.agentTools || [])]
     const tools = clip(desktopTools)
@@ -85,19 +85,19 @@ export async function buildGuestAgentProfiles(
     const assembled = assembleAgentSystemPrompt({ store, tools, enabledSkills, mcpContext: mcpCtx })
     out.push({
       id: LAN_GUEST_GENERAL_AGENT,
-      name: '通用智能体',
-      desc: '与客户端「通用智能体」同一提示词与工具集（按访客白名单裁剪）',
+      name: '普通模式',
+      desc: '与客户端「普通模式」同一提示词与工具集（按访客白名单裁剪）',
       options: {
         systemPrompt: assembled.systemPrompt,
         tools: clip(assembled.tools),
         kbPaths: [],
         mcpServerIds: activeMcpServers.map((s: any) => s.id),
         mcpServerConfigs: activeMcpServers,
-        label: '通用智能体',
+        label: '普通模式',
       },
     })
   } catch (e) {
-    console.warn('[lan-guest] 组装「通用智能体」档案失败:', e)
+    console.warn('[lan-guest] 组装「普通模式」档案失败:', e)
   }
 
   // ---------------- ② 允许的预设 ----------------

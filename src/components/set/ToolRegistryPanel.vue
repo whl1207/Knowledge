@@ -198,7 +198,7 @@ const whitelistConfigured = computed(() => Array.isArray(store.agentTools))
 
 // ---------------------------------------------------------------------------
 // 查看作用域：默认**不判状态**（只看注册表事实），也可按「预设」或「运行中的会话」判
-//   - 全局：与通用智能体 / 技能触发 / 批量的运行时同源（store.agentTools，未配置回退默认集）
+//   - 全局：与普通模式 / 技能触发 / 批量的运行时同源（store.agentTools，未配置回退默认集）
 //   - 预设：与预设运行时同源（能力槽 → 工具名）
 //   - 会话：主进程 agent:tools 返回的该会话**实际下发清单**
 // 判定的全部规则见 lib/agent/toolRegistryView.ts（纯逻辑，带自测）。
@@ -264,12 +264,12 @@ const missingNames = computed(() => (scope.value.kind === 'preset'
 const scopeSelectHint = computed(() => (zh.value
   ? '查看口径（默认不显示启用状态）：\n'
     + '· 不显示启用状态 —— 只看注册表事实（名字 / 参数 schema / 作用域）；\n'
-    + '· 全局默认 —— 按「设置 → 工具管理」的白名单判（通用智能体 / 技能触发 / 批量这条入口的默认）；\n'
+    + '· 全局默认 —— 按「设置 → 工具管理」的白名单判（普通模式 / 技能触发 / 批量这条入口的默认）；\n'
     + '· 智能体预设 —— 按该预设能力槽判（与预设运行时同源）；\n'
     + '· 运行中的会话 —— 按该会话实际下发给模型的清单判（含跨层解析到的插件工具）。'
   : 'View scope (enable state hidden by default):\n'
     + '· No enable state — registry facts only (name / input schema / scope);\n'
-    + '· Global default — judged by the whitelist in Settings → Tools (default for the general agent / skill runs / batch);\n'
+    + '· Global default — judged by the whitelist in Settings → Tools (default for Normal mode / skill runs / batch);\n'
     + '· Agent preset — judged by that preset\'s capability slots (same source as the preset runtime);\n'
     + '· Live session — judged by what that session actually sends to the model (plugin tools resolved across layers).'))
 
@@ -277,8 +277,8 @@ const scopeSelectHint = computed(() => (zh.value
 const scopeNote = computed(() => {
   if (scope.value.kind === 'global') {
     return zh.value
-      ? '全局口径：按「设置 → 工具管理」的白名单判定（未配置时按 Agent 循环默认集）。它只代表通用智能体 / 技能触发 / 批量这条入口的默认 —— Agent 预设、工作流节点、子代理各有自己的白名单。'
-      : 'Global scope: judged by the whitelist in Settings → Tools (agent-loop default set when unconfigured). This is only the default for the general agent / skill runs / batch — presets, workflow nodes and subagents have their own whitelists.'
+      ? '全局口径：按「设置 → 工具管理」的白名单判定（未配置时按 Agent 循环默认集）。它只代表普通模式 / 技能触发 / 批量这条入口的默认 —— Agent 预设、工作流节点、子代理各有自己的白名单。'
+      : 'Global scope: judged by the whitelist in Settings → Tools (agent-loop default set when unconfigured). This is only the default for Normal mode / skill runs / batch — presets, workflow nodes and subagents have their own whitelists.'
   }
   if (scope.value.kind === 'preset') {
     const p = presets.value.find((x) => x.id === scope.value.id)

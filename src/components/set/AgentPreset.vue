@@ -36,17 +36,17 @@
           :title="store.locales === 'en' ? 'Clear' : '清除'"></i>
       </div>
       <div class="contact-sidebar-list scoll">
-        <!-- 通用智能体内置项：固定置顶，不可删除 / 拖动 / 右键菜单，仅可调整循环轮数 -->
+        <!-- 普通模式内置项：固定置顶，不可删除 / 拖动 / 右键菜单，仅可调整循环轮数 -->
         <div
           class="contact-item general-preset-item"
           :class="{ active: selectedId === GENERAL_PRESET_ID }"
           @click="selectPreset(GENERAL_PRESET_ID)"
           @contextmenu.prevent.stop
-          :title="store.locales === 'en' ? 'General agent (built-in; only loop rounds adjustable)' : '通用智能体（内置，仅可调整循环轮数）'"
+          :title="store.locales === 'en' ? 'Normal mode (built-in; only loop rounds adjustable)' : '普通模式（内置，仅可调整循环轮数）'"
         >
           <div class="ap-nav-top">
             <span class="ap-nav-icon"><i class="fa fa-android"></i></span>
-            <span class="ap-nav-name">{{ store.locales === 'en' ? 'General Agent' : '通用智能体' }}</span>
+            <span class="ap-nav-name">{{ store.locales === 'en' ? 'Normal mode' : '普通模式' }}</span>
             <span class="contact-item-lock" :title="store.locales === 'en' ? 'Built-in, cannot be deleted' : '内置项，不可删除'"><i class="fa fa-lock"></i></span>
           </div>
           <div class="ap-nav-meta">
@@ -129,18 +129,18 @@
         <span>{{ store.locales === 'en' ? 'Select a preset on the left to edit' : '选择左侧 Agent 预设进行编辑' }}</span>
       </div>
       <div v-else class="ae-body scoll">
-        <!-- 通用智能体专用面板：仅可调整循环轮数，其余为系统内置、不可修改 -->
+        <!-- 普通模式专用面板：仅可调整循环轮数，其余为系统内置、不可修改 -->
         <div v-if="isGeneral" class="cfg-row column cfg-box scoll">
           <div class="general-panel-head">
             <i class="fa fa-android"></i>
-            <span>{{ store.locales === 'en' ? 'General Agent' : '通用智能体' }}</span>
+            <span>{{ store.locales === 'en' ? 'Normal mode' : '普通模式' }}</span>
             <span class="general-panel-badge">{{ store.locales === 'en' ? 'Built-in' : '内置' }}</span>
             <span class="prompt-token-badge" :title="promptTokenTitle">{{ promptTokenLabel }}</span>
           </div>
           <div class="general-panel-desc">
             {{ store.locales === 'en'
-              ? 'The general agent is the default autonomous agent used when no preset is bound. Other options are system built-in and cannot be edited here; only the loop rounds can be adjusted.'
-              : '通用智能体是未绑定预设时聊天窗口默认使用的自主规划智能体。其他配置为系统内置、不可修改，此处仅可调整循环轮数。' }}
+              ? 'The normal mode is the default autonomous agent used when no preset is bound. Other options are system built-in and cannot be edited here; only the loop rounds can be adjusted.'
+              : '普通模式是未绑定预设时聊天窗口默认使用的自主规划智能体。其他配置为系统内置、不可修改，此处仅可调整循环轮数。' }}
           </div>
           <div class="exec-config-row">
             <div class="exec-config-item">
@@ -158,7 +158,7 @@
             <i class="fa fa-wrench"></i>
             <span class="general-link-text">{{ store.locales === 'en'
               ? 'Available tools: follow the global tool whitelist in "Settings → Tools → Management"; the default tool set is used when none is configured.'
-              : '可用工具：通用智能体使用「设置 → 工具 → 管理（工具管理）」中的全局工具白名单；未配置时使用默认工具全集。' }}</span>
+              : '可用工具：普通模式使用「设置 → 工具 → 管理（工具管理）」中的全局工具白名单；未配置时使用默认工具全集。' }}</span>
             <button class="general-link-btn" @click="store.settingsNav = 'tools'" :title="store.locales === 'en' ? 'Open Tool Management' : '打开工具管理'">
               {{ store.locales === 'en' ? 'Go' : '前往' }} <i class="fa fa-chevron-right"></i>
             </button>
@@ -166,8 +166,8 @@
           <div class="loop-help-block general-link-hint">
             <i class="fa fa-plug"></i>
             <span class="general-link-text">{{ store.locales === 'en'
-              ? 'MCP services: follow "Settings → Tools → MCP"; only enabled services can be called by the general agent.'
-              : 'MCP 服务：通用智能体自动调用「设置 → 工具 → MCP（MCP 服务）」中已启用的服务。' }}</span>
+              ? 'MCP services: follow "Settings → Tools → MCP"; only enabled services can be called by the normal mode.'
+              : 'MCP 服务：普通模式自动调用「设置 → 工具 → MCP（MCP 服务）」中已启用的服务。' }}</span>
             <button class="general-link-btn" @click="store.settingsNav = 'mcp'" :title="store.locales === 'en' ? 'Open MCP Settings' : '打开 MCP 服务设置'">
               {{ store.locales === 'en' ? 'Go' : '前往' }} <i class="fa fa-chevron-right"></i>
             </button>
@@ -175,8 +175,8 @@
           <div class="loop-help-block general-link-hint">
             <i class="fa fa-book"></i>
             <span class="general-link-text">{{ store.locales === 'en'
-              ? 'Skills: manage in "Settings → Skills → Management"; disabled skills are not injected into the general agent.'
-              : '技能：在「设置 → 技能 → 管理（技能管理）」中启用/禁用；被禁用的技能不会注入通用智能体。' }}</span>
+              ? 'Skills: manage in "Settings → Skills → Management"; disabled skills are not injected into the normal mode.'
+              : '技能：在「设置 → 技能 → 管理（技能管理）」中启用/禁用；被禁用的技能不会注入普通模式。' }}</span>
             <button class="general-link-btn" @click="store.settingsNav = 'agentskill'" :title="store.locales === 'en' ? 'Open Skill Management' : '打开技能管理'">
               {{ store.locales === 'en' ? 'Go' : '前往' }} <i class="fa fa-chevron-right"></i>
             </button>
@@ -434,8 +434,8 @@
             <div class="preset-tools-hint">
               <i class="fa fa-info-circle"></i>
               {{ store.locales === 'en'
-                ? 'Selected skills are available to this agent. All selected by default = same as the general agent (skill tool loads them on demand).'
-                : '勾选的技能对该智能体可用；默认全选＝与通用智能体一致（skill 工具按需加载）。' }}
+                ? 'Selected skills are available to this agent. All selected by default = same as the normal mode (skill tool loads them on demand).'
+                : '勾选的技能对该智能体可用；默认全选＝与普通模式一致（skill 工具按需加载）。' }}
             </div>
           </div>
         </div>
@@ -818,7 +818,7 @@ interface AgentPreset {
   temperature: number
   /** 知识库检索召回切片数（accessKnowledgeBase 启用时生效） */
   kbTopK?: number
-  /** 多选技能路径数组（新建预设默认全选，与通用智能体一致） */
+  /** 多选技能路径数组（新建预设默认全选，与普通模式一致） */
   selectedSkills: string[]
   /**
    * 工具呈现方式（对齐 DeepSeek-Harness 的 preset `mode`）：
@@ -826,7 +826,7 @@ interface AgentPreset {
    */
   presentation?: 'native' | 'ptc'
   capabilities: AgentPresetCapabilities
-  /** Agent 循环：单个回合最大 step 数（默认 500；未配置时回退通用智能体的循环轮数） */
+  /** Agent 循环：单个回合最大 step 数（默认 500；未配置时回退普通模式的循环轮数） */
   maxSteps?: number
   /** 是否继承聊天窗口上下文（默认 true） */
   seedHistory?: boolean
@@ -1186,7 +1186,7 @@ const getModelsForAgent = (agent: AgentPreset): string[] => {
     case 'google': list = [String(cfg.google?.model || 'gemini-pro')]; break
     case 'azure': list = [String(cfg.azure?.deployment || '')]; break
     case 'custom': {
-      // 预设未绑定具体来源：使用全局激活来源（与通用智能体一致）；优先其已拉取的模型列表，空则回退当前模型
+      // 预设未绑定具体来源：使用全局激活来源（与普通模式一致）；优先其已拉取的模型列表，空则回退当前模型
       const c = cfg.custom
       const sources = Array.isArray(c?.sources) ? c.sources : []
       const src = sources[typeof c?.activeIndex === 'number' ? c.activeIndex : 0]
@@ -1241,7 +1241,7 @@ const onSkillSelect = (path: string) => {
   selected.value.selectedSkills = arr.includes(path) ? arr.filter(p => p !== path) : [...arr, path]
 }
 
-/** 全选：勾选所有可用技能（＝与通用智能体一致） */
+/** 全选：勾选所有可用技能（＝与普通模式一致） */
 const selectAllSkills = () => {
   if (!selected.value) return
   selected.value.selectedSkills = skillList.value.map(s => s.path)
@@ -1386,16 +1386,16 @@ const kbLabel = (path: string): string => {
 
 // ====== 状态 ======
 const selectedId = ref<string>('')
-/** 通用智能体内置项固定 id（不进入 agentPresets：不删除、不导出、不拖动） */
+/** 普通模式内置项固定 id（不进入 agentPresets：不删除、不导出、不拖动） */
 const GENERAL_PRESET_ID = '__general__'
-/** 当前选中是否为通用智能体内置项 */
+/** 当前选中是否为普通模式内置项 */
 const isGeneral = computed(() => selectedId.value === GENERAL_PRESET_ID)
 const selected = computed<AgentPreset | undefined>(() => {
   if (selectedId.value === GENERAL_PRESET_ID) {
-    // 通用智能体内置虚拟预设：仅 maxSteps 生效（绑定 store.generalAgentMaxSteps），其余为占位、不可编辑
+    // 普通模式内置虚拟预设：仅 maxSteps 生效（绑定 store.generalAgentMaxSteps），其余为占位、不可编辑
     return {
       id: GENERAL_PRESET_ID,
-      name: store.locales === 'en' ? 'General Agent' : '通用智能体',
+      name: store.locales === 'en' ? 'Normal mode' : '普通模式',
       tags: [],
       llmType: '',
       model: '',
@@ -1458,8 +1458,8 @@ const loopVarHint = computed(() =>
 /** 自动模式说明（置于底部使用说明区） */
 const loopAutoHint = computed(() =>
   store.locales === 'en'
-    ? 'Auto mode: the system prompt is assembled automatically from this preset\'s capabilities / skills / knowledge base (same autonomous-planning prompt as the general agent, plus tool / KB / skill / MCP context). Switch to "Sections" to fully customize the prompt structure.'
-    : '自动模式：系统提示由预设的能力 / 技能 / 知识库自动组装（与通用智能体一致的自主规划提示 + 工具说明 + 知识库 / 技能 / MCP 上下文）。切到「指令段」可完全自定义提示词结构。'
+    ? 'Auto mode: the system prompt is assembled automatically from this preset\'s capabilities / skills / knowledge base (same autonomous-planning prompt as the normal mode, plus tool / KB / skill / MCP context). Switch to "Sections" to fully customize the prompt structure.'
+    : '自动模式：系统提示由预设的能力 / 技能 / 知识库自动组装（与普通模式一致的自主规划提示 + 工具说明 + 知识库 / 技能 / MCP 上下文）。切到「指令段」可完全自定义提示词结构。'
 )
 /** 指令段模式使用指南（置于底部使用说明区） */
 const loopGuide = computed(() =>
@@ -1480,7 +1480,7 @@ const promptSkillBriefs = computed(() => skillList.value.map((s) => ({
 /**
  * 当前「通用」面板配置下的系统提示词占用（实时估算）：
  * 与运行时共用 assembleAgentSystemPrompt，因此系统提示、工具说明、技能库、知识库提示、
- * 指令段 / 工作区提示等配置一改，数字立即跟着变。通用智能体（内置虚拟项）按默认工具集 + 全部技能估算。
+ * 指令段 / 工作区提示等配置一改，数字立即跟着变。普通模式（内置虚拟项）按默认工具集 + 全部技能估算。
  */
 const promptTokenEstimate = computed(() => {
   const p = selected.value
@@ -1499,7 +1499,7 @@ const promptTokenEstimate = computed(() => {
     workspace: store.root || undefined,
   })
   // 与实际请求同一口径：system prompt + 每个工具的 function schema。
-  // 之前只算 Prompts 文本，通用智能体少算了整套工具 schema，所以显示值明显偏小。
+  // 之前只算 Prompts 文本，普通模式少算了整套工具 schema，所以显示值明显偏小。
   const base = estimateAgentSeedTokens({
     systemPrompt: assembled.systemPrompt,
     tools: assembled.tools,
@@ -1707,7 +1707,7 @@ const exportPreset = async (preset: AgentPreset | null) => {
 /** 删除：右键菜单调用（复用 removePreset，删除 .agent 文件并移出列表） */
 const removePresetFromMenu = () => {
   const p = presetMenu.value.preset
-  // 内置项不可删除：通用智能体（虚拟项）+ 出厂预设（代码智能体 / 办公智能体）
+  // 内置项不可删除：普通模式（虚拟项）+ 出厂预设（代码智能体 / 办公智能体）
   if (!p || p.id === GENERAL_PRESET_ID || isBuiltinAgentPreset(p)) return
   removePreset(p.id)
 }
@@ -1763,7 +1763,7 @@ const addPreset = async () => {
     systemPrompt: '',
     temperature: 0.7,
     kbTopK: 3,
-    // 默认全选所有已启用技能（＝与通用智能体一致）
+    // 默认全选所有已启用技能（＝与普通模式一致）
     selectedSkills: [...skillList.value.map(s => s.path)],
     // 工具能力默认：读写 / 搜索 / 代码 / 联网搜索 / 技能 / 计划待办，浏览器自动化默认关闭
     // enabledTools 是唯一权威（显式给出），避免旧模式能力槽推导漏关/多算
@@ -1803,7 +1803,7 @@ const addPreset = async () => {
 
 /** 删除预设（删除 .agent 文件 + 移出列表） */
 const removePreset = async (id: string) => {
-  if (id === GENERAL_PRESET_ID) return // 内置通用智能体不可删除
+  if (id === GENERAL_PRESET_ID) return // 内置普通模式不可删除
   const target = store.agentPresets.find((c: AgentPreset) => c.id === id)
   if (isBuiltinAgentPreset(target)) return // 出厂内置预设（代码智能体 / 办公智能体）不可删除
   const idx = store.agentPresets.findIndex((c: AgentPreset) => c.id === id)
@@ -2205,7 +2205,7 @@ onMounted(async () => {
   loadSkillList()
   scanKnowledgeBases()
 
-  // 默认打开通用智能体内置项（而不是预设列表中的第一个）
+  // 默认打开普通模式内置项（而不是预设列表中的第一个）
   if (!selectedId.value) {
     selectedId.value = GENERAL_PRESET_ID
   }
@@ -2333,7 +2333,7 @@ onMounted(async () => {
 .contact-item:hover .contact-item-del { opacity: 1; }
 .contact-item-del:hover { color: var(--fontColor); background: color-mix(in srgb, var(--fontColor) 12%, transparent); }
 
-/* 通用智能体内置项（左侧列表固定置顶：不可删除 / 拖动） */
+/* 普通模式内置项（左侧列表固定置顶：不可删除 / 拖动） */
 .general-preset-item {
   border-bottom: 1px solid color-mix(in srgb, var(--fontActiveColor) 20%, transparent);
   margin-bottom: 2px;
@@ -2343,7 +2343,7 @@ onMounted(async () => {
   width: 16px; height: 16px; flex-shrink: 0;
   color: var(--borderColor); font-size: 10px; opacity: .8;
 }
-/* 通用智能体面板（右侧：仅可调整循环轮数） */
+/* 普通模式面板（右侧：仅可调整循环轮数） */
 .general-panel-head {
   display: flex; align-items: center; gap: 8px;
   font-size: 14px; font-weight: 600; padding: 2px 0 6px;
@@ -2743,7 +2743,7 @@ onMounted(async () => {
   font-size: 10px; opacity: 0.85; line-height: 1.6;
 }
 .loop-help-block i { font-size: 10px; margin-top: 2px; color: var(--fontActiveColor); flex-shrink: 0; }
-/* 通用智能体面板：工具 / MCP 调整入口提醒（视觉强调：淡背景 + 左侧色条） */
+/* 普通模式面板：工具 / MCP 调整入口提醒（视觉强调：淡背景 + 左侧色条） */
 .general-link-hint {
   padding: 5px 8px; margin-top: 2px; border-radius: 3px;
   background: color-mix(in srgb, var(--fontActiveColor) 7%, transparent);

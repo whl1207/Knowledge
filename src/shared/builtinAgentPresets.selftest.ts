@@ -30,6 +30,7 @@ export function runBuiltinPresetsSelfTest(): BuiltinPresetsCase[] {
   const add = (name: string, ok: boolean, detail = '') => cases.push({ name, ok, detail })
 
   const expected = [
+    BUILTIN_AGENT_PRESET_IDS.minimal,
     BUILTIN_AGENT_PRESET_IDS.code,
     BUILTIN_AGENT_PRESET_IDS.office,
     BUILTIN_AGENT_PRESET_IDS.ptc,

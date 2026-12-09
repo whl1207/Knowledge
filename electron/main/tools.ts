@@ -1782,7 +1782,7 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
     if ('result' in escalated) return escalated.result
   }
 
-  // 方言：Windows 默认 cmd，POSIX 默认 sh；可用 shell 参数指定
+  // 方言：Windows 默认 PowerShell（与 DSH 一致），POSIX 默认 sh；可用 shell 参数指定
   const kindRes = resolveShellKind(input?.shell)
   if ('error' in kindRes) return { ok: false, code: 'INVALID_ARGS', error: kindRes.error }
 
@@ -4952,15 +4952,15 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('shell', '执行 shell 命令（默认只允许「完全访问」模式；被拒绝时可带 sandbox_permissions:"escalate" + justification 申请一次性放行）。每次都是新进程：换目录用 workdir，不依赖 `cd`。**非零退出不算失败**（输出带 `[exit code: N]`）。Windows 默认 cmd（可传 shell:"powershell"），macOS/Linux 默认 sh（可传 "bash"）。长命令用 run_in_background:true 拿 job id，再 job_output / job_kill；前台超时也会转后台。超时杀整棵进程树；输出过大只留尾部，完整内容在 `[output truncated; full output: <path>]` 给路径。', runShell, {
+    defineTool('shell', '执行 shell 命令（默认只允许「完全访问」模式；被拒绝时可带 sandbox_permissions:"escalate" + justification 申请一次性放行）。每次都是新进程：换目录用 workdir，不依赖 `cd`。**非零退出不算失败**（输出带 `[exit code: N]`）。Windows 默认 PowerShell（与 DSH 一致；可显式传 shell:"cmd"），macOS/Linux 默认 sh（可传 "bash"）。长命令用 run_in_background:true 拿 job id，再 job_output / job_kill；前台超时也会转后台。超时杀整棵进程树；输出过大只留尾部，完整内容在 `[output truncated; full output: <path>]` 给路径。', runShell, {
       inputSchema: {
         type: 'object',
         properties: {
           description: { type: 'string', description: '可选。一句话说明这条命令要做什么（5~10 个词），会显示在界面卡片上' },
-          command: { type: 'string', description: '要执行的命令（Windows 默认 cmd 语法；macOS / Linux 默认 sh 语法）' },
+          command: { type: 'string', description: '要执行的命令（Windows 默认 PowerShell 语法；macOS / Linux 默认 sh 语法）' },
           workdir: { type: 'string', description: '可选。工作目录（相对工作区根，或绝对路径）；缺省用当前工作区' },
           timeoutMs: { type: 'integer', description: `可选。前台等待的毫秒数（默认 ${SHELL_DEFAULT_TIMEOUT_MS}，上限 ${SHELL_MAX_TIMEOUT_MS}）；超时后会转成后台任务继续跑` },
-          shell: { type: 'string', description: '可选。方言：Windows 可传 "cmd" / "powershell"；macOS / Linux 可传 "sh" / "bash"。缺省用平台默认' },
+          shell: { type: 'string', description: '可选。方言：Windows 默认 "powershell"，可显式传 "cmd"；macOS / Linux 默认 "sh"，可传 "bash"' },
           run_in_background: { type: 'boolean', description: '可选。true = 立即返回 job id，用 job_output 读取输出、job_kill 停止（不设执行超时）' },
           sandbox_permissions: { type: 'string', description: '可选。仅当策略拒绝 shell 且你确实需要执行时传 "escalate"（配合 justification），用户确认后只放行这一条命令' },
           justification: { type: 'string', description: '可选。向用户说明为什么需要执行这条命令（用用户当前提问的语言写，一句话）' },

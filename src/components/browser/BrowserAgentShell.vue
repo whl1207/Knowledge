@@ -270,7 +270,7 @@
           <p>{{ zh ? '浏览器 Agent' : 'Browser Agent' }}</p>
           <p class="ba-empty-sub">
             {{ zh
-              ? '在上方地址栏输入网址回车，点 + 可新建标签页；或直接让通用智能体调用 browser_navigate / browser_extract_text / browser_screenshot 控制此窗口。'
+              ? '在上方地址栏输入网址回车，点 + 可新建标签页；或直接让普通模式调用 browser_navigate / browser_extract_text / browser_screenshot 控制此窗口。'
               : 'Type a URL in the address bar, press + for a new tab; or ask the agent to call browser_navigate / browser_extract_text / browser_screenshot.' }}
           </p>
         </div>
@@ -464,7 +464,7 @@ const agentChip = computed(() => {
       cls: 'agent',
       icon: 'fa-android',
       text: 'AI',
-      title: zh.value ? 'AI 会话标签：空闲时可由通用智能体调用 browser_* 工具在此标签操作' : 'AI session tab: agents can call browser_* tools here',
+      title: zh.value ? 'AI 会话标签：空闲时可由普通模式调用 browser_* 工具在此标签操作' : 'AI session tab: agents can call browser_* tools here',
     }
   }
   return {

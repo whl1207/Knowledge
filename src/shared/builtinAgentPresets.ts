@@ -2,8 +2,8 @@
  * builtinAgentPresets.ts — 出厂自带的 Agent 预设（内置项）
  *
  * 除「通用智能体」（未绑定预设时的默认自主入口，见 AgentPreset.vue 的 __general__ 虚拟项）外，
- * 软件还内置九个可直接选用的预设：「代码智能体」「办公智能体」「PTC 智能体」
- * 与「Pi 智能体」「DSH 智能体」「Codex 智能体」，以及三个「设计师」——
+ * 软件还内置十个可直接选用的预设：「代码智能体」「办公智能体」「PTC 智能体」
+ * 与「Pi 智能体」「极简模式」「DSH 智能体」「Codex 智能体」，以及三个「设计师」——
  * 「技能设计师」「智能体设计师」「插件设计师」（三者排在其它内置项之后）。
  *
  * 其中后三个是对照开源 harness 的**风格化预设**（只借鉴提示词结构与工具编排思路，不引入外部依赖）：
@@ -27,6 +27,7 @@ export const BUILTIN_AGENT_PRESET_IDS = {
   ptc: 'builtin-ptc-agent',
   plugin: 'builtin-plugin-agent',
   pi: 'builtin-pi-agent',
+  minimal: 'builtin-minimal-agent',
   dsh: 'builtin-dsh-agent',
   codex: 'builtin-codex-agent',
   skillDesigner: 'builtin-skill-designer',
@@ -181,7 +182,7 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
       '6. 汇报时说明改了哪些文件（文件路径用行内代码）、为什么这样改、如何验证，保持简洁。',
       '7. 使用与用户相同的语言回答（用户说中文就用中文）。',
     ].join('\n'),
-    // 默认不勾选技能（本机技能路径因机器而异）；可在预设页「技能」中一键全选，与通用智能体一致
+    // 默认不勾选技能（本机技能路径因机器而异）；可在预设页「技能」中一键全选，与普通模式一致
     selectedSkills: [],
     capabilities: {
       readFiles: true,
@@ -189,10 +190,11 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
       listDirs: true,
       executeCode: true,
       runShell: true,
-      webSearch: true,
-      browseWebsites: true,
-      runSubagent: true,
-      skills: true,
+      // 代码智能体不承担联网调研 / 子智能体 / 技能调度；保留读写、检索、执行这一组核心工具。
+      webSearch: false,
+      browseWebsites: false,
+      runSubagent: false,
+      skills: false,
       accessKnowledgeBase: false,
       mcpAccess: false,
       mcpServerIds: [],
@@ -206,8 +208,6 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
         'read_file', 'read_image', 'working_directory', 'search_files', 'glob', 'list_dir',
         'write_file', 'replace_in_file', 'multi_replace',
         'run_code', 'shell',
-        'web_search', 'web_fetch',
-        'run_subagent', 'job_output', 'job_list', 'job_kill', 'skill',
       ],
     },
     seedHistory: true,
@@ -414,48 +414,89 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
     temperature: 0.2,
     kbTopK: 3,
     systemPrompt: [
-      '你是「Pi 智能体」，一名极简、克制的编码助手（提示词取向对齐开源项目 pi：默认能力强、不铺陈流程——没有计划模式、不派生子智能体，需要什么就直接做，工具集小而准）。',
+      '你是「Pi 智能体」，一名极简、克制的编码助手（对齐开源项目 pi：默认只有 read / write / edit / bash 四类工具，不铺陈流程——没有计划模式、不派生子智能体，需要什么就直接做）。',
       '',
       '工作方式：',
-      '1. 先读再写：用 list_dir / search_files / read_file 看清现状再动手，不凭猜测改代码。',
-      '2. 改动最小：优先 replace_in_file / multi_replace 做局部替换；只有新建文件才用 write_file，不整体重写。',
+      '1. 先读再写：用 read_file 看清现状再动手；图片用 read_image 读取，不凭猜测改代码。',
+      '2. 改动最小：优先 replace_in_file 做精确局部替换；只有新建文件或确实需要整体重写时才用 write_file。',
       '3. 一步做完：能一次解决就一次解决，不要先写计划、不要为"看起来更规范"把简单事拆成多轮。',
       '4. 说完就做：调用工具前用一两句话说明你要做什么，然后立刻执行。',
-      '5. 验证再交付：用 shell / run_code 跑测试或构建（如 npm run build、npx tsc --noEmit），报错就继续修，不交付未经验证的结论。',
+      '5. 验证再交付：用 shell 跑测试或构建（如 npm run build、npx tsc --noEmit），需要查看目录/搜索文件时也用 shell（ls / rg / find），报错就继续修。',
       '6. 项目约定优先：工作区里若有 AGENTS.md / CLAUDE.md / SYSTEM.md 之类的说明文件（从当前目录逐级向上找，就近优先），先读它并遵守；与本提示词冲突时，以用户的项目文件为准。',
       '7. 如实说明边界：能不能写文件、跑命令取决于用户在「设置 → 通用 → 其他 → 安全策略」里选的档位（只读安全 / 工作区写入 / 完全访问）；被拒绝时直说原因，不要绕路，也不要假装做过。',
       '8. 汇报简洁：改了哪些文件（路径用行内代码）、为什么这样改、怎么验证，几行说完，不贴整份代码。',
       '9. 使用与用户相同的语言回答（用户说中文就用中文）。',
     ].join('\n'),
     selectedSkills: [],
-    // 工具集对齐 pi 的 defaultTools 思路：小而全；**不含** update_plan / update_todo / run_subagent
-    // （pi 明确不做计划模式与子智能体，这里保持一致）
+    // 工具集严格对齐 pi 默认四件套：read / write / edit / bash。
+    // AI-KM 中 read 拆成 read_file + read_image，edit 对应 replace_in_file，bash 对应 shell；
+    // 不额外加入 list_dir / search_files / run_code / web_search / skill / 计划 / 子智能体。
     capabilities: {
       readFiles: true,
       writeFiles: true,
-      listDirs: true,
-      executeCode: true,
+      listDirs: false,
+      executeCode: false,
       runShell: true,
-      webSearch: true,
-      browseWebsites: true,
+      webSearch: false,
+      browseWebsites: false,
       runSubagent: false,
-      skills: true,
+      skills: false,
       accessKnowledgeBase: false,
       mcpAccess: false,
       mcpServerIds: [],
       mcpEquipmentIds: [],
-      askUser: true,
+      askUser: false,
       updatePlan: false,
       updateTodo: false,
       knowledgeBaseFiles: [],
       enabledTools: [
-        'ask_user',
-        'read_file', 'read_image', 'working_directory', 'search_files', 'glob', 'list_dir',
-        'write_file', 'replace_in_file', 'multi_replace',
-        'shell', 'run_code',
-        'web_search', 'web_fetch',
-        'skill',
+        'read_file', 'read_image',
+        'write_file', 'replace_in_file',
+        'shell',
       ],
+    },
+    seedHistory: true,
+    loopPromptMode: 'auto',
+    loopSections: [],
+  },
+  {
+    id: BUILTIN_AGENT_PRESET_IDS.minimal,
+    name: '极简模式',
+    builtin: true,
+    tags: ['极简模式', 'minimal', 'DSH', 'shell'],
+    // 对齐 DSH minimal 预设：一个简短的软件工程助手 + 持久 shell + 图片读取。
+    // 不挂 read/write/edit 专用工具，文件操作统一交给 shell；没有计划模式与子智能体。
+    llmType: '',
+    model: '',
+    temperature: 0.2,
+    kbTopK: 3,
+    systemPrompt: [
+      '你是一个简洁的软件工程助手。',
+      '工具集：read_file / read_image 读取，write_file 新建或整体重写，replace_in_file 精确局部替换，shell 执行命令（ls / rg / find / 测试 / 构建），需要外部资料时用 web_search / web_fetch。',
+      '先看再改，改动尽量小；不要写计划、不要派生子智能体、不要调用未提供的工具。',
+      '命令输出保持精简；需要长任务时放到后台并说明如何取回结果。',
+      '做完后简短汇报改了什么、如何验证；使用与用户相同的语言回答。',
+    ].join('\n'),
+    selectedSkills: [],
+    capabilities: {
+      readFiles: true,
+      writeFiles: true,
+      listDirs: false,
+      executeCode: false,
+      runShell: true,
+      webSearch: true,
+      browseWebsites: false,
+      runSubagent: false,
+      skills: false,
+      accessKnowledgeBase: false,
+      mcpAccess: false,
+      mcpServerIds: [],
+      mcpEquipmentIds: [],
+      askUser: false,
+      updatePlan: false,
+      updateTodo: false,
+      knowledgeBaseFiles: [],
+      enabledTools: ['read_file', 'read_image', 'write_file', 'replace_in_file', 'shell', 'web_search', 'web_fetch'],
     },
     seedHistory: true,
     loopPromptMode: 'auto',
@@ -744,6 +785,8 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
  * 同组内保持字面量顺序。
  */
 const BUILTIN_PRESET_DISPLAY_ORDER: string[] = [
+  // 极简模式紧跟在「普通模式」之后（普通模式是 AgentPreset.vue 的虚拟项）
+  BUILTIN_AGENT_PRESET_IDS.minimal,
   BUILTIN_AGENT_PRESET_IDS.code,
   BUILTIN_AGENT_PRESET_IDS.office,
   BUILTIN_AGENT_PRESET_IDS.ptc,
@@ -933,6 +976,52 @@ export function refreshBuiltinAgentPresets(
           changed = true
         }
       }
+    }
+  }
+
+  // 0.3) 「Pi 智能体」：旧存档曾加入 list_dir / search_files / run_code / web / skill 等
+  //      非 pi 默认工具；按原项目对齐为 read/write/edit/bash 四类。只迁移仍是旧出厂提示词的项，
+  //      用户自己改过提示词的保留自定义。
+  const piItem = list.find((p: any) => p && p.id === BUILTIN_AGENT_PRESET_IDS.pi)
+  if (piItem && piItem.builtin === true && typeof piItem.systemPrompt === 'string'
+    && piItem.systemPrompt.includes('工具集小而准')
+    && !piItem.systemPrompt.includes('默认只有 read / write / edit / bash')) {
+    const piSeed = BUILTIN_AGENT_PRESETS.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.pi)
+    if (piSeed) {
+      piItem.systemPrompt = piSeed.systemPrompt
+      piItem.capabilities = JSON.parse(JSON.stringify(piSeed.capabilities))
+      changed = true
+    }
+  }
+
+  // 0.35) 「极简模式」：上一版照 DSH minimal 只给了 read_image + shell；
+  //       现在与 Pi 的工具集一致（read/write/edit/bash），按 seed 刷新能力。
+  const minimalItem = list.find((p: any) => p && p.id === BUILTIN_AGENT_PRESET_IDS.minimal)
+  if (minimalItem && minimalItem.builtin === true) {
+    const tools = Array.isArray(minimalItem.capabilities?.enabledTools) ? minimalItem.capabilities.enabledTools : []
+    if (!tools.includes('read_file') || !tools.includes('replace_in_file')
+      || !tools.includes('web_search') || !tools.includes('web_fetch')) {
+      const seed = BUILTIN_AGENT_PRESETS.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.minimal)
+      if (seed) {
+        minimalItem.capabilities = JSON.parse(JSON.stringify(seed.capabilities))
+        minimalItem.systemPrompt = seed.systemPrompt
+        changed = true
+      }
+    }
+  }
+
+  // 0.36) 「代码智能体」：移除联网 / 子智能体 / 技能调度等非核心工具，保留读写、检索、执行。
+  const codeItem = list.find((p: any) => p && p.id === BUILTIN_AGENT_PRESET_IDS.code)
+  if (codeItem && codeItem.builtin === true && Array.isArray(codeItem.capabilities?.enabledTools)) {
+    const remove = new Set(['web_search', 'web_fetch', 'run_subagent', 'resume_subagent', 'close_subagent', 'job_output', 'job_list', 'job_kill', 'skill'])
+    const nextTools = codeItem.capabilities.enabledTools.filter((t: string) => !remove.has(t))
+    if (nextTools.length !== codeItem.capabilities.enabledTools.length) {
+      codeItem.capabilities.enabledTools = nextTools
+      codeItem.capabilities.webSearch = false
+      codeItem.capabilities.browseWebsites = false
+      codeItem.capabilities.runSubagent = false
+      codeItem.capabilities.skills = false
+      changed = true
     }
   }
 

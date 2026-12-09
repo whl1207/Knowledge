@@ -171,9 +171,9 @@ export function runToolRegistryViewSelfTest(): ToolRegistryViewCase[] {
   push('不判状态时缺失名单为空', missingNamesOf(null, ['read_file']).length === 0)
 
   // ---- 8) 会话名与状态（select 里要看得懂是哪个入口） ----
-  push('agent-loop → 通用智能体 / General agent',
-    agentLabel({ id: 'abcdefgh-1234', label: 'agent-loop' }, true) === '通用智能体' &&
-    agentLabel({ id: 'abcdefgh-1234', label: 'agent-loop' }, false) === 'General agent',
+  push('agent-loop → 普通模式 / Normal mode',
+    agentLabel({ id: 'abcdefgh-1234', label: 'agent-loop' }, true) === '普通模式' &&
+    agentLabel({ id: 'abcdefgh-1234', label: 'agent-loop' }, false) === 'Normal mode',
     agentLabel({ id: 'x', label: 'agent-loop' }, true))
   push('skill: / workflow: / subagent: 带名字',
     agentLabel({ id: 'x', label: 'skill:my-skill' }, true) === '技能 my-skill' &&
@@ -206,7 +206,7 @@ export function runToolRegistryViewSelfTest(): ToolRegistryViewCase[] {
     JSON.stringify(groups.preset))
   push('会话选项过滤 disposed 并标状态',
     groups.agent.length === 2 &&
-    groups.agent[0].value === 'agent:a1' && groups.agent[0].label === '通用智能体 · 运行中' &&
+    groups.agent[0].value === 'agent:a1' && groups.agent[0].label === '普通模式 · 运行中' &&
     groups.agent[1].label === '技能 x · 空闲',
     JSON.stringify(groups.agent))
 

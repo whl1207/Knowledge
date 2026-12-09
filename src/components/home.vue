@@ -1167,7 +1167,7 @@
             style="width:100%"
             rows="1"
           ></textarea>
-          <div class="input-controls">
+          <div ref="composerControlsRef" class="input-controls" :class="{ 'controls-icon-only': composerControlsIconOnly }">
             <!-- 工作区选择（每个聊天各自一份；工作区决定智能体工作目录并注入上下文）：
                  面板里不再放说明文字，说明挂在 chip 的 title 上 -->
             <div v-if="showsWorkspaceChip" class="workspace-select-wrap">
@@ -1420,7 +1420,7 @@
 
               <!-- 知识库模式：检索策略选择（样式与 mode-select 统一） -->
               <!-- 网页端（LAN 共享）智能体模式：复用客户端胶囊 + 预设浮层，选项数据直接来自主机 -->
-              <!-- Agent 预设选择浮层（含「通用智能体」） -->
+              <!-- Agent 预设选择浮层（含「普通模式」） -->
               <div v-if="showAgentPresetPicker" class="agent-preset-picker composer-panel scoll" @click.stop>
                 <!-- 与模型选择面板一致的搜索行：按名称 / 描述过滤智能体 -->
                 <div class="composer-panel-search">
@@ -3202,6 +3202,12 @@ const autoScrollEnabled = ref(true)
 const isUserScrolling = ref(false)
 const scrollTimeout = ref<NodeJS.Timeout | null>(null)
 const messageContainer = ref<HTMLElement | null>(null)
+/** 输入区控件行：按实际可用宽度决定「文字 + 图标」还是「只显示图标」 */
+const composerControlsRef = ref<HTMLElement | null>(null)
+const composerControlsIconOnly = ref(false)
+let composerControlsObserver: ResizeObserver | null = null
+let composerControlsMutations: MutationObserver | null = null
+let composerControlsFrame = 0
 const showKbDetails = ref<Record<number, boolean>>({})
 
 // 文件/图片上传相关状态
@@ -3668,7 +3674,7 @@ const emptyChatHintSub = computed(() => {
     case 'agent':
       return zh ? '交给智能体预设：自主规划并调用工具完成' : 'Hand it to an agent preset: it plans and uses tools autonomously'
     case 'agent2':
-      return zh ? '交给通用智能体：自主规划并调用工具完成' : 'Hand it to the general agent: it plans and uses tools autonomously'
+      return zh ? '交给普通模式：自主规划并调用工具完成' : 'Hand it to Normal mode: it plans and uses tools autonomously'
     case 'swarm':
       return zh ? '多智能体集群：拆解任务、分工协作完成' : 'Swarm: several agents split up and complete the work'
     default:
@@ -4434,7 +4440,7 @@ const hostAgentMode = computed(() =>
   isBrowser && (currentChat.value.mode === 'agent' || currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill')
 )
 
-/** 网页端可选的智能体（主机返回的 agents；按 id 去重，首位为通用智能体） */
+/** 网页端可选的智能体（主机返回的 agents；按 id 去重，首位为普通模式） */
 const hostGuestAgents = computed<Array<{ id: string; name: string; desc?: string }>>(() => {
   const list = lanHostGuestInfo.value?.agents
   const seen = new Set<string>()
@@ -4445,18 +4451,18 @@ const hostGuestAgents = computed<Array<{ id: string; name: string; desc?: string
     seen.add(id)
     out.push({ id, name: String((a as any)?.name || id), desc: (a as any)?.desc })
   }
-  return out.length ? out : [{ id: 'general', name: store.locales == 'zh' ? '通用智能体' : 'General Agent' }]
+  return out.length ? out : [{ id: 'general', name: store.locales == 'zh' ? '普通模式' : 'Normal mode' }]
 })
 
 /**
  * 智能体选择浮层的选项（与客户端同一个浮层组件）：
- * - 桌面端：通用智能体 + 本机 Agent 预设；
+ * - 桌面端：普通模式 + 本机 Agent 预设；
  * - 网页端（LAN 共享）：**直接读主机返回的 agents**（主机只下发已开放的项）。
  */
 const agentPickerItems = computed<Array<{ id: string; name: string; desc?: string; preset?: any }>>(() => {
   if (isBrowser) return hostGuestAgents.value.map((a) => ({ id: a.id, name: a.name, desc: a.desc }))
   return [
-    { id: 'general', name: store.locales == 'zh' ? '通用智能体' : 'General Agent' },
+    { id: 'general', name: store.locales == 'zh' ? '普通模式' : 'Normal mode' },
     ...(store.agentPresets || []).map((p: any) => ({ id: String(p.id), name: p.name || (store.locales == 'zh' ? '未命名' : 'Unnamed'), preset: p })),
   ]
 })
@@ -4464,11 +4470,11 @@ const agentPickerItems = computed<Array<{ id: string; name: string; desc?: strin
 /** 网页端当前选用的智能体 */
 const currentGuestAgentId = computed(() => currentChat.value?.config?.guestAgentId || 'general')
 
-/** 胶囊显示名（网页端 = 主机开放的智能体名；桌面端 = 预设名/通用智能体） */
+/** 胶囊显示名（网页端 = 主机开放的智能体名；桌面端 = 预设名/普通模式） */
 const currentAgentLabel = computed(() => {
   if (isBrowser) return agentPickerItems.value.find((a) => a.id === currentGuestAgentId.value)?.name
-    || (store.locales == 'zh' ? '通用智能体' : 'General Agent')
-  return currentChat.value.config.presetId ? getAgentPresetName() : (store.locales == 'zh' ? '通用智能体' : 'General Agent')
+    || (store.locales == 'zh' ? '普通模式' : 'Normal mode')
+  return currentChat.value.config.presetId ? getAgentPresetName() : (store.locales == 'zh' ? '普通模式' : 'Normal mode')
 })
 
 /** 浮层项选中态：网页端看聊天级 guestAgentId；桌面端看 presetId */
@@ -4480,7 +4486,7 @@ const isAgentItemActive = (item: { id: string }) => {
 /** 智能体选择面板的搜索词（与模型选择面板一致：按名称 / 描述过滤） */
 const agentPickerQuery = ref('')
 
-/** 智能体列表（桌面端：通用智能体 + 预设；网页端：主机开放的智能体） */
+/** 智能体列表（桌面端：普通模式 + 预设；网页端：主机开放的智能体） */
 const agentPickerFiltered = computed(() => {
   const q = agentPickerQuery.value.trim().toLowerCase()
   if (!q) return agentPickerItems.value
@@ -4805,7 +4811,7 @@ const getWorkflowButtonTitle = (): string => {
   return title
 }
 
-// Agent 预设模式标签标题（合并后的「智能体」入口：通用智能体 或 指定预设）
+// Agent 预设模式标签标题（合并后的「智能体」入口：普通模式 或 指定预设）
 const getAgentButtonTitle = (): string => {
   if (currentChat.value.config.presetId) {
     const preset = store.agentPresets.find((c: any) => c.id === currentChat.value.config.presetId)
@@ -4814,7 +4820,7 @@ const getAgentButtonTitle = (): string => {
       ? `Agent 预设：${name}（点击切换）`
       : `Agent preset: ${name} (click to switch)`
   }
-  return store.locales=='zh' ? '通用智能体（点击切换预设）' : 'General agent (click to switch preset)'
+  return store.locales=='zh' ? '普通模式（点击切换预设）' : 'Normal mode (click to switch preset)'
 }
 
 // 获取输入框占位符
@@ -4832,12 +4838,12 @@ const getInputPlaceholder = (): string => {
         : 'Enter your request, AI will use skills automatically... (Enter to send, Shift+Enter for new line)';
     case 'agent':
       return store.locales == 'zh'
-        ? (currentChat.value.config.presetId ? '以 Agent 预设角色对话... (Enter发送，Shift+Enter换行)' : '以通用智能体自主执行任务... (Enter发送，Shift+Enter换行)')
-        : (currentChat.value.config.presetId ? 'Chat as the Agent preset role... (Enter to send, Shift+Enter for new line)' : 'Chat with the general agent... (Enter to send, Shift+Enter for new line)');
+        ? (currentChat.value.config.presetId ? '以 Agent 预设角色对话... (Enter发送，Shift+Enter换行)' : '以普通模式自主执行任务... (Enter发送，Shift+Enter换行)')
+        : (currentChat.value.config.presetId ? 'Chat as the Agent preset role... (Enter to send, Shift+Enter for new line)' : 'Chat in Normal mode... (Enter to send, Shift+Enter for new line)');
     case 'agent2':
       return store.locales == 'zh'
-        ? '以通用智能体自主执行任务... (Enter发送，Shift+Enter换行)'
-        : 'Chat with the general agent... (Enter to send, Shift+Enter for new line)';
+        ? '以普通模式自主执行任务... (Enter发送，Shift+Enter换行)'
+        : 'Chat in Normal mode... (Enter to send, Shift+Enter for new line)';
     case 'swarm':
       return store.locales == 'zh'
         ? '向集群派发任务，@成员名可点名... (Enter发送，Shift+Enter换行)'
@@ -6361,6 +6367,64 @@ const deliverScheduledPending = async () => {
   } catch { /* 非桌面端没有调度服务 */ }
 }
 
+/**
+ * 输入区控件的图标模式：按「文字全部展开时的真实宽度」与当前可用宽度比较。
+ * 不能只看左侧几个 chip：右侧发送 / 执行按钮、执行状态也会占宽；也不能用固定容器阈值，
+ * 否则某些宽度会误判成两行。这里用一个隐藏克隆量出展开宽度，再决定是否收起文字。
+ */
+const measureComposerControls = () => {
+  const el = composerControlsRef.value
+  if (!el || !el.isConnected) return
+  const clone = el.cloneNode(true) as HTMLElement
+  clone.classList.remove('controls-icon-only')
+  clone.style.position = 'absolute'
+  clone.style.left = '-10000px'
+  clone.style.top = '0'
+  clone.style.visibility = 'hidden'
+  clone.style.pointerEvents = 'none'
+  clone.style.width = 'max-content'
+  clone.style.maxWidth = 'none'
+  clone.style.flexWrap = 'nowrap'
+  el.parentElement?.appendChild(clone)
+  const needed = clone.scrollWidth || clone.getBoundingClientRect().width
+  clone.remove()
+  const next = needed > el.clientWidth + 0.5
+  if (next !== composerControlsIconOnly.value) composerControlsIconOnly.value = next
+}
+
+const scheduleMeasureComposerControls = () => {
+  if (composerControlsFrame) return
+  composerControlsFrame = requestAnimationFrame(() => {
+    composerControlsFrame = 0
+    measureComposerControls()
+  })
+}
+
+onMounted(() => {
+  void nextTick(() => {
+    const el = composerControlsRef.value
+    if (!el) return
+    if (typeof ResizeObserver !== 'undefined') {
+      composerControlsObserver = new ResizeObserver(() => scheduleMeasureComposerControls())
+      composerControlsObserver.observe(el)
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      composerControlsMutations = new MutationObserver(() => scheduleMeasureComposerControls())
+      composerControlsMutations.observe(el, { childList: true, subtree: true, characterData: true })
+    }
+    scheduleMeasureComposerControls()
+  })
+})
+
+onBeforeUnmount(() => {
+  composerControlsObserver?.disconnect()
+  composerControlsObserver = null
+  composerControlsMutations?.disconnect()
+  composerControlsMutations = null
+  if (composerControlsFrame) cancelAnimationFrame(composerControlsFrame)
+  composerControlsFrame = 0
+})
+
 onMounted(async () => {
   // 初次渲染后立即恢复/渲染已有消息里的 mermaid 图
   void nextTick(() => refreshRenderedMermaid())
@@ -6607,7 +6671,7 @@ watch(showAgentPresetPicker, (open) => {
   }
 })
 
-/** 选择通用智能体：清空预设，走通用 agent 循环（agent2 语义） */
+/** 选择普通模式：清空预设，走通用 agent 循环（agent2 语义） */
 const selectGeneralAgent = () => {
   currentChat.value.mode = 'agent2'
   currentChat.value.config.presetId = undefined
@@ -6946,14 +7010,14 @@ const selectWorkflow = async () => {
 
 // ==================== 对话模式下拉框切换 ====================
 
-// 模式下拉显示值：内部 mode 'agent2'（通用智能体）在下拉中显示为 'agent'（智能体）
+// 模式下拉显示值：内部 mode 'agent2'（普通模式）在下拉中显示为 'agent'（智能体）
 const modeSelectValue = computed(() => {
   return currentChat.value.mode === 'agent2' ? 'agent' : currentChat.value.mode
 })
 
 // 模式下拉选项（普通 / 知识库 / 工作流 / 智能体）
-// 「智能体」= 通用智能体（agent2 语义，默认）与 Agent 预设（agent）的统一入口：
-// 选择「智能体」默认走通用智能体，可在旁边的预设选择器中切换为某个预设。
+// 「智能体」= 普通模式（agent2 语义，默认）与 Agent 预设（agent）的统一入口：
+// 选择「智能体」默认走普通模式，可在旁边的预设选择器中切换为某个预设。
 const modeOptions = computed(() => {
   const isZh = store.locales == 'zh'
   const settings = readChatModeSettings(store.AIconfig)
@@ -7193,7 +7257,7 @@ const onModeSelect = async (event: Event) => {
       break
     }
     case 'agent': {
-      // 「智能体」统一入口：默认进入通用智能体（agent2 语义，预设选择器可切到指定预设）
+      // 「智能体」统一入口：默认进入普通模式（agent2 语义，预设选择器可切到指定预设）
       chat.mode = 'agent2'
       chat.config.kbPath = undefined
       chat.config.workflowPath = undefined
@@ -8366,7 +8430,7 @@ const chatFollowsGlobalModel = computed(() =>
  * - 跟随默认且未手动改过：来源与模型都取全局当前值（**不读回退值**，否则换全局模型后仍走存档里的旧模型）；
  * - 跟随默认但右上角手动选过（llmPinned）：用聊天配置里的显式覆盖；
  * - 绑定来源的预设：聊天右上角优先（未选时用预设自己的值）；
- * - 无预设（通用智能体 / 普通对话）：聊天配置优先，空则回退全局。
+ * - 无预设（普通模式 / 普通对话）：聊天配置优先，空则回退全局。
  */
 const effectiveChatModelValue = computed<{ provider: string; model: string; customSourceIndex?: number }>(() => {
   const cfg: any = currentChat.value?.config || {}
@@ -11118,7 +11182,7 @@ function ensureChatFallbackTitle(chat: any, currentText = '') {
  * 标题请求用的来源 / 模型（与「发送」同一套口径，别照抄聊天 config）：
  * - 预设「跟随默认」且用户没在右上角手动选过 → 全局当前来源与模型；
  * - 绑定来源的预设 → 聊天右上角优先，没选模型时用预设自己的模型兜底；
- * - 无预设（通用智能体 / 普通对话）→ 聊天配置优先，空则回退全局。
+ * - 无预设（普通模式 / 普通对话）→ 聊天配置优先，空则回退全局。
  *
  * 旧实现直接拿 `chat.config` 拼配置：智能体模式下 config 里常常没有具体来源/模型
  * （跟随默认 / 由预设提供），于是标题请求发往空白模型而失败，标题一直停在回退值。
@@ -12886,24 +12950,27 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
 }
 /* 输入卡片可用宽度不足时：所有 chip 收成图标（只留图标 + 完整 title 提示），点击仍弹出同一套面板。
    用容器查询而不是窗口媒体查询：右侧栏展开 / 拖宽会让输入卡片变窄而窗口宽度不变。 */
-@container composer (max-width: 560px) {
-  .input-controls .composer-chip {
-    width: 29px;
-    padding: 0;
-    justify-content: center;
-    gap: 0;
-  }
-  .input-controls .composer-chip .composer-chip-label,
-  .input-controls .composer-chip .composer-chip-caret {
-    display: none;
-  }
-  .input-controls .composer-chip i {
-    font-size: 12px;
-  }
-  .input-controls .composer-panel {
-    min-width: 200px;
-    max-width: 88vw;
-  }
+/* 由脚本按「实际需要宽度」加类：只有真的容不下文字时才收成图标，
+   不按固定容器阈值误判（右侧发送 / 执行按钮也要计入）。 */
+.input-controls.controls-icon-only {
+  flex-wrap: nowrap;
+}
+.input-controls.controls-icon-only .composer-chip {
+  width: 29px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+}
+.input-controls.controls-icon-only .composer-chip .composer-chip-label,
+.input-controls.controls-icon-only .composer-chip .composer-chip-caret {
+  display: none;
+}
+.input-controls.controls-icon-only .composer-chip i {
+  font-size: 12px;
+}
+.input-controls.controls-icon-only .composer-panel {
+  min-width: 200px;
+  max-width: 88vw;
 }
 
 /* 面板外壳：输入区所有下拉面板统一用这一套（圆角 / 阴影 / 内边距 / 行高完全一致） */
@@ -13546,7 +13613,7 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   color: #e74c3c;
 }
 
-/* 智能体预设名按内容自适应：80px 会把「通用智能体」截成「通用智…」。
+/* 智能体预设名按内容自适应：80px 会把「普通模式」截成「通用智…」。
    仍保留上限，避免超长自建预设把整行工具条挤爆。 */
 .mode-linked-chip.agent-linked-chip {
   max-width: min(220px, 42vw);

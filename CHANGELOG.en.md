@@ -7,6 +7,25 @@
 
 ---
 
+## 2026-12-09
+
+### Added
+
+- **Minimal mode**: added a minimal Agent preset after Normal mode, aligned with Pi's tool set and supporting web search and fetch.
+- **Speed breakdown**: assistant token stats now separate prefill and decode speed, with full metrics available from the hovered speed icon.
+
+### Improved
+
+- **Agent presets**: renamed General agent to Normal mode; aligned Pi with the original project's read/write/edit/bash defaults; removed web, subagent and skill tools from the Code agent.
+- **Composer controls**: switch to icon mode based on the real total width, so the send and run buttons no longer wrap onto a second row.
+- **Shell execution**: Windows now defaults to PowerShell with fixed command quoting, matching DSH's direct dialect execution.
+
+### Fixed
+
+- **Shell waits**: fixed wait commands such as `Start-Sleep` exiting immediately without the agent actually waiting.
+
+---
+
 ## 2026-12-02
 
 ### Added

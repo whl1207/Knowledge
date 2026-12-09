@@ -152,7 +152,7 @@ export interface ShellExecutionOptions {
   signal?: AbortSignal
   /** 归属会话（决定 spill 子目录） */
   sessionId?: string
-  /** 方言：Windows 默认 cmd，POSIX 默认 sh */
+  /** 方言：Windows 默认 PowerShell（与 DSH 一致），POSIX 默认 sh */
   shellKind?: ShellKind
 }
 
@@ -164,7 +164,10 @@ export function resolveShellKind(
   const isWin = platform === 'win32'
   const allowed: ShellKind[] = isWin ? ['cmd', 'powershell'] : ['sh', 'bash']
   const text = String(raw ?? '').trim().toLowerCase()
-  if (!text) return { ok: true, kind: isWin ? 'cmd' : 'sh' }
+  // 与 DSH 对齐：Windows 默认直接走 PowerShell，不再默认 cmd。
+  // 这样 `powershell -Command "...`` 不会被 cmd 再包一层解析（引号会丢）；
+  // 需要 cmd 方言时仍可显式传 shell:"cmd"。
+  if (!text) return { ok: true, kind: isWin ? 'powershell' : 'sh' }
   if (!allowed.includes(text as ShellKind)) {
     return { ok: false, error: `shell 参数只支持 ${allowed.join(' / ')}（当前平台 ${platform}）；收到 ${text}` }
   }
@@ -178,7 +181,10 @@ function buildSpawnArgs(kind: ShellKind, command: string): { file: string; args:
     case 'bash':
       return { file: '/bin/bash', args: ['-c', command] }
     case 'cmd':
-      return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', command] }
+      // cmd /s /c 会剥掉最外层引号。命令自身含引号时（如 powershell -Command "..."）
+      // 必须再包一层引号并让 Node 原样传递，否则 PowerShell 只收到 "Start-Sleep" 文本，
+      // 命令会立刻退出（表现为 AI 没有等待）。
+      return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`] }
     case 'sh':
     default:
       return { file: '/bin/sh', args: ['-c', command] }
@@ -205,7 +211,7 @@ export interface ShellRun {
 export function startShell(command: string, opts: ShellExecutionOptions = {}): ShellRun {
   const started = Date.now()
   const cwd = opts.cwd || process.cwd()
-  const kind = opts.shellKind || (process.platform === 'win32' ? 'cmd' : 'sh')
+  const kind = opts.shellKind || (process.platform === 'win32' ? 'powershell' : 'sh')
   const sessionId = String(opts.sessionId || 'shell')
 
   const captureOut = new StreamCapture(sessionId, 'shell-stdout.txt')
@@ -221,6 +227,8 @@ export function startShell(command: string, opts: ShellExecutionOptions = {}): S
     cwd,
     env: process.env,
     windowsHide: true,
+    // cmd 的 `/s /c` 需要原样接收我们额外包的一层引号；交给 Node 自动转义会被 cmd 解析坏。
+    windowsVerbatimArguments: kind === 'cmd',
     // POSIX 上建独立进程组，超时才能整组杀掉
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],

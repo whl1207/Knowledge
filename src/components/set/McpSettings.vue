@@ -615,7 +615,7 @@ const docLines = computed<string[]>(() => {
   const s = selected.value
   if (zh.value) {
     const lines = [
-      'MCP（Model Context Protocol）让本软件通过标准协议连接外部能力服务，服务暴露的「函数」可被通用智能体 / Agent 预设 / 工作流 MCP 节点调用。',
+      'MCP（Model Context Protocol）让本软件通过标准协议连接外部能力服务，服务暴露的「函数」可被普通模式 / Agent 预设 / 工作流 MCP 节点调用。',
       '连接类型：STDIO 启动本地命令进程并双向通信；SSE / HTTP 连接远程 HTTP 端点（Streamable），可携带鉴权请求头。',
       '「启用」开关：关闭后该服务不会被连接、其函数也不会注入智能体上下文；开启并「自动连接」后，启动时会自动建立连接。',
       '右上角按钮：连接 / 断开、测试连接（临时连接，用于发现函数）、刷新函数；确认可用后请保持「连接」状态供智能体调用。',
@@ -637,7 +637,7 @@ const docLines = computed<string[]>(() => {
     return lines
   }
   const lines = [
-    'MCP (Model Context Protocol) lets the app connect to external capability servers via a standard protocol; the "tools" they expose can be called by the general agent, Agent presets, and workflow MCP nodes.',
+    'MCP (Model Context Protocol) lets the app connect to external capability servers via a standard protocol; the "tools" they expose can be called by Normal mode, Agent presets, and workflow MCP nodes.',
     'Transport: STDIO spawns a local command process; SSE / HTTP connect to a remote HTTP endpoint (Streamable), optionally with auth headers.',
     'The enable toggle prevents the server from connecting and its tools from being injected; when enabled with auto-connect, the server is connected at startup.',
     'Top-right buttons: Connect/Disconnect, Test (temporary, to discover tools), and Refresh tools; keep it connected so agents can call it.',

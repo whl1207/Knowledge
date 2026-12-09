@@ -569,7 +569,7 @@ const permHints = computed(() => ({
   ),
   guestModel: t('默认用主机模型（访客无需配置 Key）', 'Host model by default (guests need no key)'),
   maxSteps: t(
-    '通用智能体单轮最大步数（防死循环）；预设按它自己的循环轮数',
+    '普通模式单轮最大步数（防死循环）；预设按它自己的循环轮数',
     'Max steps per guest turn (prevents endless loops); presets use their own loop count',
   ),
   concurrency: t(
@@ -1015,12 +1015,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <!-- ② 访客可选的智能体（通用智能体固定开放；其余为 Agent 预设，需在此勾选） -->
+      <!-- ② 访客可选的智能体（普通模式固定开放；其余为 Agent 预设，需在此勾选） -->
       <div class="form-group perm-list-row">
         <label :title="store.locales=='zh'?'网页端访客可选的智能体；PTC 预设不下发（访客只能逐个调用工具）':'Agents a web guest may pick; PTC presets are not shared (guests call tools one by one)'">{{ store.locales=='zh'?'可用智能体' : 'Available agents' }}</label>
         <div class="perm-chips">
-          <div class="perm-chip on disabled" :title="store.locales=='zh'?'通用智能体始终可用（自主规划 + 上方工具白名单）':'Always available (autonomous planning + the tool whitelist above)'">
-            <span class="perm-chip-name">{{ store.locales=='zh'?'通用智能体' : 'General Agent' }}</span>
+          <div class="perm-chip on disabled" :title="store.locales=='zh'?'普通模式始终可用（自主规划 + 上方工具白名单）':'Always available (autonomous planning + the tool whitelist above)'">
+            <span class="perm-chip-name">{{ store.locales=='zh'?'普通模式' : 'Normal mode' }}</span>
             <span class="perm-switch on"><i class="perm-switch-knob"></i></span>
           </div>
           <div v-for="p in shareablePresets" :key="p.id"
