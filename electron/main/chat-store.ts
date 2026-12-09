@@ -276,16 +276,29 @@ async function migrateLegacyOrScan(): Promise<void> {
     if (e?.code !== 'ENOENT') console.warn('[chat-store] 旧存档迁移失败:', e)
   }
   if (!migrated) {
-    // 索引丢了但目录还在：扫描每个 chat.jsonl 的 meta
+    // 索引丢了但目录还在：优先扫描新版 session.jsonl（旧版 chat.jsonl 仍兼容）。
     try {
       const root = join(userData(), CHAT_DIR)
       const dirs = await fsp.readdir(root, { withFileTypes: true }).catch(() => [])
       for (const dirent of dirs) {
         if (!dirent.isDirectory()) continue
-        const file = join(root, dirent.name, 'chat.jsonl')
+        const sessionFile = join(root, dirent.name, 'session.jsonl')
+        const legacyFile = join(root, dirent.name, 'chat.jsonl')
         try {
-          const parsed = parseLog(await fsp.readFile(file, 'utf8'))
-          if (parsed.chat?.id) indexMap.set(String(parsed.chat.id), summaryOf(parsed.chat))
+          if (await fsp.stat(sessionFile).then((s) => s.isFile()).catch(() => false)) {
+            // 用目录名临时绑定物理文件；projectChat 只读文件内容，不依赖 sessionId 归属。
+            const recoveryId = `recover-${dirent.name}`
+            sessionLog.bindSessionFile(recoveryId, sessionFile)
+            try {
+              const chat = sessionLog.projectChat(recoveryId)
+              if (chat?.id) indexMap.set(String(chat.id), summaryOf(chat))
+            } finally {
+              sessionLog.unbindSessionFile(recoveryId)
+            }
+          } else {
+            const parsed = parseLog(await fsp.readFile(legacyFile, 'utf8'))
+            if (parsed.chat?.id) indexMap.set(String(parsed.chat.id), summaryOf(parsed.chat))
+          }
         } catch { /* 单个坏文件不影响其它会话 */ }
       }
     } catch { /* 尚无 chats 目录 */ }

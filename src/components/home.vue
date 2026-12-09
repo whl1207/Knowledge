@@ -404,11 +404,25 @@
             </div>
           </template>
         </SwarmTeamStream>
+        <!-- 打开会话时默认折叠早期消息（对齐 DSH）：只展示最近一段，顶部可展开 -->
+        <div v-if="!isTeamChat && hiddenHistoryCount > 0" class="history-collapse-bar">
+          <button class="history-collapse-btn" @click="expandHistory">
+            <i class="fa fa-history"></i>
+            {{ store.locales=='zh' ? `已折叠 ${hiddenHistoryCount} 条更早消息` : `${hiddenHistoryCount} earlier messages collapsed` }}
+            <span>{{ store.locales=='zh' ? '展开' : 'Show' }}</span>
+          </button>
+        </div>
+        <div v-else-if="!isTeamChat && canCollapseHistory" class="history-collapse-bar">
+          <button class="history-collapse-btn" @click="collapseHistory">
+            <i class="fa fa-chevron-up"></i>
+            {{ store.locales=='zh' ? '收起早期消息' : 'Collapse earlier messages' }}
+          </button>
+        </div>
         <!-- 合并的消息显示（集群模式的成员汇报同为 chat.messages 消息，共用同一渲染） -->
         <div 
           v-if="!isTeamChat"
-          v-for="(message, index) in currentChat.messages" 
-          :key="index" 
+          v-for="(message, index) in currentChat.messages.slice(historyStartIndex)" 
+          :key="historyStartIndex + index" 
           class="message-item"
           :class="{
             'user-message': message.role === 'user',
@@ -442,9 +456,9 @@
               <span
                 v-if="message.role === 'assistant' && message.kbInfo?.relevantBlocks?.length && !message.isExecuting"
                 class="kb-recall-badge"
-                :class="{ active: activeRecallKey === recallKeyOf(message, index) }"
+                :class="{ active: activeRecallKey === recallKeyOf(message, historyStartIndex + index) }"
                 :title="store.locales=='zh' ? '在右侧栏查看本轮召回的知识片段' : 'View this turn’s recalled chunks in the side panel'"
-                @click.stop="openRecallForMessage(message, index)"
+                @click.stop="openRecallForMessage(message, historyStartIndex + index)"
               >
                 <i class="fa fa-book"></i>
                 <span>{{ message.kbInfo.relevantBlocks.length }}</span>
@@ -470,7 +484,7 @@
               </span>
             </span>
             
-            <div class="action-button" @click.stop="deleteMessage(index)" title="删除">
+            <div class="action-button" @click.stop="deleteMessage(historyStartIndex + index)" title="删除">
               <i class="fa fa-times"></i>
             </div>
           </div>
@@ -489,7 +503,7 @@
                 @click="openImagePreview(imageData)"
               />
               <div class="image-actions">
-                <div class="image-action-button" @click.stop="removeImageFromMessage(index, imgIndex)" title="删除图片">
+                <div class="image-action-button" @click.stop="removeImageFromMessage(historyStartIndex + index, imgIndex)" title="删除图片">
                   <i class="fa fa-times"></i>
                 </div>
               </div>
@@ -545,12 +559,45 @@
               v-for="(unit, ui) in displayUnits(message)"
               :key="unit.id || unit.__groupKey || ui"
             >
-            <!-- content 单元（思考/正文）：与最终输出同款 message-content 样式，按时间顺序穿插 -->
+            <!-- content 单元（每个 step 的中间说明/正文）：与 DSH 一样作为 assistant reply 展示，
+                 不强行归入思考；是否在收起过程后只保留最终回答由展示策略决定。 -->
             <div
               v-if="unit.stepType === 'content'"
               class="message-content"
               v-html="renderMarkdown(unitResultText(unit))"
             ></div>
+            <!-- 思考：单独收纳成可折叠的 Think 行，不混进工具过程 -->
+            <div
+              v-else-if="unit.stepType === 'reasoning'"
+              class="reasoning-step"
+              :class="{ 'reasoning-step-open': isReasoningExpanded(message.timestamp, unit.id || ui) }"
+            >
+              <div
+                class="reasoning-step-header"
+                :class="{ running: unit.status === 'running' }"
+                @click="toggleReasoningExpanded(message.timestamp, unit.id || ui)"
+              >
+                <i class="fa fa-lightbulb-o"></i>
+                <span class="reasoning-step-title">{{ unitLabel(unit) }}</span>
+                <span
+                  v-if="!isReasoningExpanded(message.timestamp, unit.id || ui) && reasoningSummary(unit)"
+                  class="reasoning-step-summary"
+                  :title="reasoningSummary(unit)"
+                >{{ reasoningSummary(unit) }}</span>
+                <span v-if="unit.status === 'running'" class="reasoning-step-status">
+                  <i class="fa fa-circle-o-notch fa-spin"></i>
+                </span>
+                <i
+                  class="fa reasoning-step-toggle"
+                  :class="isReasoningExpanded(message.timestamp, unit.id || ui) ? 'fa-chevron-up' : 'fa-chevron-down'"
+                ></i>
+              </div>
+              <div
+                v-if="isReasoningExpanded(message.timestamp, unit.id || ui)"
+                class="reasoning-step-body scoll"
+                v-html="renderMarkdown(unitResultText(unit))"
+              ></div>
+            </div>
             <!-- 运行中引导单元：和工具同一套行样式（图标 + 标题 · 摘要 + 展开），只是图标与标题不同 -->
             <div
               v-else-if="!isToolUnitClosed(message.timestamp, unit.id || ui)"
@@ -750,7 +797,7 @@
           
           <!-- 思考中占位（仅当完全无内容且生成中时显示；联网搜索中不显示；与 message-content 解耦，避免流式正文被隐藏时误显三点动画） -->
           <div
-            v-if="!message.content && message.role === 'assistant' && index === currentChat.messages.length - 1 && currentChat.isGenerating && !(message.webSearch && message.webSearch.status === 'searching')"
+            v-if="!message.content && message.role === 'assistant' && historyStartIndex + index === currentChat.messages.length - 1 && currentChat.isGenerating && !(message.webSearch && message.webSearch.status === 'searching')"
             class="thinking-placeholder"
           >
             <div class="thinking-dots">
@@ -1574,7 +1621,7 @@
             <div class="input-right-group">
               <!-- 停止生成 / 发送：同一位置互斥（生成/执行中显示停止，空闲显示发送） -->
               <div 
-                v-if="showStopButton"
+                v-if="showStopButton && !hasComposerDraft"
                 class="button stop-button"
                 @click="stopCurrentGeneration"
                 :title="store.locales=='zh' ? '停止生成（同时清空待执行队列）' : 'Stop generation (also clears the queue)'"
@@ -3663,6 +3710,34 @@ const isEmptyChat = computed(() => {
   return (chat.messages?.length || 0) === 0
 })
 
+/** 打开/切回会话时折叠早期消息：默认只保留最近 10 条，顶部提供展开入口（对齐 DSH）。 */
+const HISTORY_VISIBLE_LIMIT = 10
+const expandedHistory = ref<Record<string, boolean>>({})
+const historyStartIndex = computed(() => {
+  const chat = currentChat.value
+  const messages = chat?.messages || []
+  if (!chat || expandedHistory.value[String(chat.id)]) return 0
+  return Math.max(0, messages.length - HISTORY_VISIBLE_LIMIT)
+})
+const hiddenHistoryCount = computed(() => historyStartIndex.value)
+const canCollapseHistory = computed(() => {
+  const chat = currentChat.value
+  return !!chat && !!expandedHistory.value[String(chat.id)] && (chat.messages?.length || 0) > HISTORY_VISIBLE_LIMIT
+})
+const expandHistory = () => {
+  const chat = currentChat.value
+  if (chat) expandedHistory.value = { ...expandedHistory.value, [String(chat.id)]: true }
+}
+const collapseHistory = () => {
+  const chat = currentChat.value
+  if (!chat) return
+  expandedHistory.value = { ...expandedHistory.value, [String(chat.id)]: false }
+  void nextTick(() => {
+    const el = messageContainer.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
 /** 空聊天的引导提示（按当前对话模式给一句更贴合的话） */
 const emptyChatHintSub = computed(() => {
   const zh = store.locales === 'zh'
@@ -3782,6 +3857,12 @@ const showStopButton = computed(() => {
 })
 
 /**
+ * 与 DSH 的 InputBar 一致：运行中且输入框为空时主按钮是「停止」；
+ * 一旦有文字/附件，主按钮切成「发送/排队」，否则用户只能按 Enter。
+ */
+const hasComposerDraft = computed(() => !!inputText.value.trim() || currentUploads.value.length > 0)
+
+/**
  * 当前聊天是否仍会写消息 / 仍在执行（待执行队列的出队闸门）。
  * 比 isExecuting 多两层：
  * - 智能体会话已 idle 但收尾投影（idle 事件）还没被监听器处理完 → 再等一拍，避免抢跑；
@@ -3790,6 +3871,9 @@ const showStopButton = computed(() => {
  */
 const isCurrentChatRunning = computed(() => {
   if (isExecuting.value) return true
+  // 智能体运行态不在 globalExecutionState 中，但输入框同样要能排队/插话。
+  if (isAgentRunActive.value) return true
+  if (currentChat.value?.isGenerating === true) return true
   const g = globalExecutionState.value
   if (g.isExecuting && g.chatId === currentChat.value?.id) return true
   return false
@@ -7839,6 +7923,12 @@ const loadChatsFromStorage = async () => {
       currentChatIndex.value = Number.isFinite(savedIdx) ? Math.min(Math.max(savedIdx, 0), chats.value.length - 1) : 0
       // 只加载当前聊天正文；其它会话留在索引里，避免启动时把几十 MB 全部读入
       await hydrateChat(chats.value[currentChatIndex.value])
+      // 打开时直接停在最新消息（早期消息默认折叠在顶部）。
+      expandedHistory.value = {}
+      autoScrollEnabled.value = true
+      isUserScrolling.value = false
+      await nextTick()
+      if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
       // 输出上限迁移只做一次：之后用户手动改回 16000 也不再被抬上去
       let maxTokensMigrated = false
       try { maxTokensMigrated = localStorage.getItem(MAX_TOKENS_MIGRATION_KEY) === '1' } catch { /* 隐私模式忽略 */ }
@@ -8091,6 +8181,15 @@ const switchChat = async (index: number) => {
   currentChatIndex.value = index
   // 输入框内容按聊天各自保存：切走的这一栏草稿即时落盘（重启后仍在，不必等下一次发送）
   saveChats()
+
+  // 懒加载正文后再排版；打开时默认折叠早期消息并停在最新消息。
+  await hydrateChat(chats.value[index])
+  const openedChat = chats.value[index]
+  if (openedChat?.id) {
+    expandedHistory.value = { ...expandedHistory.value, [String(openedChat.id)]: false }
+  }
+  autoScrollEnabled.value = true
+  isUserScrolling.value = false
   
   // 切换聊天时，如果新聊天的侧栏正停在分支标签、但该聊天家族没有分支，则收起这张标签
   if (showBranchView.value && !hasBranches.value) {
@@ -8123,6 +8222,10 @@ const switchChat = async (index: number) => {
   // 智能体运行状态对账：切入/打开该聊天时兜底清理残留的「执行中」状态，
   // 并在该聊天存在切模块期间仍在后台运行的 agent 时恢复实时投影
   reconcileAgentRuns()
+
+  // 等折叠后的消息完成布局，再锁定到最底部（与 DSH 打开会话的行为一致）。
+  await nextTick()
+  if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
 }
 
 const deleteChat = async (index: number) => {
@@ -11024,7 +11127,9 @@ const cancelCurrentRun = () => {
   //    stopAgentsInChat 返回 true 表示确有会话被停止；再触发一次强制对账兜底，
   //    防止主进程 cancel 后 idle 事件缺失导致的残留转圈。
   if (stopAgentsInChat?.(chat)) {
-    setTimeout(() => reconcileAgentRuns(true, chat.id), 300)
+    // 先让主进程把 tool/result(aborted)、step/end 发完，订阅仍保持；
+    // 只有异常情况下才在 5 秒后强制对账（stopAgentsInChat 内部也留了兜底）。
+    setTimeout(() => reconcileAgentRuns(false, chat.id), 300)
     return
   }
 
@@ -11855,6 +11960,7 @@ const unitToolIcon = (unit: any): string => {
 
 /** 工具单元标题（智能体：工具中文名；工作流：节点名；引导：用户引导） */
 const unitLabel = (unit: any): string => {
+  if (unit.stepType === 'reasoning') return store.locales == 'zh' ? '思考' : 'Think'
   if (unit.stepType === 'content') return store.locales == 'zh' ? '思考过程' : 'Thinking'
   if (unit.stepType === 'guidance') return store.locales == 'zh' ? '用户引导' : 'User guidance'
   const toolName = unit.description
@@ -12383,13 +12489,45 @@ const toggleTurnFolded = (message: any) => {
 }
 
 /** 折叠行文案：已执行 N 步（含耗时，若有） */
+/** 工具过程按操作类别汇总（对齐 DSH 的 process summary，而不是只报一个总步数）。 */
+const processCategoryOf = (unit: any): string => {
+  const name = String(unit?.description || '')
+  if (/^(read_file|read_image|list_dir|search_files|glob)$/.test(name)) return 'read'
+  if (/^(write_file|replace_in_file|multi_replace)$/.test(name)) return 'write'
+  if (/^(shell|run_code|job_|terminal)/.test(name)) return 'run'
+  if (/^(web_search|web_fetch|server-search)/.test(name)) return 'web'
+  if (/^(run_subagent|resume_subagent|close_subagent|list_agents)$/.test(name)) return 'agent'
+  if (/^(update_plan|update_todo|exit_plan_mode|update_goal)$/.test(name)) return 'plan'
+  return 'tool'
+}
+const processSummaryText = (units: any[]): string => {
+  const counts = new Map<string, number>()
+  for (const unit of units) {
+    if (!unit || unit.stepType !== 'tool') continue
+    const kind = processCategoryOf(unit)
+    counts.set(kind, (counts.get(kind) || 0) + 1)
+  }
+  const zh: Record<string, string> = { read: '读取', write: '写入', run: '执行', web: '搜索', agent: '子代理', plan: '计划', tool: '工具' }
+  const en: Record<string, string> = { read: 'read', write: 'write', run: 'run', web: 'search', agent: 'agents', plan: 'plan', tool: 'tools' }
+  const labels = store.locales === 'zh' ? zh : en
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([kind, count]) => `${labels[kind] || labels.tool} ${count}`)
+    .join(' · ')
+}
+
 const turnFoldLabel = (message: any): string => {
   const units = (message?.executionUnits || []) as any[]
   const steps = units.filter((u) => u && u.description
     && u.stepType !== 'content' && u.stepType !== 'guidance' && u.stepType !== 'reasoning').length
   const ms = Number(message?.executionTime) || 0
   const secs = ms > 0 ? ` · ${(ms / 1000).toFixed(1)}s` : ''
-  return store.locales === 'zh' ? `已执行 ${steps} 步${secs} · 查看过程` : `${steps} steps${secs} · Show details`
+  const process = processSummaryText(units)
+  const suffix = process ? ` · ${process}` : ''
+  return store.locales === 'zh'
+    ? `已执行 ${steps} 步${suffix}${secs} · 查看过程`
+    : `${steps} steps${suffix}${secs} · Show details`
 }
 
 /**
@@ -12458,6 +12596,33 @@ const isToolUnitExpanded = (msgTs: number, unitId: string | number): boolean => 
 const toggleToolUnitExpanded = (msgTs: number, unitId: string | number) => {
   const k = toolExpandedKey(msgTs, unitId)
   expandedToolUnits.value = { ...expandedToolUnits.value, [k]: !isToolUnitExpanded(msgTs, unitId) }
+}
+
+/** 思考折叠项独立于工具卡片：默认收起，避免长 reasoning 抢占正文空间。 */
+const reasoningExpandedUnits = ref<Record<string, boolean>>({})
+const reasoningUnitKey = (msgTs: number, unitId: string | number) => `${msgTs}:reasoning:${unitId}`
+const isReasoningExpanded = (msgTs: number, unitId: string | number): boolean => {
+  return reasoningExpandedUnits.value[reasoningUnitKey(msgTs, unitId)] === true
+}
+const toggleReasoningExpanded = (msgTs: number, unitId: string | number) => {
+  const key = reasoningUnitKey(msgTs, unitId)
+  reasoningExpandedUnits.value = { ...reasoningExpandedUnits.value, [key]: !isReasoningExpanded(msgTs, unitId) }
+}
+
+/** 取最近一个完整段落的第一行作为折叠摘要（与 DSH 的 ReasoningRow 一致，不调用模型）。 */
+const reasoningSummary = (unit: any): string => {
+  const text = String(unitResultText(unit) || '').replace(/\r\n/g, '\n').trim()
+  if (!text) return unit?.status === 'running' ? (store.locales == 'zh' ? '思考中…' : 'Thinking…') : ''
+  const running = unit?.status === 'running'
+  const paragraphs = text.split(/\n(?:[\t ]*\n)+/).map((p) => p.trim()).filter(Boolean)
+  let source = text
+  if (running && paragraphs.length > 1) {
+    // 最后一段通常还在流式生成，取它前一个完整段落。
+    source = paragraphs[paragraphs.length - 2]
+  }
+  const first = source.split('\n').map((line) => line.trim()).find(Boolean) || text.split('\n')[0] || ''
+  const summary = first.replaceAll('**', '').replace(/\s+/g, ' ').trim()
+  return summary.length > 160 ? `${summary.slice(0, 157)}…` : summary
 }
 /** 折叠态单行摘要：优先输出，其次输入/路径/错误；压缩换行与连续空白为单个空格（不换行、无多余空格） */
 /**
@@ -14222,6 +14387,37 @@ select {
 }
 
 /* 集群模式：成员汇报与其它模式共用消息渲染，无需额外容器样式 */
+
+.history-collapse-bar {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+  flex: 0 0 auto;
+}
+
+.history-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--borderColor);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fontColor);
+  opacity: .62;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.history-collapse-btn:hover {
+  opacity: 1;
+  border-color: var(--fontActiveColor);
+  color: var(--fontActiveColor);
+}
+
+.history-collapse-btn span {
+  color: var(--fontActiveColor);
+}
 
 .message-item {
   border-radius: 6px;
@@ -15994,6 +16190,69 @@ select {
   color: var(--fontColor);
 }
 /* ---- 深度思考折叠块（home 普通聊天 <think>…</think> 展示） ---- */
+.reasoning-step {
+  margin: 2px 0 4px;
+  border-left: 2px solid color-mix(in srgb, #d0a64a 38%, var(--borderColor, #e0e0e0));
+  border-radius: 4px;
+  background: color-mix(in srgb, #d0a64a 4%, transparent);
+}
+
+.reasoning-step-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 3px 7px;
+  cursor: pointer;
+  color: var(--fontColor);
+  opacity: .78;
+  font-size: 12px;
+}
+
+.reasoning-step-header:hover,
+.reasoning-step-header.running {
+  opacity: 1;
+}
+
+.reasoning-step-header > .fa-lightbulb-o {
+  color: #c9a34a;
+  flex: 0 0 auto;
+}
+
+.reasoning-step-title {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.reasoning-step-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: .68;
+}
+
+.reasoning-step-status {
+  flex: 0 0 auto;
+  opacity: .6;
+}
+
+.reasoning-step-toggle {
+  flex: 0 0 auto;
+  margin-left: auto;
+  opacity: .45;
+  font-size: 10px;
+}
+
+.reasoning-step-body {
+  max-height: 320px;
+  overflow: auto;
+  padding: 2px 10px 8px 24px;
+  opacity: .82;
+  font-size: 12.5px;
+}
+
 .think-block {
   margin: 4px 0 10px;
   border: 1px solid var(--borderColor, #e0e0e0);

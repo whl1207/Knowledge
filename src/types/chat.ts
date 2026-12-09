@@ -27,7 +27,7 @@ export interface RelevantBlock {
 /** 统一的执行单元接口（技能步骤 / 工作流节点的统一展示形状） */
 export interface ExecutionUnit {
   id: string | number
-  status: 'pending' | 'running' | 'success' | 'error'
+  status: 'pending' | 'running' | 'success' | 'error' | 'cancelled'
 
   // 技能步骤字段
   stepType?: string
@@ -91,6 +91,8 @@ export interface ChatMessage {
   isExecuting?: boolean
   /** 流式输出中：true 时用纯文本渲染（避免每个 chunk 全量 markdown 重解析导致卡顿），结束置 false 渲染 markdown */
   streaming?: boolean
+  /** 停止中：已请求取消，等待主进程发出最后的 tool/step 事件收口 */
+  stopping?: boolean
   executionName?: string
   executionUnits?: (ExecutionUnit | WorkflowUnit)[]
   /** 本轮 present 声明的交付文件（去重后按首次声明顺序；仅助手消息） */

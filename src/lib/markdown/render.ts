@@ -212,8 +212,21 @@ export const wrapBareCodeBlocks = (str: string): string => {
  * <div class="tool-box"> 内部含空行的高亮代码被当作 markdown 重新解析。
  * 因此先把 <pre> 整体用 HTML 注释占位，等 md.render 完成后再原样恢复。
  */
+// 流式渲染时每个 chunk 都会重算整条消息；已完成的历史 block 内容不再变化。
+// 缓存渲染结果，让这些 block 直接复用 HTML，避免重复解析 Markdown / 高亮代码。
+const MARKDOWN_CACHE_MAX = 120
+const MARKDOWN_CACHE_MAX_CHARS = 200_000
+const markdownHtmlCache = new Map<string, string>()
+
 export const renderMarkdown = (str: string): string => {
   if (!str) return str
+  if (str.length <= MARKDOWN_CACHE_MAX_CHARS && markdownHtmlCache.has(str)) {
+    // Map 插入顺序即 LRU 顺序：命中后移到最后
+    const cached = markdownHtmlCache.get(str)!
+    markdownHtmlCache.delete(str)
+    markdownHtmlCache.set(str, cached)
+    return cached
+  }
   const preBlocks: string[] = []
   const guarded = str.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (m) => {
     preBlocks.push(m)
@@ -223,7 +236,16 @@ export const renderMarkdown = (str: string): string => {
   const restored = rendered.replace(/<!--PRE(\d+)-->/g, (_, idx) => preBlocks[+idx] ?? '')
   // 内容级消毒：markdown-it 的 html:true 会放行任意标签/事件属性；
   // 聊天正文、工具结果、计划评审都经过这里，统一在出口消毒。
-  return sanitizeHtml(restored)
+  const html = sanitizeHtml(restored)
+  if (str.length <= MARKDOWN_CACHE_MAX_CHARS) {
+    markdownHtmlCache.set(str, html)
+    while (markdownHtmlCache.size > MARKDOWN_CACHE_MAX) {
+      const oldest = markdownHtmlCache.keys().next().value
+      if (oldest === undefined) break
+      markdownHtmlCache.delete(oldest)
+    }
+  }
+  return html
 }
 
 /** HTML 转义（配合 dangerouslyUseHTMLString 拼接安全文本时使用） */

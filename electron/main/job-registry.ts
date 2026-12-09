@@ -45,6 +45,8 @@ export const JOB_EVENT_CHANNEL = 'job:event'
 class JobRegistry {
   private jobs = new Map<string, JobInfo>()
   private counters = new Map<string, number>()
+  /** owner 被取消时要真正停掉底层进程（job 记录本身不知道进程句柄）。 */
+  private ownerCancelHooks = new Map<string, Set<() => void>>()
 
   /** 创建任务；返回 job 信息（已广播 job/start）。 */
   start(kind: JobKind, owner: string, title: string, opts?: { progress?: number | null; detail?: string }): JobInfo {
@@ -111,11 +113,36 @@ class JobRegistry {
     this.broadcast({ type: 'job/end', job: { ...job } })
   }
 
+  /** 注册 owner 取消钩子（shell 等有真实进程的任务用它杀进程树）；返回解绑函数。 */
+  onOwnerCancel(owner: string, hook: () => void): () => void {
+    const key = String(owner || '')
+    if (!key) return () => {}
+    let set = this.ownerCancelHooks.get(key)
+    if (!set) {
+      set = new Set()
+      this.ownerCancelHooks.set(key, set)
+    }
+    set.add(hook)
+    return () => {
+      const current = this.ownerCancelHooks.get(key)
+      if (!current) return
+      current.delete(hook)
+      if (!current.size) this.ownerCancelHooks.delete(key)
+    }
+  }
+
   /** 取消某 owner 的全部运行中任务（agent 销毁 / 会话关闭时调用）。 */
   cancelForOwner(owner: string, cause?: string): void {
     for (const job of this.jobs.values()) {
       if (job.owner === owner && job.status === 'running') {
         this.cancel(job.id, cause)
+      }
+    }
+    // 先触发钩子再标记 job：钩子负责 killTree，job 记录只负责 UI。
+    const hooks = this.ownerCancelHooks.get(String(owner || ''))
+    if (hooks) {
+      for (const hook of Array.from(hooks)) {
+        try { hook() } catch { /* 单个任务失败不影响其它任务 */ }
       }
     }
   }

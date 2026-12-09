@@ -733,6 +733,13 @@ class AgentImpl implements AgentControl {
    */
   private chunkBuffer = ''
   private chunkBufferStartedAt = 0
+  /**
+   * UI 流式合并缓冲：模型 token 可能 100+ tok/s，逐条 webContents.send 会让渲染进程
+   * 排队处理旧事件，表现为“后台已经进入下一步，前台还在渲染上一步”。
+   * 主进程按 ~30fps 合并后发送；assistant/message / step 边界仍立即 flush。
+   */
+  private uiChunkBuffer = ''
+  private uiChunkTimer: ReturnType<typeof setTimeout> | null = null
   /** 相同工具 + 相同参数的连续调用计数（循环卫生守卫；每 turn 重置） */
   private repeatKey = ''
   private repeatCount = 0
@@ -839,7 +846,7 @@ class AgentImpl implements AgentControl {
 
   /**
    * 流式正文写日志：合并相邻分片。
-   * UI 仍逐条收 `assistant/chunk`；会话日志只用于回放，没必要一个 token 一行。
+   * UI 也按 ~30fps 合并收 `assistant/chunk`；会话日志只用于回放，没必要一个 token 一行。
    */
   private queueAssistantChunk(chunk: string): void {
     if (!chunk) return
@@ -857,6 +864,28 @@ class AgentImpl implements AgentControl {
     this.chunkBuffer = ''
     this.chunkBufferStartedAt = 0
     sessionLog.append(this.id, 'assistant/chunk', { content })
+  }
+
+  /** UI 流式正文合并：最多 ~30fps 发一次；边界事件前必须 flush，保证不丢最后一段。 */
+  private queueUiChunk(chunk: string): void {
+    if (!chunk) return
+    this.uiChunkBuffer += chunk
+    if (this.uiChunkTimer) return
+    this.uiChunkTimer = setTimeout(() => {
+      this.uiChunkTimer = null
+      this.flushUiChunks()
+    }, 33)
+  }
+
+  private flushUiChunks(): void {
+    if (this.uiChunkTimer) {
+      clearTimeout(this.uiChunkTimer)
+      this.uiChunkTimer = null
+    }
+    if (!this.uiChunkBuffer) return
+    const content = this.uiChunkBuffer
+    this.uiChunkBuffer = ''
+    this.emit('assistant/chunk', { content })
   }
 
   // ---------------- inbox 语义 ----------------
@@ -908,6 +937,9 @@ class AgentImpl implements AgentControl {
     rejectPendingQuestions(this.id, `执行已取消（${cause}）`)
     rejectPendingRendererTasks(this.id, `执行已取消（${cause}）`)
     this.turnController?.abort(cause)
+    // 该 agent 名下的后台 shell 也要真正停止：只 abort turn 不会结束已经转后台的进程，
+    // 会让界面停在「执行中」而实际上再也不会更新（与 DSH 的 owner 级取消对齐）。
+    jobRegistry.cancelForOwner(this.id, `执行已取消（${cause}）`)
   }
 
   whenIdle(): Promise<void> {
@@ -964,6 +996,7 @@ class AgentImpl implements AgentControl {
     try { forgetWorkingDir(this.id) } catch { /* 忽略 */ }
     try { clearReadCacheFor(this.id) } catch { /* 忽略 */ }
     this.flushAssistantChunks()
+    this.flushUiChunks()
     sessionLog.append(this.id, 'session/end', { status: 'disposed' })
     await sessionLog.flush(this.id)
     // 会话销毁：回收该会话仍遗留的浏览器 AI 标签
@@ -1148,8 +1181,9 @@ class AgentImpl implements AgentControl {
         if (norm.recovered.length) {
           console.warn(`[agent] 工具参数已用流式原文兜底（callId=${norm.recovered.join(',')}）：最终 tool_calls 缺失/截断参数`)
         }
-        // 先落盘尚未合并的流式正文，保证事件顺序：chunk → assistant/message
+        // 先落盘尚未合并的流式正文，并 flush UI 缓冲，保证事件顺序：chunk → assistant/message
         this.flushAssistantChunks()
+        this.flushUiChunks()
         sessionLog.append(this.id, 'assistant/message', {
           content: result.content,
           toolCalls: cleanCalls,
@@ -1329,6 +1363,7 @@ class AgentImpl implements AgentControl {
       const wasAborted = aborted || (this.turnController?.signal.aborted ?? false)
       // 流式正文还没合并落盘（取消 / 抛错 / 只在末尾产出）时补一条，避免回放缺正文
       this.flushAssistantChunks()
+      this.flushUiChunks()
       const reason = wasAborted ? 'cancelled' : 'completed'
       sessionLog.append(this.id, 'turn/end', { turn, reason })
       this.emit('agent/turn-end', { turn, reason })
@@ -2042,7 +2077,7 @@ class AgentImpl implements AgentControl {
           markFirstToken()
           content += chunk
           this.queueAssistantChunk(chunk)
-          this.emit('assistant/chunk', { content: chunk })
+          this.queueUiChunk(chunk)
           // 旁路请求（上下文压缩摘要）：把已生成字数报给调用方，界面据此显示「已生成 N 字」
           if (this.options.onAssistantDelta) {
             try { this.options.onAssistantDelta(content.length) } catch { /* 回调异常不影响流 */ }
@@ -2269,6 +2304,7 @@ class AgentImpl implements AgentControl {
         // 否则用户看到了半截回答，下一轮模型却完全不知道它说过什么（DSH 的取消语义）。
         if ((content || reasoning) && !isContextOverflowError(msg)) {
           this.flushAssistantChunks()
+          this.flushUiChunks()
           sessionLog.append(this.id, 'assistant/message', { content, reasoning })
           this.lastAssistantContent = content
           this.emit('assistant/message', { content, toolCalls: [] })

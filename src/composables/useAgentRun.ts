@@ -467,6 +467,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       if (finalReplyDone) {
         assistantMsg.isExecuting = false
         assistantMsg.streaming = false
+        assistantMsg.stopping = false
         assistantMsg.executionTime = Date.now() - assistantMsg.timestamp
         // 结束却无任何产出（如启动即报错/无输出）：补一条可见提示，避免空白幽灵气泡；
         // 该标记同时用于跳过“用错误文本生成聊天标题”
@@ -607,6 +608,7 @@ export function useAgentRun(deps: AgentRunDeps) {
         }
         msg.isExecuting = false
         msg.streaming = false
+        msg.stopping = false
         if (!msg.executionTime) msg.executionTime = Date.now() - (msg.timestamp || Date.now())
         // 结束却无任何产出：补提示，避免空白幽灵气泡（手动停止 / 有 lastError / 中断各给提示）
         const hadOutput = Boolean(
@@ -730,35 +732,41 @@ export function useAgentRun(deps: AgentRunDeps) {
       cleared = true
     }
     for (const vid of targets) {
-      // 取消主进程会话（异步；保留消息记录，不写“已停止”覆盖正文）
+      // 取消主进程会话（异步；保留消息记录，不写“已停止”覆盖正文）。
+      // 关键：**不要立即退订**。主进程还需要发出 tool/result(aborted) 与 step/end，
+      // 否则工具卡片会永远停在 running、步骤/状态也不再更新（DSH 会等本轮真正收口）。
       agentBridge.cancel(vid, 'user').catch(() => {})
-      const unsub = agentChatUnsubs.get(vid)
-      if (unsub) { unsub(); agentChatUnsubs.delete(vid) }
     }
     if (!cleared) return false
     for (const m of chat.messages as any[]) {
       if (!m || m.role !== 'assistant' || m.executionType !== 'skill' || m.isExecuting !== true) continue
-      m.isExecuting = false
-      m.streaming = false
-      // 未产出任何内容/时间线：补「已停止」提示，避免空白幽灵气泡；有产出则原样保留
-      const hadOutput = Boolean(m.content || (Array.isArray(m.executionUnits) && m.executionUnits.length > 0))
-      if (!hadOutput && !m.content) {
-        m.content = store.locales == 'zh' ? '（已手动停止）' : '(Stopped by user)'
-      }
-      // 与正常结束一致：移除与最终正文完全相同的内容/思考单元，避免停止后时间线与消息区重复展示
-      if (m.content && Array.isArray(m.executionUnits)) {
-        const finalText = String(m.content).trim()
-        if (finalText) {
-          const filtered = m.executionUnits.filter((u: any) => !(
-            u && (u.stepType === 'content' || u.stepType === 'reasoning') &&
-            String(u.result || '').trim() === finalText
-          ))
-          if (filtered.length !== m.executionUnits.length) m.executionUnits = filtered
-        }
+      m.stopping = true
+      // 立刻把仍在跑的工具单元标成已取消，界面不必等到下一帧才知道停止已生效。
+      if (Array.isArray(m.executionUnits)) {
+        m.executionUnits = m.executionUnits.map((u: any) => (
+          u && u.status === 'running'
+            ? { ...u, status: 'cancelled', endTime: Date.now() }
+            : u
+        ))
       }
     }
+    // 兜底：主进程若因异常没有发出收口事件，5 秒后强制清理，避免永久“停止中”。
+    const fallbackTimer = setTimeout(() => {
+      for (const m of chat.messages as any[]) {
+        if (!m || m.executionType !== 'skill' || m.isExecuting !== true) continue
+        const vid = String(m.agentViewId || '')
+        const unsub = vid ? agentChatUnsubs.get(vid) : undefined
+        if (unsub) { unsub(); agentChatUnsubs.delete(vid) }
+        m.isExecuting = false
+        m.streaming = false
+        m.stopping = false
+        if (!m.content) m.content = store.locales == 'zh' ? '（已手动停止）' : '(Stopped by user)'
+      }
+      if (chat.isGenerating) chat.isGenerating = false
+      clearStepIndicator?.()
+      saveChats()
+    }, 5000)
     if (chat.isGenerating) chat.isGenerating = false
-    clearStepIndicator?.()
     saveChats()
     return true
   }

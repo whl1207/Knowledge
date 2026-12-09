@@ -31,7 +31,7 @@
         </div>
         <div v-if="job.detail" class="cdj-detail">{{ job.detail }}</div>
         <div v-if="job.error" class="cdj-error"><i class="fa fa-exclamation-triangle"></i> {{ job.error }}</div>
-        <pre v-if="outputOf(job)" class="cdj-out">{{ outputOf(job) }}</pre>
+        <pre v-if="outputOf(job)" class="cdj-out scoll">{{ outputOf(job) }}</pre>
       </div>
     </div>
   </div>

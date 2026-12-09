@@ -268,6 +268,8 @@ class AgentBridge {
   private unsub: (() => void) | null = null
   /** 工具参数流式节流（长内容写入时合并通知，避免每 chunk 全量重渲染卡顿） */
   private toolArgsTimer: ReturnType<typeof setTimeout> | null = null
+  /** 正文/思考流式通知合并：每帧最多一次，避免 100 tok/s 时每条 chunk 都投影整轮步骤。 */
+  private streamNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** 传输层解析结果（避免每事件都探测 window） */
   private cachedTransport: AgentTransport | null = null
 
@@ -535,6 +537,13 @@ class AgentBridge {
   }
 
   private notify(id: string): void {
+    // 立即通知（assistant/message、step 边界、idle 等）要取消尚未执行的流式合并通知，
+    // 否则同一帧内会先收到最终状态、再收到旧帧，造成“后台已进入下一步，前台还在流式”的错觉。
+    const pending = this.streamNotifyTimers.get(id)
+    if (pending) {
+      clearTimeout(pending)
+      this.streamNotifyTimers.delete(id)
+    }
     const view = this.sessions.get(id)
     if (!view) return
     for (const listener of Array.from(this.listeners)) {
@@ -544,6 +553,16 @@ class AgentBridge {
         console.error('[agentBridge] 监听器异常:', e)
       }
     }
+  }
+
+  /** 流式正文/思考合并通知：最多 60fps，避免每个 token 都触发整轮步骤投影。 */
+  private scheduleStreamNotify(id: string): void {
+    if (this.streamNotifyTimers.has(id)) return
+    const timer = setTimeout(() => {
+      this.streamNotifyTimers.delete(id)
+      this.notify(id)
+    }, 16)
+    this.streamNotifyTimers.set(id, timer)
   }
 
   /** 工具参数流式节流通知：合并连续的 agent/tool-args 事件，避免长内容每 chunk 全量重渲染卡顿 */
@@ -578,6 +597,7 @@ class AgentBridge {
   }
 
   private onEvent(ev: AgentEvent): void {
+    let deferNotify = false
     let view = this.sessions.get(ev.agentId)
     if (!view) {
       // 该会话在本窗口「不知情」的情况下被创建（例：主窗口新建智能体、设置窗口里的智能体控制台已经打开，
@@ -677,11 +697,13 @@ class AgentBridge {
           s.stream += ev.payload.content
           view.currentStream = s.stream
         }
+        deferNotify = true
         break
       }
       case 'assistant/reasoning': {
         const s = this.lastStep(view)
         if (s) s.reasoning = ev.payload.text
+        deferNotify = true
         // 事件队列：推理全量文本快照（切分思考段用）。仅服务端搜索会话入队——
         // 普通智能体推理由 useAgentRun 的 projectSteps 聚合思考单元按 step 顺序展示；
         // 入队会触发搜索专用的思考段切分，导致思考框错序/重复/封口覆盖。
@@ -913,7 +935,8 @@ class AgentBridge {
         view.lastError = ev.payload.message
         break
     }
-    this.notify(ev.agentId)
+    if (deferNotify) this.scheduleStreamNotify(ev.agentId)
+    else this.notify(ev.agentId)
   }
 }
 

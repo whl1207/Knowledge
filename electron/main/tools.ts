@@ -1583,6 +1583,8 @@ interface ShellJob {
   error?: string
   /** 是否由"前台超时转后台"产生 */
   promoted: boolean
+  /** 归属 agent / 会话，用于停止 agent 时一并终止命令 */
+  owner: string
 }
 
 const shellJobs = new Map<string, ShellJob>()
@@ -1664,9 +1666,17 @@ function registerShellJob(opts: {
     startedAt: Date.now(),
     finished: false,
     promoted: opts.promoted,
+    owner: opts.owner,
   }
   shellJobs.set(info.id, job)
+  // owner（agent）取消时真正杀掉进程树，而不是只把 UI 的 job 标记取消。
+  const offCancel = jobRegistry.onOwnerCancel(opts.owner, () => {
+    if (job.finished) return
+    try { job.run.killTree() } catch { /* ignore */ }
+    jobRegistry.cancel(job.id, 'agent 已停止')
+  })
   void opts.run.waitExit().then((res) => {
+    offCancel()
     job.finished = true
     job.exitCode = res.exitCode
     job.signal = res.signal
@@ -1678,6 +1688,21 @@ function registerShellJob(opts: {
     else jobRegistry.complete(info.id, { exitCode: res.exitCode, signal: res.signal, executionTime: res.executionTime })
   })
   return job
+}
+
+/**
+ * 停止某个 agent / 会话名下的 shell 进程。
+ * 为什么不能只 `jobRegistry.cancelForOwner`：那只会把 UI 任务标记取消，
+ * 真正的子进程仍在跑；DSH 的语义是取消要杀掉 job 的进程。
+ */
+export function cancelShellJobsForOwner(owner: string, cause = 'agent cancelled'): void {
+  const key = String(owner || '')
+  if (!key) return
+  for (const job of shellJobs.values()) {
+    if (job.owner !== key || job.finished) continue
+    try { job.run.killTree() } catch { /* ignore */ }
+    jobRegistry.cancel(job.id, cause)
+  }
 }
 
 /** 把一次 shell 结果转成工具返回值（统一形状 + modelText） */
