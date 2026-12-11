@@ -65,7 +65,6 @@ import { brand, type ToolName, type AgentId } from '@/types/ids'
 import { runCodeFunctionSchema } from './code-sdk'
 import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
 import { PLAN_REVIEW_ID_PREFIX, parsePlanReviewReply, isPlanReviewId, type PlanReviewOutcome } from '@/shared/agentPlanReview'
-import { DEFAULT_AGENT_MAX_STEPS } from '@/shared/agent-loop-rounds'
 import { normalizeAgentRunResult, type AgentRunResult } from '@/lib/plugin/agentContract'
 import { decideTruncationContinue } from '@/shared/truncation'
 import { agentSessionSignature, canResumeSessionStart } from '@/shared/agentSession'
@@ -669,6 +668,8 @@ class AgentImpl implements AgentControl {
   private recoveredResultIds = new Set<string>()
   /** 已经广播给 UI 的 tool/result callId（补写时只对"从未广播过"的结果补发事件，避免重复） */
   private emittedResultIds = new Set<string>()
+  /** 工具真实执行起点：callId → ms。时长只算工具本身，不含模型生成/排队/IPC。 */
+  private toolStartedAt = new Map<string, number>()
   // 带图任务：user 消息序号（1 基）→ 图片 data URL 数组。
   // 图片只在内存里（会话日志只记数量），每次 buildMessages 按序号挂回对应消息；
   // 只保留最近 4 个带图任务，避免长会话/多次传图长期占内存。
@@ -764,14 +765,15 @@ class AgentImpl implements AgentControl {
       const replay = sessionLog.projectAgentState(this.id)
       this._plan = replay.plan
       if (options.seedPlanMode) agentPlanModes.add(this.id)
-      if (options.seedGoal) agentGoals.set(this.id, { ...options.seedGoal })
+      if (options.seedGoal) agentGoals.set(this.id, { ...options.seedGoal, armed: false })
       // 目标也从会话日志恢复（最后一条 goal/write 胜出）；seed 仅作为新会话兜底
       try {
         let remembered: AgentGoal | null = null
         for (const ev of sessionLog.readAll(this.id)) {
           if (ev.type === 'goal/write') remembered = (ev as any).goal || null
         }
-        if (remembered) agentGoals.set(this.id, remembered)
+        // 恢复/ fork 后不自动复活目标：保留目标内容，但默认 disarm，需用户明确恢复。
+        if (remembered) agentGoals.set(this.id, { ...remembered, armed: false })
       } catch { /* 旧日志没有目标事件 */ }
       this._todos = replay.todos
       this.turnCount = sessionLog.countTurns(this.id)
@@ -1029,6 +1031,19 @@ class AgentImpl implements AgentControl {
         this.emitStatus()
         await this.runTurn(item)
         if (this.disposed) break
+        // 目标轮次已经排进 inbox：保持 running，直接开始下一轮 turn。
+        // 否则 runTurn 结束后会短暂 emit idle，前端会把当前 assistant 消息收口并退订，
+        // 下一轮虽然后台还在跑，界面却不再更新（长程任务里最典型的“跑着跑着不显示了”）。
+        const stopping = (this._status as string) === 'stopping'
+        const goal = getAgentGoal(this.id)
+        const hasArmedGoalRound = goal?.status === 'active' && goal.armed !== false
+          && this.inbox.some((i) => i.kind === 'user' && i.source === 'goal')
+        // 用户可能在 goal 已排队后暂停/阻塞目标：此时不能继续消费那条 goal 消息。
+        // 清掉过期 goal 队列，保留人类输入。
+        if (!hasArmedGoalRound) this.inbox = this.inbox.filter((i) => i.source !== 'goal')
+        if (!stopping && hasArmedGoalRound) {
+          continue
+        }
         this._status = 'idle'
         this.emitStatus()
         // 浏览器会话标签按属主精确回收：本会话跑完（回到 idle）即回收它自己开的 AI 标签，
@@ -1045,7 +1060,9 @@ class AgentImpl implements AgentControl {
   private waitForWake(): Promise<InboxItem | null> {
     return new Promise((resolve) => {
       const check = () => {
-        const idx = this.inbox.findIndex((i) => i.kind !== 'inject')
+        // 人类输入优先于自动 goal round：用户插话时不应等自动轮次先跑完。
+        const human = this.inbox.findIndex((i) => i.kind === 'user' && i.source !== 'goal')
+        const idx = human >= 0 ? human : this.inbox.findIndex((i) => i.kind !== 'inject')
         if (idx >= 0) {
           resolve(this.inbox.splice(idx, 1)[0])
         } else if (this.disposed) {
@@ -1112,13 +1129,14 @@ class AgentImpl implements AgentControl {
     this.maxTokensBoost = 0
     // 本 turn 因输出截断而跳过工具调用的次数（见 MAX_TRUNCATED_TOOL_SKIPS）
     let truncatedToolSkips = 0
-    // 循环轮数：由渲染进程按唯一数据源（store.generalAgentMaxSteps / preset.maxSteps）注入；兜底同源默认值
-    const maxSteps = this.options.maxSteps ?? DEFAULT_AGENT_MAX_STEPS
+    // 循环轮数：由渲染进程按唯一数据源（store.generalAgentMaxSteps / preset.maxSteps）注入；
+    // 0 / 未配置 = 不设上限（对齐 DSH），正数才限制。
+    const maxSteps = Number(this.options.maxSteps) > 0 ? Number(this.options.maxSteps) : 0
 
     try {
       while (owesWork && !this.disposed) {
         if (this.turnController.signal.aborted) break
-        if (stepsInTurn >= maxSteps) {
+        if (maxSteps > 0 && stepsInTurn >= maxSteps) {
           // 防死循环：达到单 turn step 上限（fail-loud，不静默截断）
           const message = stepLimitMessage(maxSteps)
           sessionLog.append(this.id, 'agent/status', { status: 'error' })
@@ -1134,8 +1152,11 @@ class AgentImpl implements AgentControl {
         const step = ++this.stepInTurn
         sessionLog.append(this.id, 'step/start', { turn, step })
         this.emit('agent/step-start', { turn, step })
-        // 任务进度（0..100；maxSteps 为上限，步骤完成即推进）
-        jobRegistry.progress(this.jobId!, Math.min(95, Math.round((stepsInTurn / Math.max(1, maxSteps)) * 100)), `步骤 ${stepsInTurn}/${maxSteps}`)
+        // 任务进度（无上限时用步数缓慢推进，不伪造固定百分比；有上限才按比例）
+        const progress = maxSteps > 0
+          ? Math.min(95, Math.round((stepsInTurn / Math.max(1, maxSteps)) * 100))
+          : Math.min(95, stepsInTurn * 2)
+        jobRegistry.progress(this.jobId!, progress, maxSteps > 0 ? `步骤 ${stepsInTurn}/${maxSteps}` : `步骤 ${stepsInTurn}/无上限`)
 
         // 时间读数（对齐 DSH 的 time-context）在 buildMessages 里、用户输入落盘之后追加，
         // 这样模型看到的是「用户说了什么 → 现在几点」的正确顺序。
@@ -1287,23 +1308,26 @@ class AgentImpl implements AgentControl {
         // 只在 active 且还有轮次预算时继续；达到上限则暂停，交给用户决定。
         if (!owesWork && !aborted && !truncatedGiveUp) {
           const goal = getAgentGoal(this.id)
-          if (goal && goal.status === 'active') {
+          if (goal && goal.status === 'active' && goal.armed !== false) {
             if (goal.rounds >= goal.maxRounds) {
-              setAgentGoal(this.id, { status: 'paused' })
-              this.emit('agent/notice', {
-                kind: 'goal-rounds',
-                message: `目标已完成 ${goal.rounds}/${goal.maxRounds} 轮，已暂停自动推进；可在右侧目标栏继续或调整轮次。`,
+              const message = `目标已完成 ${goal.rounds}/${goal.maxRounds} 轮，已停止自动推进；可在右侧目标栏继续或调整轮次。`
+              setAgentGoal(this.id, {
+                status: 'blocked',
+                armed: false,
+                blockedReason: { code: 'round-limit', message },
               })
-            } else {
+              this.emit('agent/notice', { kind: 'goal-rounds', message })
+            } else if (!this.inbox.some((i) => i.kind === 'user' && i.source !== 'goal')) {
               const next = setAgentGoal(this.id, { rounds: goal.rounds + 1 })
               if (next) {
-                owesWork = true
-                item = {
-                  kind: 'user',
-                  source: 'goal',
-                  content: `继续推进当前目标（第 ${next.rounds}/${next.maxRounds} 轮）：${next.text}\n`
-                    + '先检查已完成的部分，只做剩余工作，不要重复已完成的操作；完成后调用 update_goal 标记 completed，需要用户输入时调用 ask_user。',
-                }
+                // 关键：目标轮次作为**下一轮 turn**排队，而不是在当前 turn 里继续堆 step。
+                // 这样每轮都有独立 turn/step 边界、独立 job、取消与持久化语义，和 DSH 的
+                // goal-round driver 一致；driveInternal 会在当前 turn 收口后取走这条消息。
+                this.send(
+                  `继续推进当前目标（第 ${next.rounds}/${next.maxRounds} 轮）：${next.text}\n`
+                  + '先检查已完成的部分，只做剩余工作，不要重复已完成的操作；完成后调用 update_goal 标记 completed，需要用户输入时调用 ask_user。',
+                  'goal',
+                )
               }
             }
           }
@@ -2341,7 +2365,9 @@ class AgentImpl implements AgentControl {
       step,
     }).seq
     this.currentCallSeq.set(callId, callSeq)
-    this.emit('tool/call', { callId, name, args: undefined, argsParseFailed: true })
+    const startedAt = Date.now()
+    this.toolStartedAt.set(callId, startedAt)
+    this.emit('tool/call', { callId, name, args: undefined, argsParseFailed: true, startedAt })
     this.pushToolResult({ callId, name, ok: false, error, diagnostic: true, code })
   }
 
@@ -2476,7 +2502,9 @@ class AgentImpl implements AgentControl {
         step,
       }).seq
       this.currentCallSeq.set(callId, callSeq)
-      this.emit('tool/call', { callId, name, args: undefined, argsParseFailed: true })
+      const startedAt = Date.now()
+      this.toolStartedAt.set(callId, startedAt)
+      this.emit('tool/call', { callId, name, args: undefined, argsParseFailed: true, startedAt })
       return {
         callId,
         name,
@@ -2489,7 +2517,9 @@ class AgentImpl implements AgentControl {
 
     const callSeq = sessionLog.append(this.id, 'tool/call', { callId, name, args, step }).seq
     this.currentCallSeq.set(callId, callSeq)
-    this.emit('tool/call', { callId, name, args })
+    const startedAt = Date.now()
+    this.toolStartedAt.set(callId, startedAt)
+    this.emit('tool/call', { callId, name, args, startedAt })
     this.noteToolRepeat(name, args)
 
     // 引擎级白名单守卫：即使模型试图调用未启用工具，也直接返回失败而不是执行。
@@ -2569,6 +2599,8 @@ class AgentImpl implements AgentControl {
           value: `技能「${skillName}」已在之前的步骤中加载过。请立即按已获得的技能指令继续执行任务（生成代码用 run_code 执行），不要再次调用 skill 工具。`,
         }
       } else {
+        // 时长只从真正进入工具执行开始算：不含模型生成、参数解析、日志检查和排队。
+        this.toolStartedAt.set(callId, Date.now())
         result = await toolRegistry.execute(name, args, this.ctx())
         // 只有加载成功才记入「已加载」：失败（技能名不存在等）不能占用这个名字，
         // 否则模型按报错改正名字后重试时会被误判为「已加载过」而拿不到技能指令。
@@ -2576,6 +2608,7 @@ class AgentImpl implements AgentControl {
       }
     } else {
       try {
+        this.toolStartedAt.set(callId, Date.now())
         result = await toolRegistry.execute(name, args, this.ctx())
       } catch (e: any) {
         // 注册表内部理论上已收口；这里再兜一层，保证 pre/post 钩子或注册表自身的异常
@@ -2757,12 +2790,18 @@ class AgentImpl implements AgentControl {
     // 显式记录"这条结果属于哪次调用"（复刻 DSH 的 sourceEventSeqs）：
     // 同一 callId 被写两次（崩溃后补写、将来并行执行的重放）时，只有引用能说清归属。
     const callSeq = this.currentCallSeq.get(callId)
+    // 工具真实耗时：只从 tool/call 到 tool/result；不含模型生成、排队和渲染层通知。
+    const startedAt = this.toolStartedAt.get(callId) || 0
+    const endedAt = Date.now()
+    const durationMs = startedAt > 0 ? Math.max(0, endedAt - startedAt) : 0
+    this.toolStartedAt.delete(callId)
     sessionLog.append(this.id, 'tool/result', {
       callId,
       name,
       ok,
       ...(code ? { code } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
+      ...(startedAt > 0 ? { startedAt, endedAt, durationMs } : {}),
       value: logValue,
       error,
       preview,
@@ -2796,7 +2835,8 @@ class AgentImpl implements AgentControl {
     }
     // 记入本步结果集合：step 中途抛错时由崩溃恢复逻辑补写（见 runTurn 的 catch 块）
     this.stepResults.set(callId, { name, ok, value: logValue, error, code, retryable, preview, images: savedImages.length ? savedImages : undefined })
-    this.emit('tool/result', { callId, name, ok, value: logValue, error, preview })
+    this.emit('tool/result', { callId, name, ok, value: logValue, error, preview,
+      ...(startedAt > 0 ? { startedAt, endedAt, durationMs } : {}) })
     this.emittedResultIds.add(callId)
     // 工具调用/结果对是崩溃恢复的关键事实：不等到 50ms 批刷，立刻异步落盘
     void sessionLog.flush(this.id)
@@ -3699,7 +3739,7 @@ function pauseGoalForHuman(agentId: string): void {
 function resumeGoalAfterHuman(agentId: string): void {
   if (!goalPausedForHuman.delete(agentId)) return
   const goal = getAgentGoal(agentId)
-  if (goal?.status === 'paused') setAgentGoal(agentId, { status: 'active' })
+  if (goal?.status === 'paused') setAgentGoal(agentId, { status: 'active', armed: true })
 }
 
 /** 子智能体目录变更通知（供右侧栏实时刷新，不必轮询） */
@@ -3728,7 +3768,7 @@ export function getAgentGoal(agentId: string): AgentGoal | null {
 /**
  * 创建 / 更新 / 清除目标并广播。
  * - patch 为 null：清除
- * - 新建时缺省 active；maxRounds 夹在 1..50
+ * - 新建时缺省 active；maxRounds 夹在 1..256
  */
 export function setAgentGoal(
   agentId: string,
@@ -3741,17 +3781,29 @@ export function setAgentGoal(
     return null
   }
   const prev = agentGoals.get(agentId) || null
+  // UI / 插件带 revision 时做乐观并发检查；模型工具路径还会在 updateGoal 里提前给出可读错误。
+  if (prev && patch.revision !== undefined && Number(patch.revision) !== Number(prev.revision ?? 0)) return prev
   const text = String(patch.text ?? prev?.text ?? '').trim()
   if (!text) return prev
   const status = (patch.status ?? prev?.status ?? 'active') as AgentGoalStatus
-  const maxRounds = Math.max(1, Math.min(50, Math.round(Number(patch.maxRounds ?? prev?.maxRounds ?? 8) || 8)))
+  const maxRounds = Math.max(1, Math.min(256, Math.round(Number(patch.maxRounds ?? prev?.maxRounds ?? 64) || 64)))
   const rounds = Math.max(0, Math.min(maxRounds, Math.round(Number(patch.rounds ?? prev?.rounds ?? 0) || 0)))
+  const blockedReason = status === 'blocked'
+    ? (patch.blockedReason || prev?.blockedReason || { code: 'blocked', message: '目标已阻塞' })
+    : undefined
   const next: AgentGoal = {
     id: prev?.id || `goal-${randomUUID()}`,
     text,
     status,
     rounds,
     maxRounds,
+    revision: (Number(prev?.revision) || 0) + 1,
+    armed: typeof patch.armed === 'boolean'
+      ? patch.armed
+      : status === 'active'
+        ? (prev?.armed ?? true)
+        : false,
+    ...(blockedReason ? { blockedReason } : {}),
     createdAt: prev?.createdAt || Date.now(),
     updatedAt: Date.now(),
   }

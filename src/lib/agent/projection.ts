@@ -34,13 +34,29 @@ export interface StepProjectionOptions {
  * 最后插该 step 的工具调用；思考可出现在工具之前或工具之间。
  * 同 id 合并时「有结果/已结束的优先」，防止中间态快照覆盖掉已带结果的条目。
  */
+const stepProjectionCache = new WeakMap<object, {
+  steps: any[]
+  turn: number
+  minTurn: number | undefined
+  processed: number
+}>()
+
 export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptions): StepProjectionResult {
   const units: any[] = []
   // 服务端搜索激活时（searchEvents 含 search/open/done 事件）：思考段由事件队列切分，
   // 这里不再生成聚合思考单元（仅 reasoning 事件 = 普通推理，仍由本投影生成，按 step 顺序穿插）
   const hasServerSearch = !!(v.searchEvents && v.searchEvents.some((e: any) => e && e.kind !== 'reasoning'))
   const minTurn = opts?.minTurn
-  for (const step of v.steps || []) {
+  const steps = v.steps || []
+  const turn = Number(v.turn) || 0
+  const cached = stepProjectionCache.get(msg)
+  // 8000+ step 时不能每个 chunk 重扫/重排全部步骤：同一 steps 数组只重投影最后一步，
+  // 新步骤按增量追加；turn 变化/resume/minTurn 变化时才全量重建。
+  const incremental = !!cached && cached.steps === steps && cached.turn === turn
+    && cached.minTurn === minTurn && steps.length >= cached.processed
+  const startIndex = incremental ? Math.max(0, cached.processed - 1) : 0
+  for (let si = startIndex; si < steps.length; si++) {
+    const step = steps[si]
     // 跨轮 resume：旧 turn 的步骤不进入新消息（turn 缺失的旧数据保持兼容，照常投影）
     if (minTurn !== undefined && Number(step?.turn) && Number(step.turn) < minTurn) continue
     // 思考单元：该 step 的模型思维链（流式），排在工具调用之前
@@ -114,22 +130,40 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
       endTime: comp.phase === 'running' ? undefined : (comp.endTime || Date.now()),
     })
   }
-  if (!units.length) return { lastTool: null }
+  stepProjectionCache.set(msg, { steps, turn, minTurn, processed: steps.length })
+  if (!units.length) {
+    const existing = (msg.executionUnits || []) as any[]
+    const lastTool = [...existing].reverse().find((u: any) => u?.stepType === 'tool' && u.description !== 'context-compact') || null
+    return { lastTool }
+  }
 
   // 按 id 合并：保留每个单元的最新状态（含已结束的），新单元按时间序追加。
-  const existing = (msg.executionUnits || []).slice()
+  // 用 Map 建索引，避免 8000 个单元时每个新单元 findIndex 造成 O(n²)。
+  // 保留原数组引用（Vue 深层响应式数组），避免每个 chunk 都替换整条数组，
+  // 否则 8000 个单元会造成 v-for / 折叠摘要 / 过滤器整片失效重算。
+  let existing = (msg.executionUnits || []) as any[]
+  if (!Array.isArray(msg.executionUnits)) {
+    existing = []
+    msg.executionUnits = existing
+  }
+  const indexById = new Map<string, number>()
+  for (let i = 0; i < existing.length; i++) indexById.set(String(existing[i]?.id ?? ''), i)
   for (const u of units) {
-    const i = existing.findIndex((e: any) => e.id === u.id)
-    if (i >= 0) {
+    const key = String(u.id ?? '')
+    const i = indexById.get(key)
+    if (i !== undefined) {
       const prev = existing[i]
       const prevHasResult = prev && (prev.result !== undefined && prev.result !== null && prev.result !== '')
       const nextHasResult = u.result !== undefined && u.result !== null && u.result !== ''
       if (!prevHasResult || nextHasResult) existing[i] = u
     } else {
+      indexById.set(key, existing.length)
       existing.push(u)
     }
   }
-  msg.executionUnits = existing
+  // 时间线实际变更版本：home 的 v-memo 用它跳过未变化的历史消息，
+  // 避免输入框每敲一个字都重新 diff 整条消息的 50 个工具卡片。
+  msg.executionUnitsVersion = (Number(msg.executionUnitsVersion) || 0) + 1
 
   // 压缩卡片不算工具调用：输入区「最近工具」快照不采纳
   const lastTool = [...units].reverse().find((u: any) => u.stepType === 'tool' && u.description !== 'context-compact') || null

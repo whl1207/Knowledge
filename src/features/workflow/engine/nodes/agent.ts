@@ -125,7 +125,8 @@ export const agentExecutor: WorkflowNodeExecutor = {
       interactive: false,
       extraAppend: structured ? structuredInstruction(store.locales !== 'en') : undefined,
     })
-    ctx.log('info', `智能体「${preset?.name || (store.locales === 'en' ? 'General' : '通用智能体')}」启动：${tools.length} 个工具，最多 ${options.maxSteps} 步`)
+    const stepLimit = Number(options.maxSteps) > 0 ? `最多 ${options.maxSteps} 步` : '无步数上限'
+    ctx.log('info', `智能体「${preset?.name || (store.locales === 'en' ? 'General' : '通用智能体')}」启动：${tools.length} 个工具，${stepLimit}`)
 
     const view = await agentBridge.create(options)
     const abort = (): void => { void agentBridge.cancel(view.id, 'user').catch(() => { /* 已收敛 */ }) }

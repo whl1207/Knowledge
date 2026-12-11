@@ -314,6 +314,13 @@ const dsh = {
     },
   },
 
+  /** 本地推理服务运行时指标（Strata /metrics；不经过渲染层 fetch，避免 CORS） */
+  prefill: {
+    metrics(endpoint: string): Promise<{ state: string; read: number; total: number; promptTokens: number; reused: number; speed: number } | null> {
+      return invokeIpc('prefill:metrics', endpoint)
+    },
+  },
+
   /** 网页抓取通道（设置页「工具 → 抓取」；web_fetch 工具按该配置依次回退） */
   webFetch: {
     getConfig(): Promise<WebFetchConfig> {
@@ -404,6 +411,26 @@ const dsh = {
   },
 
   /** 模型用量账本（只读；只记启用之后的请求，按来源 × 本地日期聚合） */
+  /** 智能体预设目录：只读元数据 + 变化路径推送（不读正文、不递归） */
+  agentPresets: {
+    watch(dir: string): Promise<{
+      ok: boolean
+      dir: string
+      files: Array<{ path: string; mtimeMs: number; size: number }>
+      error?: string
+    }> {
+      return invokeIpc('agentPresets:watch', { dir })
+    },
+    unwatch(): Promise<{ ok: boolean }> {
+      return invokeIpc('agentPresets:unwatch')
+    },
+    onChanged(cb: (payload: { dir: string; paths: string[] }) => void): () => void {
+      const listener = (_event: unknown, payload: { dir: string; paths: string[] }) => cb(payload)
+      ipcRenderer.on('agentPresets:changed', listener)
+      return () => { ipcRenderer.off('agentPresets:changed', listener) }
+    },
+  },
+
   usage: {
     summary(): Promise<UsageSummary> {
       return invokeIpc('usage:summary')

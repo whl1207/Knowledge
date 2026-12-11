@@ -735,6 +735,8 @@ export const usestore = defineStore('data', {
             stepDetailMode: 'standard' as 'compact' | 'standard' | 'detailed' | 'verbose',
             // 工作步骤收起时机（对齐 DSH 的 collapseTiming）：回答结束后 / 下次有新消息时
             stepCollapseTiming: 'completion' as 'completion' | 'next-input',
+            // 运行中显示策略：auto 跟随档位 / all 显示完整窗口 / current 只显示最新执行单元
+            liveStepMode: 'auto' as 'auto' | 'all' | 'current',
             // 聊天列表是否显示「已归档」的聊天（对齐 DSH 的归档筛选；默认隐藏）
             showArchivedChats: false as boolean,
         }, // 主题颜色
@@ -1213,7 +1215,7 @@ export const usestore = defineStore('data', {
         /**
          * 通用智能体（未绑定预设时的默认入口）单个回合最大步数 / 循环轮数。
          * **循环轮数的唯一数据源**：除智能体预设自带的 preset.maxSteps 外，所有执行入口都读这里
-         * （默认 500，范围 1-1000；见 src/shared/agent-loop-rounds.ts）。
+         * （0 = 无上限且为默认；正数范围 1-1000；见 src/shared/agent-loop-rounds.ts）。
          */
         generalAgentMaxSteps: DEFAULT_AGENT_MAX_STEPS,
     };
@@ -2508,6 +2510,9 @@ export const usestore = defineStore('data', {
                 if (!['completion', 'next-input'].includes(String(this.UI.stepCollapseTiming))) {
                     this.UI.stepCollapseTiming = 'completion'
                 }
+                if (!['auto', 'all', 'current'].includes(String(this.UI.liveStepMode))) {
+                    this.UI.liveStepMode = 'auto'
+                }
                 // 旧存档缺少「显示已归档聊天」：默认隐藏
                 if (typeof this.UI.showArchivedChats !== 'boolean') this.UI.showArchivedChats = false
                 // 旧存档没有「窗口交互模式」：按运行环境给默认值（桌面多窗口 / 手机网页单窗口）
@@ -2595,11 +2600,12 @@ export const usestore = defineStore('data', {
                     })
                     : []
             }
-            // 通用智能体循环轮数（唯一数据源；默认 500，范围 1-1000；旧存档无此 key 时兜底默认值）
+            // 通用智能体循环轮数（唯一数据源；默认 0 = 无上限，正数范围 1-1000；旧存档无此 key 时兜底默认值）
             if (localStorage.getItem('generalAgentMaxSteps') !== null) {
                 const gv = Number(localStorage.getItem('generalAgentMaxSteps'))
-                // 旧默认值 20（旧存档里从未改过该值时即为此）迁移到新默认 500，避免默认值形同虚设
-                this.generalAgentMaxSteps = normalizeAgentMaxSteps(gv === 20 ? DEFAULT_AGENT_MAX_STEPS : gv)
+                // 旧默认值 20 / 500（旧存档里从未改过该值时即为此）迁移到新默认 0（无上限）。
+                // 明确配置过其它正数（如 200）的仍保留，避免把所有用户的手动设置一起抹掉。
+                this.generalAgentMaxSteps = normalizeAgentMaxSteps(gv === 20 || gv === 500 ? DEFAULT_AGENT_MAX_STEPS : gv)
             }
             if (localStorage.getItem('mcpServers') !== null) {
                 this.mcpServers = JSON.parse(localStorage.getItem('mcpServers')!).filter((s: any) => s && s.id !== 'builtin-swarm-control')

@@ -99,7 +99,7 @@ export interface SessionEventMap {
     toolCalls?: Array<{ id: string; name: string; arguments: any }>
     reasoning?: string
   }
-  'tool/call': { callId: string; name: string; args: any; step?: number; /** 参数无法解析时：原文长度（便于诊断截断/畸形） */ argsRawLen?: number }
+  'tool/call': { callId: string; name: string; args: any; step?: number; /** 参数无法解析时：原文长度（便于诊断截断/畸形） */ argsRawLen?: number; /** 工具真实执行起点（ms） */ startedAt?: number }
   'tool/result': {
     callId: string
     name: string
@@ -113,6 +113,10 @@ export interface SessionEventMap {
     error?: string
     /** UI 专用差异预览（不进模型上下文：deriveMessages 只序列化 value） */
     preview?: any
+    /** 工具真实执行起点 / 终点 / 耗时（只算工具，不含模型生成与排队） */
+    startedAt?: number
+    endedAt?: number
+    durationMs?: number
     /**
      * 模型可见的那一份文本（复刻 DSH 的 tool-result pruner）。
      * 只有当原文超出预算、中段被掐掉时才存在：

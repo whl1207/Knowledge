@@ -22,6 +22,19 @@ import { getPlatform } from '@/platform'
 /** presetId → .agent 文件路径（扫描时建立；新建/改名时更新） */
 export const agentPresetFileMap = new Map<string, string>()
 
+/** 本进程刚写过的文件：watcher 回推时忽略，避免“自己保存 → 自己重载”的循环。 */
+const selfWrites = new Map<string, number>()
+const SELF_WRITE_MS = 1500
+export function isAgentPresetSelfWrite(path: string): boolean {
+  const until = selfWrites.get(path)
+  if (!until) return false
+  if (until < Date.now()) { selfWrites.delete(path); return false }
+  return true
+}
+function markSelfWrite(path: string): void {
+  selfWrites.set(path, Date.now() + SELF_WRITE_MS)
+}
+
 /** 预设名 → 合法文件名（.agent 后缀由调用方拼接） */
 const sanitizeName = (name: string): string =>
   String(name || 'agent').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 60) || 'agent'
@@ -173,8 +186,10 @@ export const writeAgentPreset = async (preset: any): Promise<boolean> => {
   // 新文件（prev 不存在）且目标被其它预设占用 → 跳过，避免互相覆盖
   if (!prev && pathTakenByOther(preset.id, next)) return false
   try {
+    markSelfWrite(target)
     await getPlatform().fs.writeText(target, JSON.stringify(preset, null, 2))
     agentPresetFileMap.set(preset.id, target)
+    markSelfWrite(target)
     return true
   } catch {
     /* 写入失败不阻塞编辑 */
@@ -188,6 +203,7 @@ export const removeAgentPreset = async (id: string): Promise<void> => {
   const path = agentPresetFileMap.get(id)
   if (path) {
     try { await getPlatform().fs.deleteFile(path) } catch { /* 忽略 */ }
+    markSelfWrite(path)
     agentPresetFileMap.delete(id)
   }
   const idx = store.agentPresets.findIndex((c: any) => c.id === id)

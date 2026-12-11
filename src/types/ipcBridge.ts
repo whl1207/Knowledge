@@ -116,6 +116,17 @@ export interface AikmDshApi {
     setConfig(cfg: Partial<import('@/shared/webSearch').WebSearchConfig>): Promise<import('@/shared/webSearch').WebSearchConfig>
     test(payload?: { query?: string; config?: Partial<import('@/shared/webSearch').WebSearchConfig>; provider?: string }): Promise<import('@/shared/webSearch').WebSearchTestResult>
   }
+  /** 本地推理服务的运行时指标（目前用于 Strata 的预填充进度） */
+  prefill: {
+    metrics(endpoint: string): Promise<{
+      state: string
+      read: number
+      total: number
+      promptTokens: number
+      reused: number
+      speed: number
+    } | null>
+  }
   /** 网页抓取通道（设置页「工具 → 抓取」；web_fetch 工具按该配置依次回退） */
   webFetch: {
     getConfig(): Promise<import('@/shared/webFetch').WebFetchConfig>
@@ -134,6 +145,17 @@ export interface AikmDshApi {
    */
   usage: {
     summary(): Promise<import('../../electron/main/usage-log').UsageSummary>
+  }
+  /** 智能体预设目录的懒监听：首次返回元数据，之后只推变化路径 */
+  agentPresets: {
+    watch(dir: string): Promise<{
+      ok: boolean
+      dir: string
+      files: Array<{ path: string; mtimeMs: number; size: number }>
+      error?: string
+    }>
+    unwatch(): Promise<{ ok: boolean }>
+    onChanged(cb: (payload: { dir: string; paths: string[] }) => void): () => void
   }
   collab: {
     getStatus(): Promise<import('@/types/collab').CollabStatus>

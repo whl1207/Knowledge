@@ -12,7 +12,7 @@ import { usestore } from '@/store'
 import { getPlatform } from '@/platform'
 import UsageChart from './UsageChart.vue'
 import { useUsageSummary } from '@/composables/useUsageSummary'
-import { formatTokenCount, formatTokenCountExact, formatUsageClock, type UsageDayBucket } from '@/shared/usageStats'
+import { formatTokenCount, formatTokenCountExact, formatUsageClock, usageDaysTotal, type UsageDayBucket } from '@/shared/usageStats'
 import {
   BACKUP_KEYS,
   LOCAL_STORAGE_LIMIT,
@@ -55,6 +55,8 @@ const EMPTY_GRAND = {
 }
 /** 全部来源合计（没有快照时给零值，模板不用到处判空） */
 const usageGrand = computed(() => usageSummary.value?.grand || EMPTY_GRAND)
+/** 当前图表范围（7/30/90/全部）的合计，与「全部时间」分开显示。 */
+const usageRangeTotal = computed(() => usageDaysTotal(usageGrand.value.days, usageRange.value))
 const usageUpdatedText = computed(() => (usageSummary.value ? formatUsageClock(usageSummary.value.generatedAt) : ''))
 
 /** 会话日志会话数（主进程 sessionLog 列表；非桌面版 / 读取失败为 null） */
@@ -273,6 +275,9 @@ onMounted(refresh)
           <span v-for="r in [7, 30, 90, 0]" :key="r" :class="{ active: usageRange === r }"
             @click="usageRange = r">{{ r === 0 ? (zh() ? '全部' : 'All') : r + (zh() ? '天' : 'd') }}</span>
         </div>
+        <span class="usage-range-total" :title="(zh() ? '当前图表范围合计' : 'Total in selected range') + ' · ' + formatTokenCountExact(usageRangeTotal)">
+          {{ zh() ? '范围合计' : 'Range total' }} {{ formatTokenCount(usageRangeTotal) }}
+        </span>
         <span class="usage-refresh" :class="{ busy: usageLoading }" @click="reloadUsage" :title="zh() ? '刷新用量' : 'Refresh usage'">
           <i class="fa" :class="usageLoading ? 'fa-spinner fa-spin' : 'fa-refresh'"></i>
         </span>
@@ -505,6 +510,7 @@ onMounted(refresh)
 .usage-total b { font-size: 16px; color: var(--fontActiveColor); font-variant-numeric: tabular-nums; }
 .usage-total i { font-style: normal; font-size: 10px; opacity: .6; }
 .usage-chart-head { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; }
+.usage-range-total { margin-left: auto; font-size: 10px; opacity: .65; white-space: nowrap; }
 .usage-chart-title { font-size: 13px; }
 .usage-range { display: inline-flex; border: 1px solid var(--borderColor); border-radius: 4px; overflow: hidden; }
 .usage-range > span { font-size: 10px; line-height: 18px; padding: 0 6px; cursor: pointer; opacity: .7; transition: all .12s; white-space: nowrap; }

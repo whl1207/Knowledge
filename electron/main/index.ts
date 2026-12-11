@@ -1852,6 +1852,38 @@ ipcMain.handle(
   },
 )
 
+// ==================== 本地推理服务指标（Strata /metrics） ====================
+// 渲染层直接 fetch 本地服务会被 CORS 拦住，交给主进程取一次短超时快照；
+// 只允许本机回环地址，避免变成任意 SSRF 出口。
+ipcMain.handle('prefill:metrics', async (_event, endpoint?: unknown) => {
+  const raw = String(endpoint || '').trim()
+  if (!raw) return null
+  try {
+    const u = new URL(raw)
+    if (!/^https?:$/.test(u.protocol)) return null
+    const host = u.hostname.toLowerCase()
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) return null
+    const res = await fetch(new URL('/metrics', u.origin), {
+      signal: AbortSignal.timeout(1500),
+      headers: { accept: 'application/json' },
+    })
+    if (!res.ok) return null
+    const data: any = await res.json()
+    const live = data?.live
+    if (!live || typeof live !== 'object') return null
+    return {
+      state: String(live.state || ''),
+      read: Number(live.prompt_read) || 0,
+      total: Number(live.prompt_total) || 0,
+      promptTokens: Number(live.prompt_tokens) || 0,
+      reused: Number(live.reused) || 0,
+      speed: Number(live.prefill_tok_s_mean) || 0,
+    }
+  } catch {
+    return null
+  }
+})
+
 // ==================== 网页抓取通道配置（设置页「工具 → 抓取」） ====================
 // 与搜索源同一套模式：渲染进程把配置推给主进程（webFetch:set-config），web_fetch 按配置依次回退；
 // webFetch:test 供设置页「测试抓取」直接验证当前通道链（返回 success 而非 ok，避免被 IPC 信封误判）。

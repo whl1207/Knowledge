@@ -27,7 +27,6 @@ import type {
 import type { AgentId } from '@/types/ids'
 import { normalizeLlmType } from '@/shared/llmSources'
 import { parseXmlToolArgs, repairTextToolCalls } from '@/shared/toolCallRepair'
-import { DEFAULT_AGENT_MAX_STEPS } from '@/shared/agent-loop-rounds'
 import { classifyLlmFailure, effectiveRetryDelayMs } from '@/shared/llmRetry'
 import { boundToolResult } from '@/shared/toolResultBudget'
 import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
@@ -349,12 +348,12 @@ class RendererAgent {
     let stepsInTurn = 0
     // 本 turn 因输出截断而跳过工具调用的次数（超过上限就停止）
     let truncatedToolSkips = 0
-    const maxSteps = Number(this.options.maxSteps) > 0 ? Number(this.options.maxSteps) : DEFAULT_AGENT_MAX_STEPS
+    const maxSteps = Number(this.options.maxSteps) > 0 ? Number(this.options.maxSteps) : 0
 
     try {
       while (owesWork && !this.disposed) {
         if (this.turnController.signal.aborted) break
-        if (stepsInTurn >= maxSteps) {
+        if (maxSteps > 0 && stepsInTurn >= maxSteps) {
           const message = `达到单个 turn 的最大 step 数（${maxSteps}），已停止`
           this.lastError = message
           this.fire('agent/error', { message })

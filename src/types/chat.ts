@@ -95,6 +95,8 @@ export interface ChatMessage {
   stopping?: boolean
   executionName?: string
   executionUnits?: (ExecutionUnit | WorkflowUnit)[]
+  /** 时间线每次实际变更自增：供 v-memo 精确跳过未变化的历史消息。 */
+  executionUnitsVersion?: number
   /** 本轮 present 声明的交付文件（去重后按首次声明顺序；仅助手消息） */
   deliverables?: ChatDeliverable[]
   executionProgress?: {
@@ -126,7 +128,7 @@ export interface ChatMessage {
     promptTokens: number // 输入 token 数
     completionTokens: number // 输出 token 数
     totalTokens: number // 总 token 数
-    speed?: number // 总输出速度 (tokens/秒)，保留兼容
+    speed?: number // 右上角展示速度：优先解码速度 (tokens/秒)
     /** 预填充速度（promptTokens / 首 token 延迟） */
     prefillSpeed?: number
     /** 解码速度（completionTokens / 首 token 之后的生成耗时） */
@@ -325,6 +327,14 @@ export interface Chat {
     tokensBefore?: number
   }
   messages: ChatMessage[]
+  /** 大会话首屏尾部窗口：true 时只含最近消息，保存前必须先换完整历史。 */
+  __windowed?: boolean
+  /** 当前尾部窗口读取的字节数；加载更早历史时按倍扩大。 */
+  __windowBytes?: number
+  /** 尾部窗口是否还有更早事件（false = 已是完整历史）。 */
+  __hasMoreHistory?: boolean
+  /** 尾部窗口第一条事件的 seq。 */
+  __oldestSeq?: number
   config: ChatConfig
   createdAt: number
   online?: boolean

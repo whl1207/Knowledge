@@ -145,9 +145,9 @@
           <div class="exec-config-row">
             <div class="exec-config-item">
               <span class="exec-config-label">{{ store.locales === 'en' ? 'Loop Rounds (Max Steps)' : '循环轮数（最大步数）' }}</span>
-              <input type="number" v-model.number="store.generalAgentMaxSteps" :min="1" :max="AGENT_MAX_STEPS_MAX" step="1" class="exec-config-input"
-                @change="store.saveConfig()" />
-              <span class="exec-config-hint">{{ store.locales === 'en' ? `max tool/thinking steps per turn (default ${DEFAULT_AGENT_MAX_STEPS})` : `单个回合最大工具/思考步数（默认 ${DEFAULT_AGENT_MAX_STEPS}）` }}</span>
+              <input type="number" v-model.number="store.generalAgentMaxSteps" :min="0" :max="AGENT_MAX_STEPS_MAX" step="1" class="exec-config-input"
+                @change="normalizeGeneralMaxSteps" />
+              <span class="exec-config-hint">{{ store.locales === 'en' ? '0 = unlimited (default); positive values cap steps per turn' : '0 = 无上限（默认）；正数才限制单回合步数' }}</span>
             </div>
           </div>
           <div class="loop-help-block">
@@ -510,8 +510,8 @@
             <div class="exec-config-row">
               <div class="exec-config-item">
                 <span class="exec-config-label">{{ store.locales === 'en' ? 'Max Steps' : '最大步数' }}</span>
-                <input type="number" v-model.number="selected.maxSteps" :min="1" :max="AGENT_MAX_STEPS_MAX" step="1" class="exec-config-input" />
-                <span class="exec-config-hint">{{ store.locales === 'en' ? `per turn (default ${DEFAULT_AGENT_MAX_STEPS})` : `单个回合最大工具/思考步数（默认 ${DEFAULT_AGENT_MAX_STEPS}）` }}</span>
+                <input type="number" v-model.number="selected.maxSteps" :min="0" :max="AGENT_MAX_STEPS_MAX" step="1" class="exec-config-input" @change="normalizeSelectedMaxSteps" />
+                <span class="exec-config-hint">{{ store.locales === 'en' ? '0 = unlimited (default); positive values cap steps per turn' : '0 = 无上限（默认）；正数才限制单回合步数' }}</span>
               </div>
               <div class="exec-config-item">
                 <label class="exec-config-check">
@@ -588,6 +588,9 @@
         </div>
         <div class="menu-item" @click="exportPreset(presetMenu.preset); hidePresetMenu()">
           <i class="fa fa-download"></i> {{ store.locales === 'en' ? 'Export .agent' : '导出 .agent 文件' }}
+        </div>
+        <div class="menu-item" @click="exportPythonPreset(presetMenu.preset); hidePresetMenu()">
+          <i class="fa fa-file-code-o"></i> {{ store.locales === 'en' ? 'Export Python agent' : '导出 Python Agent' }}
         </div>
         <div class="menu-divider"></div>
         <div v-if="!presetMenu.preset?.builtin" class="menu-item danger" @click="removePresetFromMenu(); hidePresetMenu()">
@@ -697,7 +700,7 @@ import SkillCard from '@/components/set/SkillCard.vue'
 import { groupSkillRowsByFolder } from '@/lib/agent/skillFolders'
 import type { GroupableToolRow } from '@/lib/agent/toolGroups'
 import {
-  scanAgentPresets, writeAgentPreset, removeAgentPreset, agentFilePath, exportAllAgentPresets,
+  scanAgentPresets, writeAgentPreset, removeAgentPreset, agentFilePath, exportAllAgentPresets, isAgentPresetSelfWrite, agentPresetFileMap,
   chooseAgentPresetFolder, closeAgentPresetFolder, revealAgentPresetFolder, agentPresetFolderInfo,
   type AgentPresetScanSummary,
 } from '@/composables/useAgentPresets'
@@ -705,10 +708,12 @@ import { ensureDefaultAgentPresetFolder, resetAgentPresetFolderToDefault, isDefa
 import { renderLoopSections, SKILL_AGENT_DEFAULT_TOOLS } from '@/lib/agent/skill'
 import { assembleAgentSystemPrompt } from '@/lib/agent/promptContext'
 import { estimateAgentSeedTokens, getTokenScale } from '@/lib/contextUsage'
-import { AGENT_MAX_STEPS_MAX, DEFAULT_AGENT_MAX_STEPS } from '@/shared/agent-loop-rounds'
+import { AGENT_MAX_STEPS_MAX, DEFAULT_AGENT_MAX_STEPS, normalizeAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { BUILTIN_AGENT_PRESET_IDS, isBuiltinAgentPreset, resetBuiltinAgentPreset, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
 import { FOLLOW_DEFAULT_LLM, deepSeekStyleOf, normalizeLlmTypeList, presetFollowsDefaultLlm } from '@/shared/llmSources'
 import { getPlatform, hasCapability } from '@/platform'
+import { aikmDsh } from '@/lib/aikmIpc'
+import { buildAgentPythonFile } from '@/shared/agentPythonExport'
 import { useTallLayout } from '@/composables/useTallLayout'
 import { useMobileBackScreen } from '@/composables/useBackLayer'
 
@@ -826,7 +831,7 @@ interface AgentPreset {
    */
   presentation?: 'native' | 'ptc'
   capabilities: AgentPresetCapabilities
-  /** Agent 循环：单个回合最大 step 数（默认 500；未配置时回退普通模式的循环轮数） */
+  /** Agent 循环：单个回合最大 step 数（0 = 无上限；未配置时回退普通模式的循环轮数） */
   maxSteps?: number
   /** 是否继承聊天窗口上下文（默认 true） */
   seedHistory?: boolean
@@ -1412,6 +1417,20 @@ const selected = computed<AgentPreset | undefined>(() => {
   return store.agentPresets.find((c: AgentPreset) => c.id === selectedId.value)
 })
 
+/** 普通模式：0 = 无上限；输入空值/负数也归一到无上限。 */
+const normalizeGeneralMaxSteps = () => {
+  store.generalAgentMaxSteps = normalizeAgentMaxSteps(store.generalAgentMaxSteps)
+  store.saveConfig()
+}
+
+/** 预设：0 = 无上限；与普通模式共用同一套归一化。 */
+const normalizeSelectedMaxSteps = () => {
+  const preset = selected.value
+  if (!preset || isGeneral.value) return
+  preset.maxSteps = normalizeAgentMaxSteps(preset.maxSteps)
+  store.saveConfig()
+}
+
 // ====== 配置 Tab（参考 SwarmAgentCard ae-tabs：通用 / 技能 / MCP / 知识库 / AgentLoop） ======
 const activeTab = ref<'general' | 'tools' | 'skills' | 'mcp' | 'kb' | 'loop'>('general')
 /** 当前选中的是出厂内置预设（只有内置项有「出厂默认」可恢复） */
@@ -1698,6 +1717,60 @@ const exportPreset = async (preset: AgentPreset | null) => {
     if (filePath) {
       await getPlatform().fs.writeText(filePath, JSON.stringify(preset, null, 2))
       ElMessage.success(store.locales === 'en' ? 'Exported' : '已导出 .agent 文件')
+    }
+  } catch (e: any) {
+    ElMessage.error(store.locales === 'en' ? `Export failed: ${e?.message || e}` : `导出失败：${e?.message || e}`)
+  }
+}
+
+/**
+ * 导出独立的 Python Agent：系统提示词 + 当前工具子集 + 最大步数；
+ * 不写入 API Key，运行时通过 AIKM_API_KEY 环境变量提供。
+ */
+const exportPythonPreset = async (preset: AgentPreset | null) => {
+  if (!preset) return
+  try {
+    const tools = toolsFromCapabilities((preset.capabilities || {}) as any)
+    const assembled = assembleAgentSystemPrompt({
+      store,
+      preset,
+      tools,
+      enabledSkills: promptSkillBriefs.value,
+      disabledSkills: store.disabledSkills || [],
+      model: preset.model || undefined,
+      provider: preset.llmType || undefined,
+      workspace: store.root || undefined,
+    })
+    const llm: any = store.AIconfig?.llm || {}
+    const current: any = llm?.[llm.type] || {}
+    const baseUrl = String(current.base_url || current.api_url || current.model_url || '')
+    const result = buildAgentPythonFile({
+      id: preset.id,
+      name: preset.name,
+      systemPrompt: assembled.systemPrompt,
+      tools,
+      maxSteps: preset.maxSteps,
+      model: preset.model || current.model,
+      baseUrl: baseUrl || undefined,
+    })
+    const safeName = String(preset.name || 'agent').replace(/[\\/:*?"<>|\s]+/g, '_')
+    const filePath = await getPlatform().dialog.saveFile({
+      defaultPath: `${safeName}_agent.py`,
+      filters: [
+        { name: 'Python', extensions: ['py'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    })
+    if (!filePath) return
+    const ok = await getPlatform().fs.saveText(filePath, result.code)
+    if (!ok) throw new Error(store.locales === 'en' ? 'cannot write file' : '无法写入文件')
+    ElMessage.success(store.locales === 'en'
+      ? `Exported Python agent (${result.exportedTools.length} tools)`
+      : `已导出 Python Agent（${result.exportedTools.length} 个工具）`)
+    if (result.unsupportedTools.length) {
+      ElMessage.info(store.locales === 'en'
+        ? `Not portable: ${result.unsupportedTools.slice(0, 6).join(', ')}`
+        : `未包含在 Python 版本中的工具：${result.unsupportedTools.slice(0, 6).join('、')}`)
     }
   } catch (e: any) {
     ElMessage.error(store.locales === 'en' ? `Export failed: ${e?.message || e}` : `导出失败：${e?.message || e}`)
@@ -2155,10 +2228,90 @@ const flushPresetFilesOnHide = () => {
   flushPresetFiles()
 }
 onBeforeUnmount(() => {
+  stopPresetWatcher()
   flushPresetFilesOnHide()
   window.removeEventListener('beforeunload', flushPresetFilesOnHide)
 })
 window.addEventListener('beforeunload', flushPresetFilesOnHide)
+
+// ====== 预设文件懒同步：只监听目录，变化时按路径增量读取 ======
+let stopPresetWatch: (() => void) | null = null
+let presetWatchTimer: ReturnType<typeof setTimeout> | null = null
+let pendingPresetPaths = new Set<string>()
+
+const stopPresetWatcher = () => {
+  if (presetWatchTimer) { clearTimeout(presetWatchTimer); presetWatchTimer = null }
+  pendingPresetPaths.clear()
+  stopPresetWatch?.()
+  stopPresetWatch = null
+  void aikmDsh?.agentPresets?.unwatch?.()
+}
+
+const applyExternalPresetPaths = async (paths: string[]) => {
+  const folder = String(store.agentPresetPath || '')
+  if (!folder) return
+  if (paths.some((p) => !p)) {
+    // 平台没给 filename（重命名/整目录变化）：退回一次元数据全量扫描。
+    lastScan.value = await scanAgentPresets()
+    return
+  }
+  let changedSelected = false
+  for (const path of paths) {
+    if (!path || !path.toLowerCase().endsWith('.agent')) continue
+    if (isAgentPresetSelfWrite(path)) continue
+    const idByPath = [...agentPresetFileMap.entries()].find(([, p]) => p === path)?.[0] || ''
+    let data: any = null
+    try {
+      data = JSON.parse(await getPlatform().fs.readText(path))
+    } catch { /* 删除 / 正在写：下面按不存在处理 */ }
+    if (!data || typeof data.id !== 'string' || !data.id.trim() || isBuiltinAgentPreset(data)) {
+      // 文件被删除或不再是合法预设：把对应自建项从内存移除（内置项永不删）。
+      if (idByPath && !isBuiltinAgentPreset({ id: idByPath })) {
+        const idx = store.agentPresets.findIndex((p: any) => String(p?.id) === idByPath)
+        if (idx >= 0) {
+          if (selected.value?.id === idByPath) changedSelected = true
+          store.agentPresets.splice(idx, 1)
+        }
+        agentPresetFileMap.delete(idByPath)
+      }
+      continue
+    }
+    const existing = store.agentPresets.findIndex((p: any) => String(p?.id) === String(data.id))
+    if (existing >= 0) {
+      if (selected.value?.id === String(data.id)) changedSelected = true
+      store.agentPresets.splice(existing, 1, data)
+    } else {
+      store.agentPresets.push(data)
+    }
+    agentPresetFileMap.set(String(data.id), path)
+  }
+  if (changedSelected && !presetSaveTimer) {
+    ElMessage.info(store.locales === 'en' ? 'Preset file changed; reloaded' : '预设文件已变化，已重新加载')
+  }
+}
+
+const startPresetWatcher = async () => {
+  stopPresetWatcher()
+  const folder = String(store.agentPresetPath || '')
+  const api: any = aikmDsh?.agentPresets
+  if (!folder || !api?.watch) return
+  try {
+    await api.watch(folder)
+    stopPresetWatch = api.onChanged((payload: { dir: string; paths: string[] }) => {
+      if (String(payload?.dir || '') !== String(store.agentPresetPath || '')) return
+      for (const p of payload?.paths || []) pendingPresetPaths.add(String(p))
+      if (presetWatchTimer) clearTimeout(presetWatchTimer)
+      presetWatchTimer = setTimeout(() => {
+        presetWatchTimer = null
+        const paths = [...pendingPresetPaths]
+        pendingPresetPaths = new Set()
+        void applyExternalPresetPaths(paths)
+      }, 300)
+    })
+  } catch { /* 监听失败不影响手动扫描 */ }
+}
+
+watch(() => store.agentPresetPath, () => { void startPresetWatcher() })
 
 onMounted(async () => {
   // 默认存储位置：预设默认存到 userData/agent-presets（老用户会从 localStorage 迁过去）。
@@ -2209,6 +2362,8 @@ onMounted(async () => {
   if (!selectedId.value) {
     selectedId.value = GENERAL_PRESET_ID
   }
+  // 首帧扫描完成后再启动 watcher，避免面板打开时和列表渲染抢主线程。
+  setTimeout(() => { void startPresetWatcher() }, 300)
 })
 </script>
 

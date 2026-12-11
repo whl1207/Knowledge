@@ -13,7 +13,7 @@ import LlmTestRow from './LlmTestRow.vue'
 import UsageChart from './UsageChart.vue'
 import { useTallLayout } from '@/composables/useTallLayout'
 import { useUsageSummary } from '@/composables/useUsageSummary'
-import { formatTokenCount, formatTokenCountExact, formatUsageClock, type UsageSourceSummary } from '@/shared/usageStats'
+import { formatTokenCount, formatTokenCountExact, formatUsageClock, usageDaysTotal, type UsageSourceSummary } from '@/shared/usageStats'
 // 每个来源「去哪儿下载 / 去哪儿申请 Key」：与新手引导共用同一份资料表
 import { llmSourceDoc } from '@/shared/llmSourceDocs'
 import { openExternalUrl } from '@/lib/openExternal'
@@ -425,6 +425,7 @@ const usageViewKey = computed<string>(() => {
 /** 当前查看来源的用量：卡片里的总数与每日图都只属于它 */
 const viewUsage = computed(() => usageFor(usageViewKey.value))
 const viewUsageDays = computed(() => viewUsage.value?.days || {})
+const viewUsageRangeTotal = computed(() => usageDaysTotal(viewUsageDays.value, usageRange.value))
 
 /** 卡片空状态：账本一条都没有 vs 只是这个来源在范围内没用量 */
 const usageEmptyText = computed(() => {
@@ -1536,6 +1537,9 @@ onMounted(() => {
             <div class="llm-usage-num"><span class="k">{{ zh() ? '请求' : 'Calls' }}</span><span class="v">{{ (viewUsage?.requests || 0).toLocaleString() }}</span></div>
           </div>
 
+          <div class="llm-usage-range-total" :title="(zh() ? '当前图表范围合计' : 'Total in selected range') + ' · ' + formatTokenCountExact(viewUsageRangeTotal)">
+            {{ zh() ? '范围合计' : 'Range total' }} {{ formatTokenCount(viewUsageRangeTotal) }}
+          </div>
           <UsageChart :days="viewUsageDays" :range="usageRange" :zh="zh()" :empty-text="usageEmptyText" />
 
           <div class="llm-usage-foot">
@@ -2652,6 +2656,7 @@ onMounted(() => {
 .llm-usage-num:first-child .v { font-size: 16px; color: var(--fontActiveColor); }
 
 /* 图本体在 UsageChart.vue（总体 / 单来源共用），这里只留卡片底部说明 */
+.llm-usage-range-total { font-size: 10px; opacity: .65; text-align: right; margin: 2px 2px 0; }
 .llm-usage-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 10px; opacity: .62; }
 .llm-usage-warn { color: #f44336; opacity: .9; }
 </style>

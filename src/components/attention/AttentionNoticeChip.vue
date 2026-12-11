@@ -79,18 +79,13 @@ const chipStyle = computed<Record<string, string>>(() => {
     style.left = `${r.right + 6}px`
     return style
   }
-  // 顶栏 / 底部导航 / 窄窗口：贴到窗口右上角关闭按钮的左侧，避免通知停在导航栏中间
-  const closeEl = typeof document !== 'undefined'
-    ? document.querySelector<HTMLElement>('.mainPanel .app-window-close')
-    : null
-  const cr = closeEl?.getBoundingClientRect()
-  if (cr && cr.width > 0) {
-    style.top = `${Math.min(Math.max(4, cr.top + cr.height / 2 - 14), vh - 34)}px`
-    style.right = `${vw - cr.left + 6}px`
-  } else {
-    style.top = `${Math.min(Math.max(4, r.top + r.height / 2 - 14), vh - 34)}px`
-    style.right = `${vw - r.left + 6}px`
-  }
+  // 顶栏 / 底部导航 / 窄窗口：胶囊右边缘贴在「待我处理」入口左侧，
+  // 不再锚定窗口关闭按钮——否则会盖住入口右边的按钮。
+  const gap = 6
+  style.top = `${Math.min(Math.max(4, r.top + r.height / 2 - 14), vh - 34)}px`
+  style.right = `${Math.max(0, vw - r.left + gap)}px`
+  // 入口靠近窗口左侧时收缩胶囊宽度，避免整条被推出屏幕。
+  style.maxWidth = `${Math.max(160, Math.min(280, r.left - gap * 2))}px`
   return style
 })
 

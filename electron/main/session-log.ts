@@ -272,14 +272,30 @@ class SessionLogStore {
     if (known) return known
     let max = 0
     try {
-      const raw = fs.readFileSync(file, 'utf-8')
-      for (const line of raw.split('\n')) {
-        if (!line.trim()) continue
-        try {
-          const ev = JSON.parse(line)
-          const seq = Number(ev?.seq)
-          if (Number.isInteger(seq) && seq > max) max = seq
-        } catch { /* 忽略损坏行 */ }
+      // 656MB 级会话：只从尾部找最后一个 seq，绝不为一次 append 回读整份日志。
+      const size = fs.statSync(file).size
+      let cap = Math.min(size, 4 * 1024 * 1024)
+      while (cap > 0) {
+        const start = Math.max(0, size - cap)
+        const buf = Buffer.allocUnsafe(size - start)
+        const fd = fs.openSync(file, 'r')
+        try { fs.readSync(fd, buf, 0, buf.length, start) } finally { fs.closeSync(fd) }
+        let text = buf.toString('utf8')
+        if (start > 0) {
+          const nl = text.indexOf('\n')
+          text = nl >= 0 ? text.slice(nl + 1) : ''
+        }
+        const lines = text.split('\n')
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          if (!lines[i].trim()) continue
+          try {
+            const seq = Number(JSON.parse(lines[i])?.seq)
+            if (Number.isInteger(seq) && seq > max) max = seq
+          } catch { /* 可能是截断行 */ }
+          if (max > 0) break
+        }
+        if (max > 0 || start === 0) break
+        cap = Math.min(size, cap * 2)
       }
     } catch { /* 新文件 */ }
     this.nextFileSeq.set(file, max + 1)
@@ -629,6 +645,109 @@ class SessionLogStore {
     }
     if (chat) chat.__messageSeqs = messageSeqs
     return chat
+  }
+
+  /**
+   * 大聊天首屏投影：只读文件头部的 meta 和尾部一段事件，避免打开会话时回放整份 JSONL。
+   *
+   * `hasMoreHistory` 表示更早事件没有进入本次投影；`oldestSeq` 是尾部窗口第一条事件的 seq。
+   * 完整状态仍由 projectChat/readState 在需要保存或加载更早历史时投影。
+   */
+  projectChatWindow(sessionId: string, maxTailBytes = 12 * 1024 * 1024): any | null {
+    const file = this.file(sessionId)
+    let stat: fs.Stats
+    try { stat = fs.statSync(file) } catch { return this.projectChat(sessionId) }
+    if (stat.size <= maxTailBytes) {
+      const chat = this.projectChat(sessionId)
+      if (chat) {
+        chat.__windowed = false
+        chat.__hasMoreHistory = false
+      }
+      return chat
+    }
+    // 文件头只取第一行（meta / snapshot），尾部取最近的一段完整行。
+    const firstLen = Math.min(stat.size, 256 * 1024)
+    const firstBuf = Buffer.allocUnsafe(firstLen)
+    const fd = fs.openSync(file, 'r')
+    let tailText = ''
+    try {
+      fs.readSync(fd, firstBuf, 0, firstLen, 0)
+      const firstText = firstBuf.toString('utf8')
+      const firstLine = firstText.split('\n')[0] || ''
+      const start = Math.max(0, stat.size - maxTailBytes)
+      const tailLen = stat.size - start
+      const tailBuf = Buffer.allocUnsafe(tailLen)
+      fs.readSync(fd, tailBuf, 0, tailLen, start)
+      tailText = tailBuf.toString('utf8')
+      if (start > 0) {
+        const nl = tailText.indexOf('\n')
+        tailText = nl >= 0 ? tailText.slice(nl + 1) : ''
+      }
+      const text = firstLine ? `${firstLine}\n${tailText}` : tailText
+      let chat: any = null
+      let messageSeqs: number[] = []
+      let oldestSeq = 0
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue
+        let ev: any
+        try { ev = JSON.parse(line) } catch { continue }
+        const type = String(ev?.type || '')
+        const t = String(ev?.t || '')
+        const seq = Number(ev?.seq) || 0
+        if ((type === 'chat/start' || t === 'meta' || t === 'snapshot')) {
+          const next = ev.chat
+          chat = next && typeof next === 'object'
+            ? { ...next, messages: Array.isArray(next.messages) ? [...next.messages] : [] }
+            : { messages: [] }
+          messageSeqs = chat.messages.map(() => 0)
+        } else if ((type === 'chat/update' || t === 'patch') && chat) {
+          chat = { ...chat, ...((type === 'chat/update' ? ev.patch : ev.p) || {}) }
+        } else if ((type === 'chat/message' || t === 'msg') && chat) {
+          const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+          const index = Number(type === 'chat/message' ? ev.index : ev.i)
+          const op = String(type === 'chat/message' ? ev.op : ev.op || '')
+          const message = type === 'chat/message' ? ev.message : ev.m
+          if (op === 'append') {
+            list.push(message)
+            messageSeqs.push(seq)
+          } else if (op === 'replace' && Number.isInteger(index) && index >= 0 && index < list.length) {
+            list[index] = message
+            messageSeqs[index] = seq
+          } else if (op === 'delete' && Number.isInteger(index) && index >= 0 && index < list.length) {
+            list.splice(index, 1)
+            messageSeqs.splice(index, 1)
+          }
+          chat = { ...chat, messages: list }
+        } else if ((t === 'compaction' || t === 'compaction/summary') && chat) {
+          const list = Array.isArray(chat.messages) ? [...chat.messages] : []
+          const fromSeq = Number(ev.fromSeq) || 0
+          const toSeq = Number(ev.toSeq) || 0
+          const from = fromSeq > 0 ? Math.max(0, messageSeqs.findIndex((s) => s >= fromSeq)) : Math.max(0, Number(ev.from) || 0)
+          let to = toSeq > 0 ? -1 : Math.min(list.length - 1, Number(ev.to) || 0)
+          if (toSeq > 0) for (let i = list.length - 1; i >= 0; i -= 1) if (messageSeqs[i] <= toSeq) { to = i; break }
+          if (from >= 0 && to >= from && list.length) {
+            list.splice(from, to - from + 1, {
+              role: 'assistant',
+              content: String(ev.summary || ''),
+              timestamp: Number(ev.ts) || Date.now(),
+              compacted: true,
+            })
+            messageSeqs.splice(from, to - from + 1, seq)
+          }
+          chat = { ...chat, messages: list }
+        }
+        if (seq > 0 && (!oldestSeq || seq < oldestSeq)) oldestSeq = seq
+      }
+      // 非常规日志（首行不是 chat meta）无法从尾部窗口重建，退回完整投影。
+      if (!chat) return this.projectChat(sessionId)
+      chat.__messageSeqs = messageSeqs
+      chat.__windowed = true
+      chat.__hasMoreHistory = true
+      chat.__oldestSeq = oldestSeq
+      return chat
+    } finally {
+      fs.closeSync(fd)
+    }
   }
 
   deriveMessages(sessionId: string): DerivedMessage[] {

@@ -50,6 +50,8 @@ const stateCache = new Map<string, ChatState>()
 const chatQueues = new Map<string, Promise<void>>()
 /** DSH 式轻量压缩锁：同一聊天压缩期间，聊天保存等待，不允许穿插追加。 */
 const compactionLocks = new Map<string, Promise<void>>()
+/** 尾部窗口保存快照：只记录窗口之后新追加消息的 JSON，用于流式内容 replace。 */
+const windowedSaves = new Map<string, { base: number; messages: string[] }>()
 let indexMap: Map<string, any> | null = null
 let indexWriteChain: Promise<void> = Promise.resolve()
 let lastSavedAt = 0
@@ -394,9 +396,57 @@ function diffEvents(oldChat: any, newChat: any): any[] {
   return events
 }
 
+/**
+ * 尾部窗口保存：不读完整日志，只把窗口之后的新消息作为 append/replace 追加。
+ * 这样 656MB 的会话也能继续发送，不需要先把整份历史投影到渲染层。
+ */
+async function saveWindowedChat(chat: any): Promise<void> {
+  const id = String(chat.id)
+  const seqs = Array.isArray(chat.__messageSeqs) ? chat.__messageSeqs : []
+  const messages = Array.isArray(chat.messages) ? chat.messages : []
+  const all = messages.map((m: any) => JSON.stringify(m))
+  let snap = windowedSaves.get(id)
+  if (!snap) {
+    snap = { base: seqs.length, messages: [] }
+    windowedSaves.set(id, snap)
+  }
+  const events: any[] = []
+  for (let i = snap.base; i < all.length; i += 1) {
+    const local = i - snap.base
+    if (local < snap.messages.length) {
+      if (snap.messages[local] !== all[i]) {
+        events.push({ t: 'msg', op: 'replace', i, m: messages[i] })
+        snap.messages[local] = all[i]
+      }
+    } else {
+      events.push({ t: 'msg', op: 'append', m: messages[i] })
+      snap.messages.push(all[i])
+    }
+  }
+  if (events.length) {
+    await appendEvents(id, events, chat.agentSessionId)
+    // 窗口保存走的是增量日志，不要留下旧的完整 stateCache。
+    stateCache.delete(id)
+  }
+  // 不要用窗口里的消息数覆盖索引：只更新标题/最后时间，保留完整 messageCount。
+  const map = await ensureIndex()
+  const old = map.get(id)
+  if (old) {
+    old.lastMessageAt = Number(chat.lastMessageAt) || Date.now()
+    if (chat.title) old.title = chat.title
+    scheduleIndexWrite()
+  } else {
+    putSummary(chat)
+  }
+}
+
 async function doSaveChat(chat: any): Promise<void> {
   if (!chat || !chat.id || chat._lazy === true) return
   const id = String(chat.id)
+  if (chat.__windowed === true) {
+    await saveWindowedChat(chat)
+    return
+  }
   const lock = compactionLocks.get(id)
   if (lock) await lock.catch(() => {})
   let state = await readState(id, false, chat.agentSessionId)
@@ -542,6 +592,34 @@ export async function projectChat(id: string): Promise<any | null> {
   const summary = map.get(String(id))
   const state = await readState(String(id), false, summary?.agentSessionId)
   return state ? cloneJSON(state.chat) : null
+}
+
+/**
+ * 大聊天首屏：只返回尾部窗口，不把完整日志塞给渲染层。
+ * 该对象带 `__windowed=true`，渲染层在保存前必须先换回完整 snapshot。
+ */
+export async function loadChatWindow(id: string, maxTailBytes = 8 * 1024 * 1024): Promise<any | null> {
+  if (!id) return null
+  const map = await ensureIndex()
+  const summary = map.get(String(id))
+  const sid = sessionIdFor(String(id), summary?.agentSessionId)
+  sessionLog.bindSessionFile(sid, sessionPath(String(id)))
+  const chat = sessionLog.projectChatWindow(sid, Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024))
+  if (chat) chat.__windowBytes = Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024)
+  // 重新取窗口后，窗口基线变了，清掉旧的增量保存快照。
+  windowedSaves.delete(String(id))
+  if (!chat) return null
+  if (summary) {
+    // 尾部窗口可能看不到早期 title/config patch，用索引摘要补齐。
+    if (summary.title) chat.title = summary.title
+    if (summary.config) chat.config = summary.config
+    if (summary.mode) chat.mode = summary.mode
+    if (summary.agentSessionId) chat.agentSessionId = summary.agentSessionId
+    if (summary.agentSessionSignature) chat.agentSessionSignature = summary.agentSessionSignature
+    if (summary.messageCount) chat.messageCount = summary.messageCount
+    if (summary.lastMessageAt) chat.lastMessageAt = summary.lastMessageAt
+  }
+  return cloneJSON(chat)
 }
 
 /**

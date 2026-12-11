@@ -434,8 +434,8 @@
             </div>
             <div class="form-group" v-if="isAgentMode">
               <label>{{ en() ? 'Max Steps' : '最大步数' }}</label>
-              <input type="number" v-model.number="config.maxSteps" :min="1" :max="AGENT_MAX_STEPS_MAX" :disabled="isLoading"
-                     :title="en() ? 'Max execution steps per agent turn. Applies to rows started after the change. It is also the budget when an agent browses the web itself — keep it modest (and state a visit cap in the task instruction) to avoid endless page visiting.' : '每个智能体单轮最大执行步数。对调整之后启动的行生效。它也是智能体自行联网翻页时的预算——别调太大（并在任务指令里写明访问上限），以免无限翻页。'" />
+              <input type="number" v-model.number="config.maxSteps" :min="0" :max="AGENT_MAX_STEPS_MAX" :disabled="isLoading"
+                     :title="en() ? 'Max execution steps per agent turn; 0 = unlimited (default). Applies to rows started after the change. When unlimited, state a visit cap in the task instruction to avoid endless page visiting.' : '每个智能体单轮最大执行步数；0 = 无上限（默认）。对调整之后启动的行生效。无上限时请在任务指令里写明访问上限，以免无限翻页。'" />
             </div>
             <div class="form-group">
               <label>{{ en() ? 'Retry' : '失败重试' }}</label>

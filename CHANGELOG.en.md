@@ -26,6 +26,38 @@
 
 ---
 
+## 2026-12-11
+
+### Added
+
+- **Long-running goals**: goals now default to 64 rounds (max 256), with blocked reasons, revision checks and a `get_goal` query; each round runs as its own turn, and restarts require a manual resume.
+- **Current-step mode**: a new While Running option in the context menu and settings can show only the latest execution step; Compact and Standard enable it by default.
+- **Prefill monitor**: Strata exposes live prefill progress and speed, available by hovering the tok/s icon.
+- **Session search plugin**: a local plugin can search prior sessions, session events and transcripts.
+- **Chat opening**: opening a chat now lands at the bottom with older messages folded, expandable at any time.
+- **Preset file sync**: the agent preset folder now detects external additions, edits and deletions without a manual rescan.
+- **Python agent export**: a preset can be exported as a standalone Python file that accepts a task and runs file, search and shell tools.
+
+### Improved
+
+- **Large-chat performance**: local draft debouncing, message-level render skipping, incremental step projection and tail-window sorting substantially reduce typing lag in 10k-step conversations.
+- **Paged chat opening**: the first screen reads only the recent window, with earlier history loaded page by page; deletion, copy and branch actions resolve against real message positions.
+- **Tool duration**: tool cards use the real execution span from the main process instead of including model generation, queueing and IPC time.
+- **Usage range total**: model usage and source views now show a total for the selected chart range, separate from all-time usage.
+- **Speed display**: tok/s now uses the decode phase, and the hover title shows only decode speed, prefill speed and progress.
+- **Unlimited steps**: per-turn agent steps are unlimited by default, while goal continuation keeps its separate round cap.
+- **No-workspace group**: the “No workspace” group in the left sidebar can now be collapsed and expanded.
+- **Notice placement**: attention notices open to the left of their entry instead of covering right-side buttons.
+- **Composer while running**: the bottom-right control switches to a send button whenever the composer has text.
+
+### Fixed
+
+- **Stop cleanup**: stopping an agent now also stops its background commands and settles tool steps and status.
+- **Session index recovery**: a damaged index is rebuilt from `session.jsonl` instead of leaving the chat list empty.
+- **Step counter**: the header step count now refreshes on step boundaries, reducing lag in long-running tasks.
+
+---
+
 ## 2026-12-02
 
 ### Added

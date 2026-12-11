@@ -156,7 +156,7 @@ export interface StartSkillAgentParams {
   llmConfig: any
   /** 用户输入（作为 agent 的首条消息） */
   userInput: string
-  /** 单 turn 最大 step 数（默认取唯一数据源默认值 500；实际由 store.generalAgentMaxSteps 注入） */
+  /** 单 turn 最大 step 数（0 = 无上限；实际由 store.generalAgentMaxSteps 注入） */
   maxSteps?: number
   /** 会话历史种子（聊天窗口既有上下文，写入 agent 会话日志） */
   seedHistory?: Array<{ role: 'user' | 'assistant'; content: string }>

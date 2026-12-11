@@ -1698,6 +1698,17 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <div class="form-group">
+            <label>{{ store.locales=='zh' ? '运行中显示' : 'While Running' }}</label>
+            <select v-model="store.UI.liveStepMode" class="layout-select" @change="store.saveConfig()"
+                    :title="store.locales=='zh'
+                      ? '推理过程中显示多少执行步骤。只影响运行中的过程展示，结束后仍按工作步骤展示档位处理。'
+                      : 'How many steps to show while the agent is running. Finished turns still follow the Work Step Detail mode.'">
+              <option value="auto">{{ store.locales=='zh' ? '跟随工作步骤档位（简洁/标准只显示当前步骤）' : 'Follow step mode (current step for compact/standard)' }}</option>
+              <option value="all">{{ store.locales=='zh' ? '始终显示完整运行窗口' : 'Always show the running window' }}</option>
+              <option value="current">{{ store.locales=='zh' ? '只显示当前步骤' : 'Current step only' }}</option>
+            </select>
+          </div>
+          <div class="form-group">
             <label>{{ store.locales=='zh' ? '工作步骤收起' : 'Work Step Collapse' }}</label>
             <select v-model="store.UI.stepCollapseTiming" class="layout-select" @change="store.saveConfig()"
                     :title="store.locales=='zh'

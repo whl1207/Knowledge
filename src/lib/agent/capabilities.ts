@@ -37,7 +37,7 @@ export interface CapabilityToolSlot {
 
 export const CAPABILITY_TOOL_SLOTS: CapabilityToolSlot[] = [
   { key: 'askUser', defaultOn: true, tools: ['ask_user'] },
-  { key: 'updatePlan', defaultOn: true, tools: ['update_plan', 'enter_plan_mode', 'exit_plan_mode', 'create_goal', 'update_goal'] },
+  { key: 'updatePlan', defaultOn: true, tools: ['update_plan', 'enter_plan_mode', 'exit_plan_mode', 'get_goal', 'create_goal', 'update_goal'] },
   { key: 'updateTodo', defaultOn: true, tools: ['update_todo'] },
   // 运行状态上报（report_run）：结构化 Report → 「待我处理」面板的 blocked/ready 两类来源
   { key: 'reportStatus', defaultOn: true, tools: ['report_run'] },

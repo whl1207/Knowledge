@@ -306,6 +306,21 @@ export function buildUsageDaySeries(
   return out
 }
 
+/**
+ * 按图表范围汇总：7/30/90 天或全部（0）。
+ * 用于把「全部时间总量」和「当前图表所选范围」明确分开，避免把某一天的柱子
+ * 误认为全部累计。
+ */
+export function usageDaysTotal(
+  days: Record<string, UsageDayBucket> | null | undefined,
+  range: number,
+  options?: { now?: number; maxDays?: number },
+): number {
+  let total = 0
+  for (const point of buildUsageDaySeries(days, range, options)) total += point.total
+  return total
+}
+
 /** token 数缩写（K/M/B）：界面上的数字一律走它，保证两处口径一致 */
 export function formatTokenCount(n: number): string {
   const v = Math.max(0, Math.round(Number(n) || 0))

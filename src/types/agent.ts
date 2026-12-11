@@ -69,8 +69,9 @@ export interface AgentOptions {
    */
   onAssistantDelta?: (totalChars: number) => void
   /**
-   * 单个 turn 的最大 step 数（循环轮数；防死循环）。
-   * 唯一数据源 = store.generalAgentMaxSteps（默认 500），唯一例外 = 智能体预设的 preset.maxSteps；
+   * 单个 turn 的最大 step 数（循环轮数）。
+   * `0` = 不设上限（默认，对齐 DSH）；正数才限制。
+   * 唯一数据源 = store.generalAgentMaxSteps，唯一例外 = 智能体预设的 preset.maxSteps；
    * 见 src/shared/agent-loop-rounds.ts，勿在此层再引入其它默认值。
    */
   maxSteps?: number
@@ -281,7 +282,7 @@ export interface AgentStepUsage {
   cacheReported?: boolean
 }
 
-export type AgentGoalStatus = 'active' | 'paused' | 'completed'
+export type AgentGoalStatus = 'active' | 'paused' | 'completed' | 'blocked'
 
 /** 会话级目标：跨轮持久，未完成时由 goal round driver 自动续跑 */
 export interface AgentGoal {
@@ -291,6 +292,12 @@ export interface AgentGoal {
   /** 已自动推进的轮数（不含用户最初那一轮） */
   rounds: number
   maxRounds: number
+  /** 每次更新自增；update_goal 可带 revision 做 compare-and-set */
+  revision?: number
+  /** 是否允许自动续跑；暂停/阻塞/恢复后默认 false，需人明确恢复 */
+  armed?: boolean
+  /** blocked 状态下给用户/模型看的原因 */
+  blockedReason?: { code: string; message: string }
   createdAt: number
   updatedAt: number
 }
@@ -322,9 +329,9 @@ export interface AgentEventMap {
   'assistant/chunk': { content: string }
   'assistant/reasoning': { text: string }
   'assistant/message': { content: string; toolCalls?: Array<{ id: string; name: string; arguments: any }> }
-  'tool/call': { callId: string; name: string; args: any; /** 参数解析失败（畸形/被截断）：已回退到错误提示，不再执行工具 */ argsParseFailed?: boolean }
+  'tool/call': { callId: string; name: string; args: any; /** 参数解析失败（畸形/被截断）：已回退到错误提示，不再执行工具 */ argsParseFailed?: boolean; startedAt?: number }
   /** preview：UI 专用差异预览（不进模型上下文，见 ToolResult.preview） */
-  'tool/result': { callId: string; name: string; ok: boolean; value?: any; error?: string; preview?: any }
+  'tool/result': { callId: string; name: string; ok: boolean; value?: any; error?: string; preview?: any; startedAt?: number; endedAt?: number; durationMs?: number }
   'agent/tool-args': {
     callId: string
     name: string

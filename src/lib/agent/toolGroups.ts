@@ -48,7 +48,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     labelZh: '对话与计划',
     labelEn: 'Conversation & Plan',
     icon: 'fa-comments',
-    tools: ['ask_user', 'update_plan', 'enter_plan_mode', 'exit_plan_mode', 'create_goal', 'update_goal', 'update_todo', 'report_run', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'],
+    tools: ['ask_user', 'update_plan', 'enter_plan_mode', 'exit_plan_mode', 'get_goal', 'create_goal', 'update_goal', 'update_todo', 'report_run', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'],
   },
   {
     id: 'web',

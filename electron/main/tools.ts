@@ -2241,7 +2241,13 @@ async function createGoal(input: any, ctx: ToolExecutionContext): Promise<ToolRe
   const text = String(input?.goal ?? input?.text ?? '').trim()
   if (!text) return { ok: false, error: 'goal 参数必填：用一句话写清可验收的完成状态' }
   if (text.length > 2000) return { ok: false, error: 'goal 过长（上限 2000 字符）：请写成可验收的一句话目标' }
-  const goal = setAgentGoal(ctx.agentId, { text, status: 'active', rounds: 0, maxRounds: Number(input?.max_rounds ?? input?.maxRounds) || 8 })
+  const goal = setAgentGoal(ctx.agentId, {
+    text,
+    status: 'active',
+    armed: true,
+    rounds: 0,
+    maxRounds: Number(input?.max_rounds ?? input?.maxRounds) || 64,
+  })
   if (!goal) return { ok: false, error: '创建目标失败' }
   return {
     ok: true,
@@ -2252,18 +2258,47 @@ async function createGoal(input: any, ctx: ToolExecutionContext): Promise<ToolRe
   }
 }
 
+async function getGoalTool(_input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  if (!ctx.agentId) return { ok: false, error: 'get_goal 只能在 agent 会话内使用' }
+  const goal = getAgentGoal(ctx.agentId)
+  return { ok: true, value: { goal } }
+}
+
 async function updateGoal(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   if (!ctx.agentId) return { ok: false, error: 'update_goal 只能在 agent 会话内使用' }
   const current = getAgentGoal(ctx.agentId)
-  if (!current) return { ok: false, error: '当前会话没有目标：先调用 create_goal' }
-  const statusRaw = String(input?.status ?? '').trim()
-  const status = ['active', 'paused', 'completed'].includes(statusRaw) ? statusRaw as any : undefined
+  if (!current) return { ok: false, error: '当前会话没有目标：先调用 get_goal / create_goal' }
+  // compare-and-set：调用方若带了 revision / goal_id，必须与当前目标一致；
+  // 模型应先 get_goal，避免并发或过期上下文覆盖用户刚做的修改。
+  const expectedRevision = input?.revision ?? input?.goal_revision
+  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision ?? 0)) {
+    return {
+      ok: false,
+      error: `目标已被修改（当前 revision=${current.revision ?? 0}，请求=${expectedRevision}）：请重新 get_goal 后再更新`,
+    }
+  }
+  const expectedId = input?.goal_id ?? input?.goalId
+  if (expectedId !== undefined && String(expectedId) !== current.id) {
+    return { ok: false, error: `目标 id 不匹配（当前 ${current.id}）：请重新 get_goal` }
+  }
+  const statusRaw = String(input?.status ?? input?.action ?? '').trim()
+  const status = ['active', 'paused', 'completed', 'blocked'].includes(statusRaw) ? statusRaw as any : undefined
   const text = typeof input?.goal === 'string' ? input.goal.trim() : (typeof input?.text === 'string' ? input.text.trim() : undefined)
   if (text !== undefined && !text) return { ok: false, error: 'goal 不能是空字符串（要清除目标请用 status="completed"）' }
   const maxRounds = input?.max_rounds ?? input?.maxRounds
+  const blockedReasonRaw = input?.blocked_reason ?? input?.blockedReason
+  const blockedReason = status === 'blocked'
+    ? {
+        code: String((blockedReasonRaw && typeof blockedReasonRaw === 'object' ? blockedReasonRaw.code : '') || 'blocked'),
+        message: String((blockedReasonRaw && typeof blockedReasonRaw === 'object' ? blockedReasonRaw.message : blockedReasonRaw) || input?.reason || '目标无法继续，需要人处理'),
+      }
+    : undefined
   const goal = setAgentGoal(ctx.agentId, {
     ...(text !== undefined ? { text } : {}),
     ...(status ? { status } : {}),
+    // 模型自主 blocked 必须 disarm；恢复 active 也由人/模型显式恢复
+    ...(status === 'blocked' ? { armed: false, blockedReason } : {}),
+    ...(status === 'active' ? { armed: true } : {}),
     ...(maxRounds !== undefined ? { maxRounds: Number(maxRounds) || current.maxRounds } : {}),
   })
   if (!goal) return { ok: false, error: '更新目标失败' }
@@ -2273,9 +2308,11 @@ async function updateGoal(input: any, ctx: ToolExecutionContext): Promise<ToolRe
       goal,
       message: status === 'completed'
         ? '目标已标记完成，不再自动推进。'
-        : status === 'paused'
-          ? '目标已暂停；用户恢复后会继续。'
-          : `目标已更新（${goal.rounds}/${goal.maxRounds} 轮）。`,
+        : status === 'blocked'
+          ? '目标已阻塞并停止自动推进；用户处理后可恢复。'
+          : status === 'paused'
+            ? '目标已暂停；用户恢复后会继续。'
+            : `目标已更新（${goal.rounds}/${goal.maxRounds} 轮，revision=${goal.revision ?? 0}）。`,
     },
   }
 }
@@ -5164,25 +5201,41 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
+    defineTool('get_goal', '读取当前会话目标（只读）。返回 id、revision、状态、已推进轮数、轮次上限和阻塞原因；更新目标前先调用一次，把 revision 一并传给 update_goal。', getGoalTool, {
+      inputSchema: { type: 'object', properties: {} },
+    }),
+  )
+  toolRegistry.register(
     defineTool('create_goal', '为当前会话创建一个可验收的长期目标。多轮、跨步骤、需要自动继续的任务使用；普通一次问答不要用。目标创建后，本轮结束时若仍未完成，会自动进入下一轮，最多 max_rounds 轮；完成或确实无法继续时必须调用 update_goal。', createGoal, {
       inputSchema: {
         type: 'object',
         properties: {
           goal: { type: 'string', description: '要达成的结果（一句话，可验收；不要写过程）' },
-          max_rounds: { type: 'number', description: '最多自动推进轮数（默认 8，范围 1–50）' },
+          max_rounds: { type: 'number', description: '最多自动推进轮数（默认 64，范围 1–256）' },
         },
         required: ['goal'],
       },
     }),
   )
   toolRegistry.register(
-    defineTool('update_goal', '更新当前会话目标：标记 completed / paused / 恢复 active，或调整目标文本与轮次上限。目标完成、被用户叫停、或确实无法继续时调用。', updateGoal, {
+    defineTool('update_goal', '更新当前会话目标：标记 completed / paused / blocked / 恢复 active，或调整目标文本与轮次上限。先 get_goal 并带上 revision；目标完成、被用户叫停、或确实无法继续时调用。', updateGoal, {
       inputSchema: {
         type: 'object',
         properties: {
-          status: { type: 'string', enum: ['active', 'paused', 'completed'], description: '目标状态；completed 表示已验收完成，不再自动推进' },
+          status: { type: 'string', enum: ['active', 'paused', 'completed', 'blocked'], description: '目标状态；completed 表示已验收完成，blocked 表示需要人处理的阻塞' },
+          action: { type: 'string', enum: ['active', 'paused', 'completed', 'blocked'], description: 'status 的别名（兼容 DSH 语义）' },
+          goal_id: { type: 'string', description: '可选：当前目标 id；与 revision 一起做 compare-and-set' },
+          revision: { type: 'number', description: '可选：get_goal 返回的 revision；不一致时拒绝更新' },
+          blocked_reason: {
+            type: 'object',
+            properties: {
+              code: { type: 'string', description: '稳定原因码，如 needs-human / provider-limit / no-progress' },
+              message: { type: 'string', description: '给用户看的一句话原因' },
+            },
+            description: 'blocked 时填写：稳定的原因码与说明',
+          },
           goal: { type: 'string', description: '可选：修订后的目标文本' },
-          max_rounds: { type: 'number', description: '可选：新的轮次上限（1–50）' },
+          max_rounds: { type: 'number', description: '可选：新的轮次上限（1–256）' },
         },
       },
     }),

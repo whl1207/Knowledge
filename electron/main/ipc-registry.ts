@@ -27,6 +27,7 @@ import { credentialStore } from './credentials'
 import { generateSdkDocs } from './code-sdk'
 import * as usageLog from './usage-log'
 import * as chatStore from './chat-store'
+import { startAgentPresetWatch, stopAgentPresetWatch } from './agent-preset-watch'
 import { recordTiming } from './timing-log'
 import * as schedule from './schedule-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
@@ -126,6 +127,16 @@ export function sendToAll(channel: string, payload: unknown): void {
 
 /** 挂载全部命名空间通道（app ready 时调用一次） */
 export function registerNamespacedIpc(): void {
+  // ---------------- agentPresets:*（预设文件懒监听，只推变化路径） ----------------
+  registerIpc('agentPresets:watch', async (payload) => {
+    const dir = String(payload?.dir || '')
+    return startAgentPresetWatch(dir, (paths) => sendToAll('agentPresets:changed', { dir, paths }))
+  })
+  registerIpc('agentPresets:unwatch', () => {
+    stopAgentPresetWatch()
+    return { ok: true }
+  })
+
   // ---------------- sessionLog:*（会话事件日志，单一事实源） ----------------
   registerIpc('sessionLog:list', () => {
     return sessionLog.listSessions()
@@ -185,6 +196,11 @@ export function registerNamespacedIpc(): void {
   registerIpc('chats:index', async () => chatStore.loadChatIndex())
   /** 按 id 读单个聊天正文 */
   registerIpc('chats:get', async (payload) => chatStore.loadChat(String(payload?.id || payload || '')))
+  /** 首屏只读尾部窗口；完整历史由 chats:get 在保存/展开时再取。 */
+  registerIpc('chats:get-window', async (payload) => chatStore.loadChatWindow(
+    String(payload?.id || payload || ''),
+    Number(payload?.bytes) || 8 * 1024 * 1024,
+  ))
   /** 保存单个聊天（增量事件；主进程负责压缩） */
   registerIpc('chats:save-one', async (payload) => {
     const chat = payload?.chat

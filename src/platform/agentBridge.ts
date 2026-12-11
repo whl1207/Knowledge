@@ -674,19 +674,22 @@ class AgentBridge {
           }
         }
         if (typeof ev.payload.tokenScale === 'number') view.tokenScale = ev.payload.tokenScale
-        // 推理速度：只按本步模型请求耗时算（genMs 由 agent loop 计时，不含工具执行）
+        // 推理速度：本步模型请求的**解码阶段**速度（genMs 含 prefill，必须减去 TTFT）。
+        // 直接 completionTokens / genMs 会把首 token 延迟算进解码，短回答/工具步会明显偏低。
         const genMs = Number(ev.payload.genMs) || 0
         if (genMs > 0) {
+          const ttftMs = Number(ev.payload.ttftMs) || 0
+          const decodeMs = genMs > ttftMs ? genMs - ttftMs : genMs
           view.lastGenMs = genMs
-          view.lastTtftMs = Number(ev.payload.ttftMs) || 0
+          view.lastTtftMs = ttftMs
           const completion = Number(u?.completionTokens) || 0
           if (completion > 0) {
-            view.lastSpeed = completion / (genMs / 1000)
+            view.lastSpeed = completion / (decodeMs / 1000)
           } else if (s) {
             // 本地后端（vLLM / llama.cpp 等）流式不回 usage：按本步文本估算输出 tokens，
             // 这样「xx tok/s」仍然有读数，只是标着估算口径。
             const est = estimateTokens((s.stream || '') + (s.reasoning || ''))
-            if (est > 0) view.lastSpeed = est / (genMs / 1000)
+            if (est > 0) view.lastSpeed = est / (decodeMs / 1000)
           }
         }
         break
@@ -751,6 +754,8 @@ class AgentBridge {
           const existing = this.findToolCall(view, callId)
           if (existing) {
             if (ev.payload.name) existing.name = ev.payload.name
+            // 主进程给出真实工具起点后，覆盖 assistant/message 预登记时的“到达时间”。
+            if (Number(ev.payload.startedAt) > 0) existing.startTime = Number(ev.payload.startedAt)
             const incoming = ev.payload.args
             const incomingEmpty = !!incoming && typeof incoming === 'object' && !Array.isArray(incoming) && Object.keys(incoming).length === 0
             const streamedRaw = String(existing._argsRaw || '')
@@ -764,7 +769,7 @@ class AgentBridge {
               name: ev.payload.name,
               args: ev.payload.args,
               status: 'running',
-              startTime: Date.now(),
+              startTime: Number(ev.payload.startedAt) > 0 ? Number(ev.payload.startedAt) : Date.now(),
             })
           }
         }
@@ -780,7 +785,9 @@ class AgentBridge {
           tc.error = ev.payload.error
           // UI 专用：编辑类工具的差异预览（不含在 result/value 里，不进模型上下文）
           if (ev.payload.preview) tc.preview = ev.payload.preview
-          tc.endTime = Date.now()
+          // 优先用主进程真实结束时间；旧日志/旧主进程没有该字段时才用到达时间。
+          if (Number(ev.payload.startedAt) > 0) tc.startTime = Number(ev.payload.startedAt)
+          tc.endTime = Number(ev.payload.endedAt) > 0 ? Number(ev.payload.endedAt) : Date.now()
         }
         // 本 step 的工具都跑完了：主进程即将结束 step 并领取 steer（见 awaitingTools 注释）
         if (s) view.awaitingTools = s.toolCalls.some((c) => c.status === 'running')

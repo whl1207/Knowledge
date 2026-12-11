@@ -69,19 +69,20 @@
               class="chat-group-head"
               :class="{ collapsed: element.collapsed }"
               :data-workspace="element.head.workspace"
-              :draggable="chatOrderMode === 'workspace'"
-              @dragstart.stop="onWorkspaceDragStart(element.head.workspace, $event)"
+              :draggable="chatOrderMode === 'workspace' && !element.head.noWorkspace"
+              @dragstart.stop="!element.head.noWorkspace && onWorkspaceDragStart(element.head.workspace, $event)"
               @dragover.prevent.stop
-              @drop.stop="onWorkspaceDrop(element.head.workspace)"
+              @drop.stop="!element.head.noWorkspace && onWorkspaceDrop(element.head.workspace)"
               @dragend.stop="draggingWorkspace = ''"
-              :title="(element.head.workspace || (store.locales == 'zh' ? '未选择工作区' : 'No workspace')) + (store.locales == 'zh' ? ' · 点击折叠/展开 · 右键更多' : ' · click to collapse/expand · right-click for more')"
+              :title="(element.head.noWorkspace ? (store.locales == 'zh' ? '未选择工作区' : 'No workspace') : element.head.workspace) + (store.locales == 'zh' ? ' · 点击折叠/展开' : ' · click to collapse/expand')"
               @click="toggleWorkspaceCollapsed(element.head.workspace)"
-              @contextmenu.prevent.stop="onChatNavContextMenu($event, null, element.head.workspace)"
+              @contextmenu.prevent.stop="!element.head.noWorkspace && onChatNavContextMenu($event, null, element.head.workspace)"
             >
               <i class="fa" :class="element.collapsed ? 'fa-folder-o' : 'fa-folder-open-o'"></i>
               <span class="chat-group-name">{{ element.head.label }}</span>
               <!-- 在该工作区下新建对话：分组头右侧的 +（消息数量后面） -->
               <span
+                v-if="!element.head.noWorkspace"
                 class="chat-group-add"
                 :title="store.locales == 'zh'
                   ? `在「${element.head.label}」工作区新建对话`
@@ -200,7 +201,7 @@
             <i class="fas fa-coins"></i>{{ chatUsageLabel }}
           </span>
           <!-- 推理速度：最近一步模型请求的 tok/s（不含工具执行，与 DSH 同口径） -->
-          <span v-if="chatSpeedLabel" class="chat-stat chat-stat-speed" :title="chatSpeedTitle">
+          <span v-if="chatSpeedLabel || prefillLive" class="chat-stat chat-stat-speed" :title="chatSpeedTitle">
             <i class="fas fa-tachometer"></i>{{ chatSpeedLabel }}
           </span>
           <span v-if="cacheHitLabel" class="chat-stat chat-stat-cache" :title="cacheHitTitle">
@@ -404,15 +405,37 @@
             </div>
           </template>
         </SwarmTeamStream>
+        <!-- 大会话正文加载中：先出骨架，避免主进程回放期间整块白屏 -->
+        <div v-if="chatHydrating" class="chat-loading-skeleton" aria-busy="true">
+          <div class="chat-skeleton-head">
+            <i class="fa fa-circle-o-notch fa-spin"></i>
+            <span>{{ store.locales=='zh' ? '正在打开对话…' : 'Opening conversation…' }}</span>
+          </div>
+          <div class="chat-skeleton-line w-70"></div>
+          <div class="chat-skeleton-line w-92"></div>
+          <div class="chat-skeleton-line w-84"></div>
+          <div class="chat-skeleton-line w-60"></div>
+          <div class="chat-skeleton-line w-88"></div>
+          <div class="chat-skeleton-line w-45"></div>
+        </div>
+        <!-- 只加载了尾部窗口：按页补更早历史 -->
+        <div v-if="!chatHydrating && currentChat.__windowed" class="chat-window-more">
+          <button class="chat-window-more-btn" :disabled="historyLoading" @click="loadEarlierHistory">
+            <i class="fa" :class="historyLoading ? 'fa-spinner fa-spin' : 'fa-history'"></i>
+            {{ historyLoading
+              ? (store.locales == 'zh' ? '正在加载更早消息…' : 'Loading earlier messages…')
+              : (store.locales == 'zh' ? '加载更早消息' : 'Load earlier messages') }}
+          </button>
+        </div>
         <!-- 打开会话时默认折叠早期消息（对齐 DSH）：只展示最近一段，顶部可展开 -->
-        <div v-if="!isTeamChat && hiddenHistoryCount > 0" class="history-collapse-bar">
+        <div v-if="!chatHydrating && !isTeamChat && hiddenHistoryCount > 0" class="history-collapse-bar">
           <button class="history-collapse-btn" @click="expandHistory">
             <i class="fa fa-history"></i>
             {{ store.locales=='zh' ? `已折叠 ${hiddenHistoryCount} 条更早消息` : `${hiddenHistoryCount} earlier messages collapsed` }}
             <span>{{ store.locales=='zh' ? '展开' : 'Show' }}</span>
           </button>
         </div>
-        <div v-else-if="!isTeamChat && canCollapseHistory" class="history-collapse-bar">
+        <div v-else-if="!chatHydrating && !isTeamChat && canCollapseHistory" class="history-collapse-bar">
           <button class="history-collapse-btn" @click="collapseHistory">
             <i class="fa fa-chevron-up"></i>
             {{ store.locales=='zh' ? '收起早期消息' : 'Collapse earlier messages' }}
@@ -420,9 +443,36 @@
         </div>
         <!-- 合并的消息显示（集群模式的成员汇报同为 chat.messages 消息，共用同一渲染） -->
         <div 
-          v-if="!isTeamChat"
+          v-if="!isTeamChat && !chatHydrating"
           v-for="(message, index) in currentChat.messages.slice(historyStartIndex)" 
-          :key="historyStartIndex + index" 
+          :key="String(message.timestamp || '') + '-' + index" 
+          v-memo="[
+            message.content,
+            message.reasoning,
+            message.executionUnitsVersion,
+            message.executionUnits?.length,
+            message.isExecuting,
+            message.streaming,
+            message.stopping,
+            message.tokenStats?.speed,
+            message.executionTime,
+            message.deliverables?.length,
+            message.webSearch?.status,
+            message.webSearch?.results?.length,
+            message.kbInfo?.relevantBlocks?.length,
+            message.agentStep,
+            currentChat.isGenerating,
+            currentChat.__windowed,
+            activeRecallKey,
+            expandedToolUnits,
+            closedToolUnits,
+            unfoldedTurns,
+            reasoningExpandedUnits,
+            liveStepPolicy,
+            liveStepExpanded,
+            stepPolicy,
+            store.locales
+          ]"
           class="message-item"
           :class="{
             'user-message': message.role === 'user',
@@ -465,9 +515,9 @@
               </span>
               <!-- Token 统计 - 仅对 assistant 消息显示 -->
               <span
-                v-if="message.role === 'assistant' && message.tokenStats && (message.tokenStats.prefillSpeed || message.tokenStats.decodeSpeed || message.tokenStats.speed)"
+                v-if="message.role === 'assistant' && ((message.tokenStats && (message.tokenStats.prefillSpeed || message.tokenStats.decodeSpeed || message.tokenStats.speed)) || (message.isExecuting && prefillLive))"
                 class="token-stats token-speed-compact"
-                :title="getTokenTooltip(message)"
+                :title="message.isExecuting && prefillLive ? chatSpeedTitle : getTokenTooltip(message)"
               >
                 <i class="fa fa-tachometer"></i>
               </span>
@@ -535,6 +585,19 @@
           <div v-if="message.executionUnits && message.executionUnits.length" class="execution-unit-list">
             <!-- 整轮折叠开关：跑完的轮次可以「收起过程 / 查看过程」来回切（与档位的收起时机配合） -->
             <button
+              v-if="showLiveStepHeader(message)"
+              class="execution-fold-row execution-live-fold"
+              :class="{ expanded: !isLiveStepCollapsed(message) }"
+              @click="toggleLiveStepExpanded(message)"
+            >
+              <i class="fa" :class="isLiveStepCollapsed(message) ? 'fa-chevron-right' : 'fa-chevron-down'"></i>
+              <span>{{ isLiveStepCollapsed(message)
+                ? (store.locales == 'zh'
+                  ? `运行中 · 已折叠 ${(message.executionUnits?.length || 1) - 1} 个已执行步骤 · 查看过程`
+                  : `Running · ${(message.executionUnits?.length || 1) - 1} completed steps hidden · Show process`)
+                : (store.locales == 'zh' ? '运行中 · 收起过程' : 'Running · Hide process') }}</span>
+            </button>
+            <button
               v-if="canFoldTurn(message)"
               class="execution-fold-row"
               :class="{ expanded: !isTurnFolded(message) }"
@@ -545,7 +608,7 @@
             </button>
             <template v-if="!isTurnFolded(message)">
             <button
-              v-if="hiddenUnitCount(message) > 0"
+              v-if="hiddenUnitCount(message) > 0 && !isLiveStepCollapsed(message)"
               class="execution-earlier"
               :title="store.locales == 'zh' ? '加载更早的执行步骤（也会在上滑到顶部时自动加载）' : 'Load earlier steps (also loads when scrolling to the top)'"
               @click="loadEarlierUnits(message)"
@@ -854,6 +917,17 @@
                 <ul class="submenu">
                   <li v-for="opt in STEP_MODE_OPTIONS" :key="opt.id" @click.stop="setStepDetailMode(opt.id)">
                     <i class="fa" :class="store.UI.stepDetailMode === opt.id ? 'fa-check' : opt.icon"></i>
+                    {{ opt.label }}
+                  </li>
+                </ul>
+              </div>
+              <div class="menu-item has-submenu">
+                <i class="fa fa-crosshairs"></i>
+                <span style="flex:1">{{ store.locales=='zh' ? '运行中显示' : 'While Running' }}</span>
+                <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
+                <ul class="submenu">
+                  <li v-for="opt in LIVE_STEP_OPTIONS" :key="opt.id" @click.stop="setLiveStepMode(opt.id)">
+                    <i class="fa" :class="store.UI.liveStepMode === opt.id ? 'fa-check' : opt.icon"></i>
                     {{ opt.label }}
                   </li>
                 </ul>
@@ -1743,8 +1817,9 @@
               <i class="fa fa-bullseye"></i>
               <span class="dock-goal-label">{{ store.locales == 'zh' ? '当前目标' : 'Current goal' }}</span>
               <span class="dock-goal-status" :class="'is-' + currentChat.agentGoal.status">
-                {{ currentChat.agentGoal.status === 'active' ? (store.locales == 'zh' ? '进行中' : 'Active')
+                {{ currentChat.agentGoal.status === 'active' ? (currentChat.agentGoal.armed === false ? (store.locales == 'zh' ? '待继续' : 'Armed off') : (store.locales == 'zh' ? '进行中' : 'Active'))
                   : currentChat.agentGoal.status === 'paused' ? (store.locales == 'zh' ? '已暂停' : 'Paused')
+                  : currentChat.agentGoal.status === 'blocked' ? (store.locales == 'zh' ? '已阻塞' : 'Blocked')
                   : (store.locales == 'zh' ? '已完成' : 'Completed') }}
               </span>
               <span class="dock-goal-rounds">
@@ -1754,11 +1829,17 @@
               </span>
             </div>
             <div class="dock-goal-text">{{ currentChat.agentGoal.text }}</div>
+            <div v-if="currentChat.agentGoal.status === 'blocked' && currentChat.agentGoal.blockedReason" class="dock-goal-blocked">
+              {{ currentChat.agentGoal.blockedReason.code }} · {{ currentChat.agentGoal.blockedReason.message }}
+            </div>
             <div class="dock-goal-actions">
+              <button v-if="currentChat.agentGoal.status === 'active' && currentChat.agentGoal.armed === false" class="dock-goal-btn" @click="setGoalState('active')">
+                <i class="fa fa-play"></i>{{ store.locales == 'zh' ? '启用自动推进' : 'Arm continuation' }}
+              </button>
               <button v-if="currentChat.agentGoal.status === 'active'" class="dock-goal-btn" @click="setGoalState('paused')">
                 <i class="fa fa-pause"></i>{{ store.locales == 'zh' ? '暂停' : 'Pause' }}
               </button>
-              <button v-else-if="currentChat.agentGoal.status === 'paused'" class="dock-goal-btn" @click="setGoalState('active')">
+              <button v-else-if="currentChat.agentGoal.status === 'paused' || currentChat.agentGoal.status === 'blocked'" class="dock-goal-btn" @click="setGoalState('active')">
                 <i class="fa fa-play"></i>{{ store.locales == 'zh' ? '继续' : 'Resume' }}
               </button>
               <button v-if="currentChat.agentGoal.status !== 'completed'" class="dock-goal-btn" @click="setGoalState('completed')">
@@ -1908,8 +1989,8 @@
 </template>
 
 <script setup lang="ts">
-import { aikmIpcAvailable } from '@/lib/aikmIpc'
-import { loadChatArchive, loadChatIndex, loadChatById, deleteChatById, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
+import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
+import { loadChatArchive, loadChatIndex, loadChatById, loadChatWindowById, deleteChatById, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
 import SchedulePanel from '@/components/schedule/SchedulePanel.vue'
 import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, type SchedulePendingItem } from '@/lib/scheduleClient'
 import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
@@ -1990,6 +2071,7 @@ import {
   isResultFirstTool as isStepResultFirstTool,
   shouldFoldTurn,
   normalizeStepCollapseTiming,
+  resolveLiveStepMode,
   stepDisplayPolicy,
 } from '@/shared/stepDisplay'
 import { useChatModels } from '@/composables/useChatModels'
@@ -2421,17 +2503,21 @@ watch(currentChatIndex, (idx) => {
 })
 /**
  * 输入框内容：**按聊天分别保存**（与 DSH 一致——每个聊天栏管理自己的输入框）。
- * - 读：当前聊天自己的草稿 `chat.draft`；
- * - 写：写回当前聊天的草稿（切换聊天时自然就换成那一栏的内容，互不覆盖）；
- * - 草稿挂在 chat 上，随 chats 一起进 localStorage，切模块 / 重启后仍然在。
- * 用计算属性而不是 ref：原有 20 多处 `inputText.value = …` / `v-model` 全部无需改动。
+ *
+ * 这里刻意用**本地 ref**而不是直接 computed 到 `chat.draft`：大对话里 `chats` 是深层
+ * reactive，如果每敲一个字都写 `chat.draft`，会触发整棵聊天对象和消息区的依赖失效。
+ * 现在输入只更新本地 ref；200ms 防抖后（以及切聊天/关闭前）再落回 chat.draft。
  */
-const inputText = computed<string>({
-  get: () => readChatDraft(chats.value, currentChatIndex.value),
-  set: (value: string) => {
-    writeChatDraft(chats.value, currentChatIndex.value, value)
-  },
-})
+const inputText = ref<string>('')
+let draftOwnerId = ''
+let draftWriteTimer: ReturnType<typeof setTimeout> | null = null
+const flushChatDraft = () => {
+  if (draftWriteTimer) { clearTimeout(draftWriteTimer); draftWriteTimer = null }
+  if (!draftOwnerId) return
+  const index = (chats.value || []).findIndex((c: any) => String(c?.id || '') === draftOwnerId)
+  if (index >= 0) writeChatDraft(chats.value, index, inputText.value)
+}
+const readCurrentDraft = (): string => readChatDraft(chats.value, currentChatIndex.value)
 
 // ==================== 输入框自动增高（对齐 DSH 的 composer） ====================
 const textInput = ref<HTMLTextAreaElement | null>(null)
@@ -2455,13 +2541,26 @@ const autoResizeComposer = () => {
   el.style.overflowY = natural > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
 }
 
-watch(inputText, () => { void nextTick(autoResizeComposer) })
+watch(inputText, () => {
+  void nextTick(autoResizeComposer)
+  if (!draftOwnerId) return
+  if (draftWriteTimer) clearTimeout(draftWriteTimer)
+  draftWriteTimer = setTimeout(() => {
+    draftWriteTimer = null
+    const chat = (chats.value || []).find((c: any) => String(c?.id || '') === draftOwnerId)
+    if (chat) chat.draft = inputText.value
+  }, 200)
+})
 watch(() => chats.value[currentChatIndex.value]?.id, () => {
+  // 切换聊天：先把上一栏的草稿同步落回旧聊天，再载入新聊天草稿。
+  flushChatDraft()
+  draftOwnerId = String(chats.value[currentChatIndex.value]?.id || '')
+  inputText.value = readCurrentDraft()
   composerManualHeight.value = null
   void nextTick(autoResizeComposer)
   const chat = chats.value[currentChatIndex.value]
   if ((chat as any)?._lazy === true) void hydrateChat(chat)
-})
+}, { immediate: true })
 onMounted(() => { void nextTick(autoResizeComposer) })
 
 // ==================== 右侧栏（DSH 同款 dock）：每个聊天各自一份 ====================
@@ -3031,10 +3130,13 @@ interface ChatListEntry {
   chat: Chat
   originalIndex: number
   /** 分组头信息（仅分组模式、且仅每组第一条有） */
-  head?: { workspace: string; label: string }
+  head?: { workspace: string; label: string; noWorkspace?: boolean }
   /** 该工作区分组是否已折叠（分组头可见、会话隐藏） */
   collapsed?: boolean
 }
+
+/** 无工作区分组的虚拟 key（只用于折叠状态，不会被当成真实路径）。 */
+const NO_WORKSPACE_GROUP = '__no_workspace__'
 
 const chatListEntries = computed<ChatListEntry[]>({
   get: () => {
@@ -3065,12 +3167,13 @@ const chatListEntries = computed<ChatListEntry[]>({
     )
     const out: ChatListEntry[] = []
     for (const g of groups) {
-      const isCollapsed = !!g.workspace && collapsedWorkspaces.value.has(g.workspace)
+      // 无工作区的聊天也作为一个可折叠分组；用虚拟 key 存折叠状态，绝不传给工作区选择器。
+      const groupKey = g.workspace || NO_WORKSPACE_GROUP
+      const isCollapsed = collapsedWorkspaces.value.has(groupKey)
       g.items.forEach((it, i) => {
         out.push({
           ...asEntry(it),
-          // 无工作区分组不显示标题：直接把这些聊天排在列表最上面
-          head: i === 0 && g.workspace ? { workspace: g.workspace, label: g.label } : undefined,
+          head: i === 0 ? { workspace: groupKey, label: g.label, noWorkspace: !g.workspace } : undefined,
           collapsed: isCollapsed,
         })
       })
@@ -3418,7 +3521,9 @@ const onMessageContextMenu = (e: MouseEvent) => {
       const items = container.querySelectorAll('.message-item')
       items.forEach((item, i) => {
         if (item === msgItem) {
-          contextMenuTargetIndex.value = i
+          // DOM 只渲染 historyStartIndex 之后的尾部消息；右键索引必须换算成
+          // currentChat.messages 的绝对索引，否则折叠/加载更早历史后会复制错消息。
+          contextMenuTargetIndex.value = historyStartIndex.value + i
         }
       })
     }
@@ -3590,6 +3695,10 @@ const onInputContextMenu = (e: MouseEvent) => {
 
 // ==================== 计算属性 ====================
 const currentChat = computed(() => chats.value[currentChatIndex.value])
+/** 大会话正文从主进程加载期间先显示骨架，避免整块白屏。 */
+const chatHydrating = ref(false)
+/** 正在加载更早的窗口。 */
+const historyLoading = ref(false)
 
 // ==================== 知识召回（右侧栏，按轮次关联） ====================
 /** 一条助手消息的稳定键：优先 requestId，旧存档没有时用 timestamp + 下标 */
@@ -3878,6 +3987,54 @@ const isCurrentChatRunning = computed(() => {
   if (g.isExecuting && g.chatId === currentChat.value?.id) return true
   return false
 })
+
+// ==================== 本地推理服务预填充实时指标（Strata /metrics） ====================
+// 只在运行中轻量轮询；LM Studio 的 OpenAI 兼容端点没有 /metrics，读取失败就静默不显示。
+const prefillLive = ref<{ state: string; read: number; total: number; promptTokens: number; reused: number; speed: number } | null>(null)
+let prefillPollTimer: ReturnType<typeof setInterval> | null = null
+
+const prefillEndpointOrigin = (): string => {
+  try {
+    const raw = String((store as any).currentAPIEndpoint || '').trim()
+    if (!raw) return ''
+    const u = new URL(raw)
+    if (!/^https?:$/.test(u.protocol)) return ''
+    const host = u.hostname.toLowerCase()
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) return ''
+    return u.origin
+  } catch {
+    return ''
+  }
+}
+
+const refreshPrefillLive = async (): Promise<void> => {
+  const origin = prefillEndpointOrigin()
+  if (!origin || !aikmIpcAvailable()) { prefillLive.value = null; return }
+  try {
+    const live = await aikmDsh?.prefill?.metrics?.(origin)
+    prefillLive.value = live && (live.state === 'reading' || live.state === 'generating') ? live : null
+  } catch {
+    prefillLive.value = null
+  }
+}
+
+const stopPrefillPolling = (): void => {
+  if (prefillPollTimer) { clearInterval(prefillPollTimer); prefillPollTimer = null }
+  prefillLive.value = null
+}
+
+const startPrefillPolling = (): void => {
+  if (prefillPollTimer) return
+  void refreshPrefillLive()
+  prefillPollTimer = setInterval(() => { void refreshPrefillLive() }, 400)
+}
+
+watch(isCurrentChatRunning, (running) => {
+  if (running) startPrefillPolling()
+  else stopPrefillPolling()
+}, { immediate: true })
+
+onBeforeUnmount(stopPrefillPolling)
 
 // ==================== 待执行队列（对齐 DSH：先排队，点「插话发送」才进下一步） ====================
 // 运行中按 Enter 的输入不丢弃、不打断当前执行：先进入渲染层队列；用户点「插话发送」后
@@ -6337,13 +6494,20 @@ const downloadImage = (imageSrc: string) => {
   document.body.removeChild(link)
 }
 
-const removeImageFromMessage = (messageIndex: number, imageIndex: number) => {
-  const message = currentChat.value.messages[messageIndex]
-  if (message.images) {
+const removeImageFromMessage = async (messageIndex: number, imageIndex: number) => {
+  const before = currentChat.value
+  const target = before.messages[messageIndex]
+  if (!target) return
+  if (before.__windowed) await hydrateChatFull(before)
+  const chat = currentChat.value
+  const index = chat.messages.findIndex((m: any) =>
+    m === target ||
+    (m?.role === target.role && Number(m?.timestamp) === Number(target.timestamp) && String(m?.requestId || '') === String(target.requestId || ''))
+  )
+  const message = chat.messages[index]
+  if (message?.images) {
     message.images.splice(imageIndex, 1)
-    if (message.images.length === 0) {
-      delete message.images
-    }
+    if (message.images.length === 0) delete message.images
     saveChats()
   }
 }
@@ -6624,6 +6788,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  flushChatDraft()
   clearPendingMermaidRender()
   // 停掉周期对账定时器（重新挂载会重新启动）
   stopAgentReconcileTimer()
@@ -7805,7 +7970,7 @@ const setStep = (step: string, icon: string, stepClass: string) => {
 
 const saveChats = () => {
   // P1 起只提交已加载正文的聊天；索引里的懒加载项不会用空 messages 覆盖磁盘。
-  // 浏览器 / 安卓端仍是整份 localStorage，由 chatArchive 回退。
+  // 尾部窗口对象可以提交：主进程会按窗口增量追加，不会覆盖完整日志。
   const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
   if (loaded.length) scheduleChatArchiveSave(loaded)
   localStorage.setItem('ai-chats-index', String(currentChatIndex.value))
@@ -7813,6 +7978,7 @@ const saveChats = () => {
 
 /** 关窗 / 刷新前的尽力保存：用 send 不等回包，进程退出时也能送到主进程 */
 const onBeforeUnloadChatArchive = () => {
+  flushChatDraft()
   const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
   if (loaded.length) flushChatArchiveSync(loaded)
 }
@@ -7880,10 +8046,10 @@ const LEGACY_DEFAULT_MAX_TOKENS = 16_000
  * P1 懒加载：索引里的聊天只有 meta + messages: []。
  * 切到某个聊天时再读它的 JSONL，并把完整对象替换回 chats 数组。
  */
-async function hydrateChat(chat: any): Promise<any> {
+async function hydrateChat(chat: any, opts?: { window?: boolean; windowBytes?: number }): Promise<any> {
   if (!chat || chat._lazy !== true) return chat
   const id = String(chat.id || '')
-  const full = await loadChatById(id)
+  const full = opts?.window ? await loadChatWindowById(id, opts.windowBytes) : await loadChatById(id)
   if (!full) return chat
   const index = chats.value.findIndex((c: any) => String(c?.id) === id)
   if (index < 0) return full
@@ -7894,16 +8060,68 @@ async function hydrateChat(chat: any): Promise<any> {
     _lazy: false,
     _messageCount: undefined,
     _lastMessageAt: undefined,
+    __windowed: opts?.window === true && full.__windowed !== false,
   }
   chats.value.splice(index, 1, merged)
   return merged
 }
 
+/**
+ * 窗口正文先显示，完整历史随后在后台换入。
+ * 注意：窗口对象不会被 saveChats 写盘，避免把“只有尾部消息”的对象当成完整聊天覆盖日志。
+ */
+async function hydrateChatFull(chat: any): Promise<any> {
+  if (!chat?.__windowed) return chat
+  const id = String(chat.id || '')
+  const full = await loadChatById(id)
+  if (!full) return chat
+  full.draft = chat.draft ?? full.draft
+  full.__windowed = false
+  delete full.__hasMoreHistory
+  delete full.__oldestSeq
+  const index = chats.value.findIndex((c: any) => String(c?.id) === id)
+  if (index >= 0) chats.value.splice(index, 1, full)
+  return full
+}
+
+/**
+ * 窗口分页：每次把尾部读取范围扩大一倍，逐步把更早的消息补进当前窗口。
+ * 这不是一次读完整份日志；只有窗口覆盖到文件头（__windowed=false）才结束。
+ */
+async function loadEarlierHistory(): Promise<void> {
+  const chat = currentChat.value
+  if (!chat?.__windowed || historyLoading.value) return
+  const id = String(chat.id || '')
+  const currentBytes = Number(chat.__windowBytes) || 8 * 1024 * 1024
+  const nextBytes = Math.min(256 * 1024 * 1024, currentBytes * 2)
+  historyLoading.value = true
+  const container = messageContainer.value
+  const beforeHeight = container?.scrollHeight || 0
+  try {
+    const next = await loadChatWindowById(id, nextBytes)
+    if (!next) return
+    next.draft = chat.draft ?? next.draft
+    const index = chats.value.findIndex((c: any) => String(c?.id) === id)
+    if (index < 0) return
+    chats.value.splice(index, 1, next)
+    await nextTick()
+    if (container) {
+      const delta = container.scrollHeight - beforeHeight
+      if (delta > 0) container.scrollTop += delta
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.message || String(e))
+  } finally {
+    historyLoading.value = false
+  }
+}
+
 /** 需要全量扫描（搜索 / 分支树 / 导出）时才把剩余正文补齐 */
 async function hydrateAllChats(): Promise<void> {
-  const lazy = chats.value.filter((chat: any) => chat && chat._lazy === true)
-  if (!lazy.length) return
-  await Promise.all(lazy.map((chat: any) => hydrateChat(chat)))
+  // 搜索 / 分支树 / 导出需要全量消息：懒加载项和尾部窗口项都要补齐。
+  const pending = chats.value.filter((chat: any) => chat && (chat._lazy === true || chat.__windowed === true))
+  if (!pending.length) return
+  await Promise.all(pending.map((chat: any) => chat._lazy === true ? hydrateChat(chat) : hydrateChatFull(chat)))
 }
 
 const loadChatsFromStorage = async () => {
@@ -7922,7 +8140,14 @@ const loadChatsFromStorage = async () => {
       const savedIdx = parseInt(localStorage.getItem('ai-chats-index') || '0', 10)
       currentChatIndex.value = Number.isFinite(savedIdx) ? Math.min(Math.max(savedIdx, 0), chats.value.length - 1) : 0
       // 只加载当前聊天正文；其它会话留在索引里，避免启动时把几十 MB 全部读入
-      await hydrateChat(chats.value[currentChatIndex.value])
+      chatHydrating.value = true
+      // 先让骨架完成一帧，再进入主进程的全量回放；大会话不会白屏。
+      await nextTick()
+      try {
+        await hydrateChat(chats.value[currentChatIndex.value], { window: true })
+      } finally {
+        chatHydrating.value = false
+      }
       // 打开时直接停在最新消息（早期消息默认折叠在顶部）。
       expandedHistory.value = {}
       autoScrollEnabled.value = true
@@ -8178,12 +8403,20 @@ const switchChat = async (index: number) => {
   // 切聊天会卸载侧栏组件，不拦一下会把编辑器的改动直接丢掉。
   if (!(await dockConfirmLeave())) return
 
+  // 先把当前栏防抖中的草稿落回旧聊天，再切换索引。
+  flushChatDraft()
   currentChatIndex.value = index
   // 输入框内容按聊天各自保存：切走的这一栏草稿即时落盘（重启后仍在，不必等下一次发送）
   saveChats()
 
   // 懒加载正文后再排版；打开时默认折叠早期消息并停在最新消息。
-  await hydrateChat(chats.value[index])
+  chatHydrating.value = true
+  await nextTick()
+  try {
+    await hydrateChat(chats.value[index], { window: true })
+  } finally {
+    chatHydrating.value = false
+  }
   const openedChat = chats.value[index]
   if (openedChat?.id) {
     expandedHistory.value = { ...expandedHistory.value, [String(openedChat.id)]: false }
@@ -8440,6 +8673,8 @@ const clearCurrentChat = async () => {
       // 统一停止：工作流→stopExecution；智能体→取消会话并保留/清理；普通→abort
       stopCurrentGeneration()
     }
+    // 尾部窗口不是完整消息集：清空前换完整历史，否则保存会跳过窗口、重载又回来。
+    if (currentChat.value.__windowed) await hydrateChatFull(currentChat.value)
     // 清空 ≠ 暂停：还要释放智能体会话并清掉 sessionId / 签名 / 计划 / 待办，
     // 否则下一条消息会 resume 旧日志，带着清空前的推理与工具证据继续跑。
     // 放在 messages 置空之前：reset 需要从消息/待评审里收集仍在执行的 agentViewId。
@@ -9790,7 +10025,9 @@ const completeAssistantReply = (chatData: any, content: string, metadata?: any) 
       promptTokens,
       completionTokens,
       totalTokens,
-      speed: speed || 0,
+      // 右上角速度与 DSH 同口径：解码阶段速度（已扣掉首 token 延迟）。
+      // decodeSpeed 在无 TTFT 时为 0，退回总速度。
+      speed: decodeSpeed > 0 ? decodeSpeed : (speed || 0),
       duration: duration || 0,
       ...(ttftMs > 0 ? { ttftMs } : {}),
       ...(prefillSpeed > 0 ? { prefillSpeed } : {}),
@@ -10618,15 +10855,13 @@ const getTokenTooltip = (message: ChatMessage): string => {
   if (!message.tokenStats) return ''
   const stats = message.tokenStats
   const parts = []
-  if (stats.promptTokens > 0) parts.push(`输入: ${stats.promptTokens} tokens`)
-  if (stats.completionTokens > 0) parts.push(`输出: ${stats.completionTokens} tokens`)
-  if (stats.totalTokens > 0) parts.push(`总计: ${stats.totalTokens} tokens`)
-  if (stats.duration) parts.push(`耗时: ${(stats.duration / 1000).toFixed(2)}s`)
-  if (stats.speed) parts.push(`总速度: ${stats.speed.toFixed(1)} tok/s`)
-  if (stats.ttftMs) parts.push(`首 token 延迟: ${(stats.ttftMs / 1000).toFixed(2)}s`)
-  if (stats.prefillSpeed) parts.push(`预填充速度: ${stats.prefillSpeed.toFixed(1)} tok/s`)
-  if (stats.decodeSpeed) parts.push(`解码速度: ${stats.decodeSpeed.toFixed(1)} tok/s`)
-  if (stats.decodeMs) parts.push(`解码耗时: ${(stats.decodeMs / 1000).toFixed(2)}s`)
+  const speedLabel = stats.decodeSpeed ? '解码速度' : '速度'
+  const shownSpeed = stats.decodeSpeed || stats.speed
+  if (shownSpeed) parts.push(`${speedLabel}: ${shownSpeed.toFixed(1)} tok/s`)
+  if (stats.prefillSpeed) {
+    parts.push(`预填充速度: ${stats.prefillSpeed.toFixed(1)} tok/s`)
+    parts.push('预填充进度: 100%')
+  }
   return parts.join('\n')
 }
 
@@ -10770,6 +11005,9 @@ const formatTokenCompact = (n: number): string => {
  * 同一轮可能因为切模块重进产生多条 assistant 消息，按 turn 取 max(step) 避免重复计数。
  */
 const agentSessionProgress = computed<{ turns: number; steps: number } | null>(() => {
+  // 显式依赖 step 边界信号：v.step 已写入 message.agentStep，但确保流式/批量通知下
+  // 右上角进度也会在每一步推进时重新求值，而不是等下一次消息级更新。
+  void agentStepSignal.value
   const byTurn = new Map<number, number>()
   for (const m of (currentChat.value?.messages || []) as any[]) {
     if (m?.role !== 'assistant') continue
@@ -10842,10 +11080,11 @@ const chatUsageTitle = computed(() => {
 
 /**
  * 推理速度（tok/s）：取最近一条带 speed 的助手消息。
- * speed 的口径 = 最近一步模型请求的 completionTokens / 该步耗时（agent loop 的 genMs，
- * 不含工具执行与排队），与 DSH 的「xx tok/s」一致；用整条消息耗时当分母会把速度算低一个量级。
+ * speed 的口径 = 最近一步模型请求的**解码阶段**速度：
+ * completionTokens / (genMs - ttftMs)，不含 prefill、工具执行与排队；
+ * 与 DSH 的「xx tok/s」一致。用整条消息耗时或含 TTFT 的请求耗时都会把速度算低。
  */
-const chatSpeedSample = computed<{ speed: number; completionTokens: number; duration: number } | null>(() => {
+const chatSpeedSample = computed<{ speed: number; completionTokens: number; duration: number; prefillSpeed: number } | null>(() => {
   const msgs = (currentChat.value?.messages || []) as any[]
   // 从最后一条助手消息往前找；若它正在生成但还没跑完第一步（没有 speed），
   // 不拿上一条的速度冒充本轮读数，宁可不显示。
@@ -10865,6 +11104,7 @@ const chatSpeedSample = computed<{ speed: number; completionTokens: number; dura
         speed,
         completionTokens: Number(m.tokenStats.completionTokens) || 0,
         duration: Number(m.tokenStats.duration) || 0,
+        prefillSpeed: Number(m.tokenStats.prefillSpeed) || 0,
       }
     }
   }
@@ -10876,21 +11116,42 @@ const chatSpeedLabel = computed(() => {
   if (!s) return ''
   return (s.speed >= 100 ? String(Math.round(s.speed)) : s.speed.toFixed(1)) + ' tok/s'
 })
-const chatSpeedTitle = computed(() => {
-  const s = chatSpeedSample.value
-  if (!s) return ''
+const prefillLiveTitle = computed(() => {
+  const live = prefillLive.value
+  if (!live) return ''
+  const pct = live.total > 0 ? Math.min(100, Math.round((live.read / live.total) * 100)) : null
   const lines = store.locales == 'zh'
     ? [
-        '推理速度：' + s.speed.toFixed(1) + ' tok/s',
-        '按**最近一步模型请求**计算：输出 ' + s.completionTokens.toLocaleString() + ' tokens ÷ 该步耗时（不含工具执行与排队）',
-        '支持推理的后端才会有输出 token 用量；本地后端不回传 usage 时按文本长度估算',
+        pct != null ? `预填充进度：${pct}%` : '',
+        live.speed > 0 ? `预填充速度：${live.speed.toFixed(1)} tok/s` : '',
       ]
     : [
-        'Inference speed: ' + s.speed.toFixed(1) + ' tok/s',
-        'Measured on the latest model request: ' + s.completionTokens.toLocaleString() + ' output tokens ÷ that step’s duration (tool execution excluded)',
-        'Requires providers that report usage; local backends without usage are estimated from text length',
+        pct != null ? `Prefill progress: ${pct}%` : '',
+        live.speed > 0 ? `Prefill speed: ${live.speed.toFixed(1)} tok/s` : '',
       ]
-  return lines.join('\n')
+  return lines.filter(Boolean).join('\n')
+})
+
+const chatSpeedTitle = computed(() => {
+  const s = chatSpeedSample.value
+  if (!s) return prefillLiveTitle.value
+  const live = prefillLive.value
+  const prefillSpeed = (live?.speed || 0) > 0 ? live!.speed : s.prefillSpeed
+  const prefillProgress = live && live.total > 0
+    ? Math.min(100, Math.round((live.read / live.total) * 100))
+    : null
+  const lines = store.locales == 'zh'
+    ? [
+        `解码速度：${s.speed.toFixed(1)} tok/s`,
+        prefillSpeed > 0 ? `预填充速度：${prefillSpeed.toFixed(1)} tok/s` : '',
+        prefillProgress != null ? `预填充进度：${prefillProgress}%` : '',
+      ]
+    : [
+        `Decode speed: ${s.speed.toFixed(1)} tok/s`,
+        prefillSpeed > 0 ? `Prefill speed: ${prefillSpeed.toFixed(1)} tok/s` : '',
+        prefillProgress != null ? `Prefill progress: ${prefillProgress}%` : '',
+      ]
+  return lines.filter(Boolean).join('\n')
 })
 
 /** 缓存命中比例：来源没回报缓存字段时不显示 */const cacheHitLabel = computed(() => {
@@ -11410,11 +11671,20 @@ async function generateChatTitle(_firstResponse: string, chatData?: any, firstTe
   }
 }
 
-const deleteMessage = (index: number) => {
-  const message = currentChat.value.messages[index]
+const deleteMessage = async (index: number) => {
+  const before = currentChat.value
+  const message = before.messages[index]
+  if (!message) return
+  // 尾部窗口只有最近消息：删除前必须换成完整历史，否则删了也不会写回日志。
+  if (before.__windowed) await hydrateChatFull(before)
+  const chat = currentChat.value
+  const restoredIndex = chat.messages.findIndex((m: any) =>
+    m === message ||
+    (m?.role === message.role && Number(m?.timestamp) === Number(message.timestamp) && String(m?.requestId || '') === String(message.requestId || ''))
+  )
+  if (restoredIndex < 0) return
   delete showKbDetails.value[message.timestamp]
-  
-  currentChat.value.messages.splice(index, 1)
+  chat.messages.splice(restoredIndex, 1)
   saveChats()
 }
 
@@ -12423,6 +12693,10 @@ const closeToolUnit = (msgTs: number, unitId: string | number) => {
 const stepPolicy = computed(() => stepDisplayPolicy(store.UI.stepDetailMode))
 /** 收起时机：回答结束后 / 下次有新消息时 */
 const stepCollapseTiming = computed(() => normalizeStepCollapseTiming(store.UI.stepCollapseTiming))
+/** 运行中显示：all = 完整窗口；current = 只显示最新执行单元 */
+const liveStepPolicy = computed(() => resolveLiveStepMode(store.UI.liveStepMode, store.UI.stepDetailMode))
+/** 用户手动展开运行中过程的临时状态（key = 消息时间戳） */
+const liveStepExpanded = ref<Record<string, boolean>>({})
 
 /** 右键菜单里的「工作步骤展示」档位项（与设置页同源） */
 const STEP_MODE_OPTIONS = computed(() => [
@@ -12442,6 +12716,35 @@ const setStepCollapseTiming = (timing: string) => {
   store.UI.stepCollapseTiming = timing as any
   store.saveConfig()
   hideContextMenu()
+}
+
+const LIVE_STEP_OPTIONS = computed(() => [
+  { id: 'auto', icon: 'fa-magic', label: store.locales === 'zh' ? '跟随工作步骤档位' : 'Follow step mode' },
+  { id: 'all', icon: 'fa-list', label: store.locales === 'zh' ? '始终显示完整运行窗口' : 'Always show running window' },
+  { id: 'current', icon: 'fa-crosshairs', label: store.locales === 'zh' ? '只显示当前步骤' : 'Current step only' },
+] as Array<{ id: string; icon: string; label: string }>)
+
+const setLiveStepMode = (mode: string) => {
+  store.UI.liveStepMode = mode as any
+  store.saveConfig()
+  hideContextMenu()
+}
+
+/** 运行中是否只显示当前一步（用户点开过程后临时完整显示）。 */
+const isLiveStepCollapsed = (message: any): boolean => {
+  if (liveStepPolicy.value !== 'current' || !message?.isExecuting) return false
+  const units = message?.executionUnits || []
+  if (units.length <= 1) return false
+  return liveStepExpanded.value[String(Number(message?.timestamp) || 0)] !== true
+}
+
+const showLiveStepHeader = (message: any): boolean => {
+  return liveStepPolicy.value === 'current' && !!message?.isExecuting && (message?.executionUnits?.length || 0) > 1
+}
+
+const toggleLiveStepExpanded = (message: any) => {
+  const key = String(Number(message?.timestamp) || 0)
+  liveStepExpanded.value = { ...liveStepExpanded.value, [key]: !liveStepExpanded.value[key] }
 }
 
 /** 用户手动展开过的「整轮过程」（key = 消息时间戳）；手动展开优先于策略 */
@@ -12500,7 +12803,10 @@ const processCategoryOf = (unit: any): string => {
   if (/^(update_plan|update_todo|exit_plan_mode|update_goal)$/.test(name)) return 'plan'
   return 'tool'
 }
+const processSummaryCache = new WeakMap<any[], { length: number; locale: string; text: string }>()
 const processSummaryText = (units: any[]): string => {
+  const cached = processSummaryCache.get(units)
+  if (cached && cached.length === units.length && cached.locale === store.locales) return cached.text
   const counts = new Map<string, number>()
   for (const unit of units) {
     if (!unit || unit.stepType !== 'tool') continue
@@ -12510,24 +12816,31 @@ const processSummaryText = (units: any[]): string => {
   const zh: Record<string, string> = { read: '读取', write: '写入', run: '执行', web: '搜索', agent: '子代理', plan: '计划', tool: '工具' }
   const en: Record<string, string> = { read: 'read', write: 'write', run: 'run', web: 'search', agent: 'agents', plan: 'plan', tool: 'tools' }
   const labels = store.locales === 'zh' ? zh : en
-  return [...counts.entries()]
+  const text = [...counts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
     .map(([kind, count]) => `${labels[kind] || labels.tool} ${count}`)
     .join(' · ')
+  processSummaryCache.set(units, { length: units.length, locale: store.locales, text })
+  return text
 }
 
+const turnFoldLabelCache = new WeakMap<any[], { length: number; ms: number; locale: string; label: string }>()
 const turnFoldLabel = (message: any): string => {
   const units = (message?.executionUnits || []) as any[]
+  const ms = Number(message?.executionTime) || 0
+  const cached = turnFoldLabelCache.get(units)
+  if (cached && cached.length === units.length && cached.ms === ms && cached.locale === store.locales) return cached.label
   const steps = units.filter((u) => u && u.description
     && u.stepType !== 'content' && u.stepType !== 'guidance' && u.stepType !== 'reasoning').length
-  const ms = Number(message?.executionTime) || 0
   const secs = ms > 0 ? ` · ${(ms / 1000).toFixed(1)}s` : ''
   const process = processSummaryText(units)
   const suffix = process ? ` · ${process}` : ''
-  return store.locales === 'zh'
+  const label = store.locales === 'zh'
     ? `已执行 ${steps} 步${suffix}${secs} · 查看过程`
     : `${steps} steps${suffix}${secs} · Show details`
+  turnFoldLabelCache.set(units, { length: units.length, ms, locale: store.locales, label })
+  return label
 }
 
 /**
@@ -12538,7 +12851,7 @@ const turnFoldLabel = (message: any): string => {
  * 反而更麻烦——所以这里只保留一到四档的显隐差异。
  */
 const filteredDisplayUnits = (message: any): any[] => {
-  const units = sortedExecutionUnits(message?.executionUnits)
+  const units = (message?.executionUnits || []) as any[]
   if (stepPolicy.value.settledReasoningPreview) return units
   return units.filter((u) => !(u?.stepType === 'reasoning' && u.status !== 'running'))
 }
@@ -12561,8 +12874,15 @@ const hiddenUnitCount = (message: any): number => {
 }
 const displayUnits = (message: any): any[] => {
   const units = filteredDisplayUnits(message)
+  // 运行中的「只显示当前步骤」：过程组折叠，只渲染最后一个执行单元；
+  // 点开过程头后恢复窗口模式，全部历史仍可查看。
+  if (isLiveStepCollapsed(message)) {
+    return units.length ? [units[units.length - 1]] : []
+  }
   const size = executionWindowSize(message)
-  return units.length > size ? units.slice(units.length - size) : units
+  // 只对窗口内的 50 条排序，避免 8000+ 步时每次输入都全量 sort。
+  const windowed = units.length > size ? units.slice(units.length - size) : units
+  return sortedExecutionUnits(windowed)
 }
 
 /** 展开更早的步骤；把新增内容上方的高度补回 scrollTop，避免视口突然跳走 */
@@ -12848,8 +13168,11 @@ const setGoalState = async (status: 'active' | 'paused' | 'completed') => {
   }
   try {
     const patch: Record<string, unknown> = { status }
+    // 人工恢复是唯一重新 arm 的入口；同时带 revision 做 CAS，避免覆盖另一窗口的修改。
+    if (status === 'active') patch.armed = true
+    if (goal?.revision !== undefined) patch.revision = goal.revision
     if (status === 'active' && goal && goal.rounds >= goal.maxRounds) {
-      patch.maxRounds = Math.min(50, goal.rounds + 1)
+      patch.maxRounds = Math.min(256, goal.rounds + 1)
     }
     const next = await agentBridge.setGoal(sessionId, patch)
     chat.agentGoal = next
@@ -12865,10 +13188,13 @@ const setGoalMaxRounds = async (delta: number) => {
   if (!chat || !goal) return
   const sessionId = String(chat.agentSessionId || '')
   if (!sessionId) return
-  const maxRounds = Math.max(1, Math.min(50, goal.maxRounds + delta))
+  const maxRounds = Math.max(1, Math.min(256, goal.maxRounds + delta))
   if (maxRounds === goal.maxRounds) return
   try {
-    const next = await agentBridge.setGoal(sessionId, { maxRounds })
+    const next = await agentBridge.setGoal(sessionId, {
+      maxRounds,
+      ...(goal.revision !== undefined ? { revision: goal.revision } : {}),
+    })
     chat.agentGoal = next
     saveChats()
   } catch (e: any) {
@@ -14388,6 +14714,27 @@ select {
 
 /* 集群模式：成员汇报与其它模式共用消息渲染，无需额外容器样式 */
 
+.chat-window-more {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 2px;
+}
+
+.chat-window-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 12px;
+  border: 1px solid var(--borderColor);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fontActiveColor);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chat-window-more-btn:disabled { opacity: .6; cursor: default; }
+
 .history-collapse-bar {
   display: flex;
   justify-content: center;
@@ -14419,8 +14766,53 @@ select {
   color: var(--fontActiveColor);
 }
 
+.chat-loading-skeleton {
+  margin: 10px 4px 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--borderColor);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fontColor) 3%, transparent);
+}
+
+.chat-skeleton-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: var(--fontColor);
+  opacity: .7;
+}
+
+.chat-skeleton-line {
+  height: 8px;
+  margin: 9px 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--fontColor) 8%, transparent),
+    color-mix(in srgb, var(--fontColor) 16%, transparent),
+    color-mix(in srgb, var(--fontColor) 8%, transparent));
+  background-size: 220% 100%;
+  animation: chat-skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+.chat-skeleton-line.w-92 { width: 92%; }
+.chat-skeleton-line.w-88 { width: 88%; }
+.chat-skeleton-line.w-84 { width: 84%; }
+.chat-skeleton-line.w-70 { width: 70%; }
+.chat-skeleton-line.w-60 { width: 60%; }
+.chat-skeleton-line.w-45 { width: 45%; }
+
+@keyframes chat-skeleton-shimmer {
+  0% { background-position: 180% 0; }
+  100% { background-position: -80% 0; }
+}
+
 .message-item {
   border-radius: 6px;
+  /* 历史消息离开视口后跳过布局/绘制；消息列表很长时显著降低输入和滚动成本。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
   padding: 8px;
   min-width: 80px;
   max-width: 85%;
@@ -15284,6 +15676,8 @@ select {
 .dock-goal-status.is-active { color: #16a085; }
 .dock-goal-status.is-paused { color: #e6a23c; }
 .dock-goal-status.is-completed { color: #67c23a; }
+.dock-goal-status.is-blocked { color: #f56c6c; }
+.dock-goal-blocked { margin-top: 4px; font-size: 10px; line-height: 1.45; color: #f56c6c; opacity: .9; }
 .dock-goal-rounds { margin-left: auto; font-size: 10px; opacity: .75; display: inline-flex; align-items: center; gap: 3px; }
 .dock-goal-step { width: 16px; height: 16px; padding: 0; border: 1px solid var(--borderColor); border-radius: 3px; background: var(--menuColor); color: var(--fontColor); font-size: 10px; line-height: 1; cursor: pointer; }
 .dock-goal-text { margin-top: 6px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }

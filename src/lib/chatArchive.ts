@@ -138,6 +138,18 @@ export async function loadChatById(id: string): Promise<any | null> {
   }
 }
 
+/** 读大会话首屏窗口（桌面端），返回 chat.__windowed / __hasMoreHistory */
+export async function loadChatWindowById(id: string, bytes = 8 * 1024 * 1024): Promise<any | null> {
+  if (!id) return null
+  if (!desktop()) return loadChatById(id)
+  try {
+    return await invokeIpc<any>('chats:get-window', { id, bytes })
+  } catch (e) {
+    console.warn('[chatArchive] 读取会话窗口失败:', e)
+    return loadChatById(id)
+  }
+}
+
 /** 立即保存单个聊天（主进程增量写日志，浏览器回退仍写整份存档） */
 export async function saveChatNow(chat: any): Promise<void> {
   if (!chat?.id) return

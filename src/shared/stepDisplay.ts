@@ -15,6 +15,8 @@
 
 export type StepDetailMode = 'compact' | 'standard' | 'detailed' | 'verbose'
 export type StepCollapseTiming = 'completion' | 'next-input'
+/** 运行中显示：auto 跟随档位，all 显示当前窗口，current 只显示最新执行单元 */
+export type LiveStepMode = 'auto' | 'all' | 'current'
 
 export interface StepDisplayPolicy {
   mode: StepDetailMode
@@ -73,6 +75,7 @@ export const STEP_COLLAPSE_TIMINGS: readonly StepCollapseTiming[] = ['completion
 
 export const DEFAULT_STEP_DETAIL_MODE: StepDetailMode = 'standard'
 export const DEFAULT_STEP_COLLAPSE_TIMING: StepCollapseTiming = 'completion'
+export const DEFAULT_LIVE_STEP_MODE: LiveStepMode = 'auto'
 
 export function normalizeStepDetailMode(value: unknown): StepDetailMode {
   return STEP_DETAIL_MODES.includes(String(value) as StepDetailMode)
@@ -84,6 +87,23 @@ export function normalizeStepCollapseTiming(value: unknown): StepCollapseTiming 
   return STEP_COLLAPSE_TIMINGS.includes(String(value) as StepCollapseTiming)
     ? (String(value) as StepCollapseTiming)
     : DEFAULT_STEP_COLLAPSE_TIMING
+}
+
+export function normalizeLiveStepMode(value: unknown): LiveStepMode {
+  return ['auto', 'all', 'current'].includes(String(value))
+    ? (String(value) as LiveStepMode)
+    : DEFAULT_LIVE_STEP_MODE
+}
+
+/**
+ * 运行中实际生效的显示方式。
+ * auto：简洁/标准只显示当前活动；详细/完全展开显示完整运行窗口。
+ */
+export function resolveLiveStepMode(setting: unknown, mode: unknown): 'all' | 'current' {
+  const value = normalizeLiveStepMode(setting)
+  if (value === 'all' || value === 'current') return value
+  const detail = normalizeStepDetailMode(mode)
+  return detail === 'compact' || detail === 'standard' ? 'current' : 'all'
 }
 
 export function stepDisplayPolicy(mode: unknown): StepDisplayPolicy {
