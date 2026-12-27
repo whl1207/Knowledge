@@ -11,11 +11,11 @@
  * 因此改为**全窗口唯一监听**：所有组件都经本模块订阅，平台层的文件变更订阅上永远只有 1 个
  * fileSystemChanged 监听（只注册、不解绑），去抖也共享——一次事件只刷新一次。
  *
- * 目录监听（`startWatching` / `stopWatching`）同样收敛为**租约**：
- *  - 首个订阅者 `acquireFileWatch()` 启动监听；
- *  - 最后一个订阅者 `releaseFileWatch()` 后**延迟 3 秒**才真正停止；
- *  - 期间重新挂载（在知识管理与知识处理之间来回切）直接复用现有 watcher，
- *    不再反复 `closeAllWatchers()` + 重建 recursive watcher（大工作区初始化很贵）。
+ * 目录监听（`startWatching` / `stopWatching`）同样收敛为租约，并支持多个持有者：
+ *  - 旧 API `acquireFileWatch()` 保持兼容；
+ *  - 新 API `acquireFileWatchFor(owner, roots)` / `releaseFileWatchFor(owner)` 使用命名持有者；
+ *  - 平台 watcher 监听所有持有者根目录的并集，避免后挂载的面板把前一个面板的监听顶掉；
+ *  - 最后一个持有者释放后**延迟 3 秒**才真正停止，来回切模块不反复重建 watcher。
  *
  * 平台差异：文件变更订阅与目录监听均由平台层能力提供（`fs.watch`）；
  * 无该能力的环境（浏览器 / 局域网访客网页）静默降级——不订阅、不监听。
@@ -80,39 +80,108 @@ export function onFileSystemChanged(fn: FileChangeListener): () => void {
 // ---------------------------------------------------------------------------
 
 let leaseHolders = 0
+const legacyRoots = new Set<string>()
+const ownerRoots = new Map<string, Set<string>>()
 let watching = false
+let watchingKey = ''
 let releaseTimer: ReturnType<typeof setTimeout> | null = null
+let syncChain: Promise<void> = Promise.resolve()
 
-/** 申请目录监听（幂等）：已监听则复用，不做重建 */
+function normalizeRootForCompare(root: string): string {
+  return String(root || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function collectRoots(): string[] {
+  const seen = new Map<string, string>()
+  const add = (root: string) => {
+    const raw = String(root || '').trim()
+    if (!raw) return
+    const key = normalizeRootForCompare(raw)
+    if (!seen.has(key)) seen.set(key, raw.replace(/\\/g, '/'))
+  }
+  for (const r of legacyRoots) add(r)
+  for (const roots of ownerRoots.values()) for (const r of roots) add(r)
+  return Array.from(seen.values())
+}
+
+function enqueueSync(): Promise<void> {
+  const run = async (): Promise<void> => {
+    if (releaseTimer) {
+      // 仍有持有者时不进入停止流程；由本次同步直接处理根目录并集
+      if (collectRoots().length) {
+        clearTimeout(releaseTimer)
+        releaseTimer = null
+      }
+    }
+    const roots = collectRoots()
+    if (!roots.length) {
+      if (!watching) return
+      watching = false
+      watchingKey = ''
+      try { await getPlatform().watch.release() } catch { /* 忽略：窗口关闭等场景 */ }
+      return
+    }
+    const key = roots.map(normalizeRootForCompare).sort().join('|')
+    if (watching && key === watchingKey) return
+    try {
+      await getPlatform().watch.acquire(roots)
+      watching = true
+      watchingKey = key
+    } catch (e) {
+      watching = false
+      watchingKey = ''
+      console.warn('[fileWatch] startWatching 失败:', e)
+    }
+  }
+  syncChain = syncChain.then(run, run).catch((e) => { console.warn('[fileWatch] 同步监听失败:', e) })
+  return syncChain
+}
+
+function scheduleStop(delayMs: number): void {
+  if (releaseTimer) clearTimeout(releaseTimer)
+  releaseTimer = setTimeout(async () => {
+    releaseTimer = null
+    if (collectRoots().length) return
+    await enqueueSync()
+  }, Math.max(0, delayMs))
+}
+
+/** 申请目录监听（旧 API，保持兼容）：多个持有者共享根目录并集 */
 export async function acquireFileWatch(roots: string[]): Promise<void> {
   leaseHolders++
+  for (const r of roots || []) legacyRoots.add(String(r || '').trim())
   if (releaseTimer) {
     clearTimeout(releaseTimer)
     releaseTimer = null
   }
-  if (watching) return
-  watching = true
-  try {
-    await getPlatform().watch.acquire(roots)
-  } catch (e) {
-    watching = false
-    console.warn('[fileWatch] startWatching 失败:', e)
-  }
+  await enqueueSync()
 }
 
-/** 释放目录监听：最后一个持有者释放后延迟宽限期才真正停止（来回切模块不重建 watcher） */
+/** 释放旧 API 的监听见（最后一个旧持有者释放；仍有命名持有者时继续保留） */
 export function releaseFileWatch(delayMs = WATCH_RELEASE_GRACE_MS): void {
   leaseHolders = Math.max(0, leaseHolders - 1)
-  if (leaseHolders > 0) return
-  if (releaseTimer) clearTimeout(releaseTimer)
-  releaseTimer = setTimeout(async () => {
+  if (leaseHolders === 0) legacyRoots.clear()
+  if (!collectRoots().length) scheduleStop(delayMs)
+  else void enqueueSync()
+}
+
+/** 命名持有者申请目录监听（幂等）：同一 owner 反复调用只更新其根目录集合 */
+export async function acquireFileWatchFor(owner: string, roots: string[]): Promise<void> {
+  if (!owner) return
+  ownerRoots.set(owner, new Set((roots || []).map((r) => String(r || '').trim()).filter(Boolean)))
+  if (releaseTimer) {
+    clearTimeout(releaseTimer)
     releaseTimer = null
-    if (leaseHolders > 0) return
-    watching = false
-    try {
-      await getPlatform().watch.release()
-    } catch { /* 忽略：窗口关闭等场景 */ }
-  }, delayMs)
+  }
+  await enqueueSync()
+}
+
+/** 命名持有者释放目录监听；其它持有者的根目录不受影响 */
+export function releaseFileWatchFor(owner: string, delayMs = WATCH_RELEASE_GRACE_MS): void {
+  if (!owner) return
+  ownerRoots.delete(owner)
+  if (!collectRoots().length) scheduleStop(delayMs)
+  else void enqueueSync()
 }
 
 /** 当前是否持有目录监听（诊断用） */

@@ -11,6 +11,8 @@ export interface CuaState {
   paused: boolean
   /** DSH-style preference: model may request system input (does not grant it directly). */
   systemInputAllowed: boolean
+  /** Strict mode: no real input, activate() or launch(); UIA/AT-SPI/background only. */
+  backgroundOnly: boolean
   /** Whether the live session has already approved real system input. */
   systemInputApproved: boolean
   grants: CuaGrant[]
@@ -28,8 +30,9 @@ async function call(method: string, payload?: any): Promise<any> {
   return res
 }
 
-export const emptyCuaState = (rootId = ''): CuaState => ({ available: false, rootId, capabilities: null, paused: false, systemInputAllowed: true, systemInputApproved: false, grants: [], activeApps: [], recent: [] })
+export const emptyCuaState = (rootId = ''): CuaState => ({ available: false, rootId, capabilities: null, paused: false, systemInputAllowed: true, backgroundOnly: false, systemInputApproved: false, grants: [], activeApps: [], recent: [] })
 export const getCuaState = (rootId: string) => call('cua:state', { rootId }) as Promise<CuaState>
 export const revokeCuaApp = (rootId: string, appId: string) => call('cua:revokeApp', { rootId, appId }) as Promise<CuaState>
 export const setCuaSystemInput = (allowed: boolean) => call('cua:setSystemInput', { allowed }) as Promise<{ systemInputAllowed: boolean }>
+export const setCuaBackgroundOnly = (enabled: boolean) => call('cua:setBackgroundOnly', { enabled }) as Promise<{ backgroundOnly: boolean }>
 export const setCuaPaused = (rootId: string, paused: boolean) => call(paused ? 'cua:pause' : 'cua:resume', { rootId })

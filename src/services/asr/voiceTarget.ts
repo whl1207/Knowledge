@@ -117,6 +117,12 @@ function describeTarget(el: HTMLElement, zh: boolean): string {
   }
   const raw = (attr('placeholder') || attr('aria-label') || attr('title') || labelText || '').trim()
   if (raw) return raw.length > 20 ? `${raw.slice(0, 20)}…` : raw
+  if (el.ownerDocument && el.ownerDocument !== document) {
+    try {
+      const frame = el.ownerDocument.defaultView?.frameElement as HTMLElement | null
+      if (frame?.classList?.contains('drawio-frame')) return zh ? 'Draw.io 编辑区' : 'Draw.io editor'
+    } catch { /* ignore */ }
+  }
   const desc = readEditableDescriptor(el)
   const kind = desc?.kind ?? 'input'
   if (zh) return kind === 'textarea' ? '文本框' : kind === 'editable' ? '编辑区' : '输入框'
@@ -137,6 +143,26 @@ function firstEditableIn(root: Element): HTMLElement | null {
 }
 
 /**
+ * 解析当前真正持有焦点的元素，并进入同源 iframe（Draw.io 的单元格编辑器就是 iframe 内的
+ * contenteditable div）。外层 document.activeElement 只会给出 IFRAME 本身，不能当落点。
+ * 跨域 / 已经失焦的 iframe 不做触碰，直接返回 null，避免把语音写到别处。
+ */
+function resolveDeepActiveElement(): { el: HTMLElement | null; insideFrame: boolean } {
+  let el = (document.activeElement as HTMLElement | null) ?? null
+  let insideFrame = false
+  for (let depth = 0; el && el.tagName === 'IFRAME' && depth < 4; depth += 1) {
+    insideFrame = true
+    let doc: Document | null = null
+    try { doc = (el as HTMLIFrameElement).contentDocument } catch { /* 跨域 */ }
+    if (!doc) return { el: null, insideFrame: true }
+    const inner = (doc.activeElement as HTMLElement | null) ?? null
+    if (!inner || inner === doc.body || inner === doc.documentElement) return { el: null, insideFrame: true }
+    el = inner
+  }
+  return { el, insideFrame }
+}
+
+/**
  * 解析本次语音的落点（录音开始时调用一次并锁定：录音中焦点再跑掉也不影响结果落点）：
  *   1. 焦点在 monaco 里 → 代码编辑器分支；
  *   2. 焦点本身是可输入元素 → 直接用它；
@@ -146,7 +172,7 @@ function firstEditableIn(root: Element): HTMLElement | null {
  */
 export function resolveVoiceTarget(zh: boolean): VoiceTarget | null {
   if (typeof document === 'undefined') return null
-  const active = (document.activeElement as HTMLElement | null) ?? null
+  const { el: active, insideFrame } = resolveDeepActiveElement()
   const activeDesc = readEditableDescriptor(active)
   // 1. 焦点本身是可输入元素（含 monaco 编辑器里的查找框等真实输入框）→ 直接用它
   if (active && activeDesc && isVoiceEditable(activeDesc)) {
@@ -167,6 +193,8 @@ export function resolveVoiceTarget(zh: boolean): VoiceTarget | null {
     const inner = firstEditableIn(composer)
     if (inner) return { kind: 'dom', el: inner, label: describeTarget(inner, zh) }
   }
+  // 焦点在 iframe 里（例如 Draw.io 画布 / 临时弹出层）但没有落到可输入元素：不能退回外层旧输入框。
+  if (insideFrame) return null
   // 5. 焦点在按钮 / 空白处 → 退回「最近一次可输入元素」（仍然挂在文档里时）
   if (lastEditable && lastEditable.isConnected) {
     const lastDesc = readEditableDescriptor(lastEditable)
@@ -184,7 +212,8 @@ function charBeforeCaret(el: HTMLElement): string {
     const pos = node.selectionStart
     return pos > 0 ? String(node.value ?? '')[pos - 1] ?? '' : ''
   }
-  const sel = window.getSelection()
+  let sel: Selection | null = null
+  try { sel = el.ownerDocument?.getSelection?.() || el.ownerDocument?.defaultView?.getSelection?.() || null } catch { /* ignore */ }
   const anchor = sel?.anchorNode
   if (anchor && anchor.nodeType === Node.TEXT_NODE) {
     const text = anchor.textContent ?? ''
@@ -197,26 +226,31 @@ function charBeforeCaret(el: HTMLElement): string {
 /** 内容可编辑区：先试 execCommand（保留撤销栈），失败再用 Range 兜底 */
 function insertIntoContentEditable(el: HTMLElement, text: string): boolean {
   el.focus({ preventScroll: true } as FocusOptions)
+  const doc = el.ownerDocument
+  const win = doc?.defaultView as (Window & typeof globalThis) | null
   const before = el.textContent ?? ''
   try {
-    if (document.execCommand('insertText', false, text)) {
+    if (doc?.execCommand?.('insertText', false, text)) {
       if ((el.textContent ?? '') !== before) return true
     }
   } catch { /* 兜底路径见下 */ }
-  const sel = window.getSelection()
+  let sel: Selection | null = null
+  try { sel = doc?.getSelection?.() || win?.getSelection?.() || null } catch { /* ignore */ }
   if (!sel || sel.rangeCount === 0) return false
   const range = sel.getRangeAt(0)
   range.deleteContents()
-  const node = document.createTextNode(text)
+  const node = doc.createTextNode(text)
   range.insertNode(node)
   range.setStartAfter(node)
   range.collapse(true)
   sel.removeAllRanges()
   sel.addRange(range)
   try {
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }))
+    const InputEventCtor = (win?.InputEvent || InputEvent) as typeof InputEvent
+    el.dispatchEvent(new InputEventCtor('input', { bubbles: true, inputType: 'insertText', data: text }))
   } catch {
-    el.dispatchEvent(new Event('input', { bubbles: true }))
+    const EventCtor = (win?.Event || Event) as typeof Event
+    el.dispatchEvent(new EventCtor('input', { bubbles: true }))
   }
   return true
 }
@@ -224,9 +258,11 @@ function insertIntoContentEditable(el: HTMLElement, text: string): boolean {
 /** input / textarea：先试 execCommand（Chromium 下可撤销且会派发 input，v-model 与各组件都能收到） */
 function insertIntoField(el: HTMLInputElement | HTMLTextAreaElement, text: string): boolean {
   el.focus({ preventScroll: true } as FocusOptions)
+  const doc = el.ownerDocument
+  const win = doc?.defaultView as (Window & typeof globalThis) | null
   const before = String(el.value ?? '')
   try {
-    if (document.execCommand('insertText', false, text)) {
+    if (doc?.execCommand?.('insertText', false, text)) {
       // execCommand 对 number / date 等类型会「成功但不写入」：用值是否变化来判定
       if (String(el.value ?? '') !== before) return true
     }
@@ -239,7 +275,8 @@ function insertIntoField(el: HTMLInputElement | HTMLTextAreaElement, text: strin
     el.value = before.slice(0, start) + text + before.slice(end)
     try { el.setSelectionRange(start + text.length, start + text.length) } catch { /* 部分类型不支持选区 */ }
   }
-  el.dispatchEvent(new Event('input', { bubbles: true }))
+  const EventCtor = (win?.Event || Event) as typeof Event
+  el.dispatchEvent(new EventCtor('input', { bubbles: true }))
   // 值真的变了才算写入成功：number / date 这类输入框会「接受事件但拒绝文字」，
   // 那种情况返回 false，由控制器兜底复制到剪贴板，而不是假装已输入
   return String(el.value ?? '') !== before

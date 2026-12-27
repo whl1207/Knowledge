@@ -190,6 +190,10 @@ export function projectKbInfo(msg: any, v: any, processed: Set<string>): void {
       const kbPath = Array.isArray(val?.kbPaths) ? val.kbPaths[0] : val?.kbPath
       if (!blocks.length) continue
       const relevant = blocks.map((b: any) => ({
+        blockId: String(b?.blockId || b?.id || ''),
+        filePath: String(b?.filePath || ''),
+        blockHash: String(b?.blockHash || ''),
+        kbPath: String(b?.kbPath || kbPath || ''),
         label: b?.label || b?.filePath || '',
         content: b?.content || '',
         similarity: typeof b?.similarity === 'number' ? b.similarity : 0,

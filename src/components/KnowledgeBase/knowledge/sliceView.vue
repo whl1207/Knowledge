@@ -206,6 +206,7 @@ const showMoreFooter = computed(() => {
         </option>
       </select>
       <select v-model="model.sliceStrategy" class="kt-select" style="width:88px;" title="切片策略">
+        <option value="结构">{{ store.locales=='zh'?'结构':'structure' }}</option>
         <option value="语义">{{ store.locales=='zh'?'语义':'semantic' }}</option>
         <option value="智能">{{ store.locales=='zh'?'智能':'smart' }}</option>
         <option value="标识符">{{ store.locales=='zh'?'标识符':'identifier' }}</option>

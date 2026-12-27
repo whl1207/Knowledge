@@ -114,6 +114,14 @@
         </div>
       </div>
     
+      <!-- 知识关系的证据图例：虚线/颜色之外同时由 tooltip 给出文字状态 -->
+      <div v-if="visibleEdges.some((e: any) => e.trustStatus)" class="ov-evidence-legend">
+        <span><i class="ov-line verified"></i>{{ store.locales == 'zh' ? '已核对' : 'Verified' }}</span>
+        <span><i class="ov-line unverified"></i>{{ store.locales == 'zh' ? '未核对' : 'Unverified' }}</span>
+        <span><i class="ov-line disputed"></i>{{ store.locales == 'zh' ? '有争议' : 'Disputed' }}</span>
+        <span><i class="ov-line review"></i>{{ store.locales == 'zh' ? '需复核/无依据' : 'Needs review' }}</span>
+      </div>
+
       <!-- 空状态 -->
       <div class="graph-empty" v-if="allNodes.length === 0">
         <i class="fa fa-sitemap empty-icon"></i>
@@ -160,6 +168,8 @@
             <div class="node-prop"><span class="np-k">{{ store.locales == 'zh' ? '层级' : 'Layer' }}</span><span class="np-v">{{ selectedNode.layer || '—' }}</span></div>
             <div class="node-prop"><span class="np-k">{{ store.locales == 'zh' ? '关联切片' : 'Blocks' }}</span><span class="np-v">{{ associatedBlocks.length }}</span></div>
             <div class="node-prop"><span class="np-k">{{ store.locales == 'zh' ? '关联节点' : 'Nodes' }}</span><span class="np-v">{{ relatedNodes.length }}</span></div>
+            <div class="node-prop" v-if="selectedNodeTrust"><span class="np-k">{{ store.locales == 'zh' ? '核对状态' : 'Verification' }}</span><span class="np-v">{{ kbTrustLabel(selectedNodeTrust.status, store.locales == 'zh') }}</span></div>
+            <div class="node-prop" v-if="selectedNodeTrust"><span class="np-k">{{ store.locales == 'zh' ? '有效依据' : 'Valid evidence' }}</span><span class="np-v">{{ selectedNodeTrust.validCount }}/{{ selectedNodeTrust.evidenceCount }}</span></div>
             <div class="node-prop node-prop-wide"><span class="np-k">ID</span><span class="np-v np-mono">{{ selectedNode.id }}</span></div>
           </div>
 
@@ -189,6 +199,14 @@
                 </div>
                 <div class="relation-type">{{ getRelationDisplayName(rel.edgeType) }}</div>
                 <div class="relation-desc" v-if="rel.description">{{ rel.description }}</div>
+                <div v-if="rel.isKnowledge" class="relation-trust" :class="'rel-st-' + (rel.trustStatus || 'unverified')">
+                  <span><i class="fa fa-check-square-o"></i> {{ kbTrustLabel(rel.trustStatus || 'unverified', store.locales == 'zh') }}</span>
+                  <span><i class="fa fa-quote-left"></i> {{ rel.evidenceCount || 0 }}</span>
+                </div>
+                <div v-if="rel.isKnowledge && rel.evidence && rel.evidence.length" class="relation-evidence">
+                  “{{ rel.evidence[0].quote }}”<span v-if="rel.evidence.length > 1"> … +{{ rel.evidence.length - 1 }}</span>
+                </div>
+                <div v-else-if="rel.isKnowledge" class="relation-evidence relation-evidence-none">{{ store.locales == 'zh' ? '没有原文证据可核对' : 'No source excerpt to verify' }}</div>
               </div>
             </div>
           </details>
@@ -276,6 +294,8 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import * as d3 from 'd3'
 import {usestore} from '@/store'
 import block_md from '@/components/block_md.vue'
+import { checkKbEvidenceRef, kbEvidenceHealthLabel, kbTrustLabel, kbTrustStatus, knowledgeMetaOf } from '@/shared/kbEvidence'
+import type { KbEvidenceRef, KbEvidenceHealth, KbTrustStatus } from '@/shared/kbEvidence'
 const store=usestore()
 // ==================== 类型定义 ====================
 interface OntologyNode {
@@ -297,6 +317,13 @@ interface OntologyNode {
   y?: number
   fx?: number | null
   fy?: number | null
+  origin?: string
+  verification?: string
+  evidence?: KbEvidenceRef[]
+  entityType?: string
+  entityTypeCandidate?: string
+  entityTypeResolution?: string
+  facts?: Array<{ key: string; value: string }>
 }
 
 interface OntologyEdge {
@@ -307,6 +334,12 @@ interface OntologyEdge {
   layer: string
   description?: string
   metaKey?: string
+  origin?: string
+  verification?: string
+  evidence?: KbEvidenceRef[]
+  evidenceHealth?: KbEvidenceHealth
+  trustStatus?: KbTrustStatus
+  evidenceCount?: number
 }
 
 interface BlockInfo {
@@ -615,7 +648,10 @@ const getMetaKeyCount = (key: string) => {
 // 获取节点显示类型名称
 const getNodeDisplayType = (node: any) => {
   if (!node) return ''
-  if (node.type === 'entity') return '实体'
+  if (node.type === 'entity') {
+    const base = node.entityType || '实体'
+    return node.entityTypeCandidate ? `${base} · 候选：${node.entityTypeCandidate}` : base
+  }
   if (node.type === 'slice') return '切片'
   if (node.type === 'file') return '文件'
   if (node.type === 'meta') return '元信息'
@@ -1191,10 +1227,14 @@ const associatedBlocks = computed(() => {
 
 const relatedNodes = computed(() => {
   if (!selectedNode.value) return []
-  const relations: { targetId: string; targetName: string; targetType: string; targetLayer: string; edgeType: string; description?: string }[] = []
+  const relations: {
+    targetId: string; targetName: string; targetType: string; targetLayer: string; edgeType: string; description?: string
+    isKnowledge?: boolean; trustStatus?: KbTrustStatus; evidenceCount?: number; evidence?: KbEvidenceRef[]
+  }[] = []
   for (const edge of visibleEdges.value) {
     const sourceId = typeof edge.source === 'object' ? edge.source.id : edge.source
     const targetId = typeof edge.target === 'object' ? edge.target.id : edge.target
+    const edgeTrust = edge.trustStatus ? { isKnowledge: true, trustStatus: edge.trustStatus, evidenceCount: edge.evidenceCount || 0, evidence: edge.evidence || [] } : {}
     if (sourceId === selectedNode.value.id) {
       const targetNode = visibleNodes.value.find(n => n.id === targetId)
       if (targetNode && targetNode.id !== selectedNode.value.id) {
@@ -1204,7 +1244,8 @@ const relatedNodes = computed(() => {
           targetType: targetNode.type,
           targetLayer: targetNode.layer,
           edgeType: edge.type,
-          description: edge.description
+          description: edge.description,
+          ...edgeTrust,
         })
       }
     }
@@ -1217,12 +1258,19 @@ const relatedNodes = computed(() => {
           targetType: sourceNode.type,
           targetLayer: sourceNode.layer,
           edgeType: edge.type,
-          description: edge.description
+          description: edge.description,
+          ...edgeTrust,
         })
       }
     }
   }
   return relations
+})
+
+const selectedNodeTrust = computed(() => {
+  const n: any = selectedNode.value
+  if (!n || n.type !== 'entity') return null
+  return kbTrustStatus(n, props.blocks || [])
 })
 
 // ==================== 辅助函数 ====================
@@ -1628,7 +1676,12 @@ const renderGraph = () => {
       type: edge.type,
       layer: edge.layer,
       description: edge.description,
-      metaKey: edge.metaKey
+      metaKey: edge.metaKey,
+      isKnowledge: !!edge.trustStatus,
+      trustStatus: edge.trustStatus,
+      evidenceHealth: edge.evidenceHealth,
+      evidenceCount: edge.evidenceCount || 0,
+      evidence: edge.evidence || []
     }))
   
   const connectionMap = new Map<string, Set<string>>()
@@ -1655,6 +1708,13 @@ const renderGraph = () => {
     .enter()
     .append('line')
     .attr('stroke', (d: any) => {
+      if (d.isKnowledge) {
+        if (d.trustStatus === 'verified') return '#4CAF50'
+        if (d.trustStatus === 'disputed') return '#F44336'
+        if (d.trustStatus === 'needs-review') return '#FF9800'
+        if (d.trustStatus === 'no-evidence' || d.trustStatus === 'legacy') return '#9E9E9E'
+        return '#2196F3'
+      }
       if (d.type === 'associated_with') return '#FF5722'
       if (d.type === 'belongs_to') return '#795548'
       if (d.type === 'has_meta') return '#00BCD4'
@@ -1664,6 +1724,7 @@ const renderGraph = () => {
       return colors[d.layer] || '#999'
     })
     .attr('stroke-width', (d: any) => {
+      if (d.isKnowledge) return d.trustStatus === 'disputed' ? 3 : d.trustStatus === 'verified' ? 2.5 : 1.8
       if (d.type === 'associated_with') return 1.5
       if (d.type === 'belongs_to') return 1
       if (d.type === 'has_meta') return 1
@@ -1672,6 +1733,12 @@ const renderGraph = () => {
       return 2
     })
     .attr('stroke-dasharray', (d: any) => {
+      if (d.isKnowledge) {
+        if (d.trustStatus === 'verified') return null
+        if (d.trustStatus === 'disputed') return '2,3'
+        if (d.trustStatus === 'needs-review') return '1,4'
+        return '6,4'
+      }
       if (d.type === 'associated_with') return '3,3'
       if (d.type === 'references') return '4,4'
       if (d.type === 'has_attribute') return '5,3'
@@ -1718,6 +1785,9 @@ const renderGraph = () => {
       const sourceName = d.source?.name || d.source?.id || '未知'
       const targetName = d.target?.name || d.target?.id || '未知'
       const edgeType = getRelationDisplayName(d.type || '关系')
+      const trustLine = d.isKnowledge
+        ? `\n${store.locales == 'zh' ? '核对状态' : 'Verification'}: ${kbTrustLabel(d.trustStatus || 'unverified', store.locales == 'zh')} · ${store.locales == 'zh' ? '依据' : 'Evidence'} ${d.evidenceCount || 0}${d.evidenceHealth ? ' · ' + kbEvidenceHealthLabel(d.evidenceHealth, store.locales == 'zh') : ''}`
+        : ''
       
       tooltipVisible.value = true
       tooltipNode.value = {
@@ -1725,7 +1795,7 @@ const renderGraph = () => {
         name: `${sourceName} → ${targetName}`,
         type: 'edge',
         layer: d.layer,
-        description: `关系类型: ${edgeType}${d.description ? '\n' + d.description : ''}`
+        description: `关系类型: ${edgeType}${d.description ? '\n' + d.description : ''}${trustLine}`
       } as OntologyNode
       tooltipStyle.value = { left: `${event.pageX + 10}px`, top: `${event.pageY - 20}px` }
       
@@ -3311,4 +3381,20 @@ onBeforeUnmount(() => {
 }
 /* 手动连线按钮 */
 .toolbar-btn.link.active { color: #E91E63; }
+/* P0：知识关系核对状态、依据摘录与图例 */
+.relation-trust { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; font-size: 9px; font-weight: 600; }
+.relation-trust.rel-st-verified { color: #4CAF50; }
+.relation-trust.rel-st-unverified { color: #2196F3; }
+.relation-trust.rel-st-disputed { color: #F44336; }
+.relation-trust.rel-st-needs-review { color: #FF9800; }
+.relation-trust.rel-st-no-evidence, .relation-trust.rel-st-legacy { color: #9E9E9E; }
+.relation-evidence { margin-top: 4px; padding: 4px 6px; border-left: 2px solid var(--borderColor); background: rgba(127, 127, 127, .06); border-radius: 3px; font-size: 9px; line-height: 1.45; color: var(--fontColor); white-space: pre-wrap; word-break: break-word; }
+.relation-evidence-none { color: #FF9800; }
+.ov-evidence-legend { position: absolute; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 5px 8px; border: 1px solid var(--borderColor); border-radius: 5px; background: var(--backgroundColor); font-size: 9px; color: var(--fontColor); opacity: .9; pointer-events: none; z-index: 3; }
+.ov-evidence-legend > span { display: inline-flex; align-items: center; gap: 4px; }
+.ov-line { display: inline-block; width: 21px; height: 0; border-top: 2px solid #2196F3; }
+.ov-line.verified { border-color: #4CAF50; }
+.ov-line.unverified { border-top-style: dashed; }
+.ov-line.disputed { border-color: #F44336; border-top-style: dotted; }
+.ov-line.review { border-color: #FF9800; border-top-style: dotted; }
 </style>

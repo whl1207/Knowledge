@@ -9,6 +9,8 @@ import { effectiveEmbedSpec } from '@/shared/kbAiClient'
 import { computeBlockQuestionVectors } from '@/shared/kbQuestions'
 import type { KbQuestion } from '@/shared/kbQuestions'
 import { getPlatform } from '@/platform'
+import { kbBlockVersion } from '@/shared/kbEvidence'
+import { filterKbEntitiesForRetrieval, isKbRelationAllowed, normalizeKnowledgeSchema } from '@/shared/kbSchema'
 
 // ==================== 类型定义 ====================
 
@@ -113,6 +115,10 @@ export interface RetrievalOptions {
 }
 
 export interface RelevantBlock {
+  /** 原切片稳定 id（回答后可据此回到 .kb 中对应切片） */
+  id?: string
+  filePath?: string
+  blockHash?: string
   label: string
   content: string
   similarity: number
@@ -558,6 +564,9 @@ export async function retrieveKnowledge(
       const top = scoredBlocks.slice(0, config.topK)
       context = buildContext(query, top)
       relevantBlocks = top.map(block => ({
+        id: String((block as any).id || ''),
+        filePath: String((block as any).filePath || ''),
+        blockHash: kbBlockVersion(block),
         label: block.label,
         content: block.A,
         similarity: block.similarity,
@@ -604,6 +613,9 @@ export async function retrieveKnowledge(
           const top = sr.sortedBlocks.slice(0, config.topK)
           context = buildContext(query, top)
           relevantBlocks = top.map((b: any) => ({
+            id: String(b.id || b.blockId || ''),
+            filePath: String(b.filePath || ''),
+            blockHash: kbBlockVersion(b),
             label: b.label,
             content: b.A,
             similarity: sr.scores.get(b.id) || 0
@@ -796,13 +808,21 @@ function buildRetrievalContextFromKb(params: {
 }): RetrievalContext {
   const { query, blocks, questions, kbConfig, ontology, communityReports, communityResult, fileIndex, spec, embedSpec, embedModel, config } = params
 
-  const entities = (ontology?.entities || []).map(e => ({
+  // 类型检索开关：只影响实体链接 / 图谱 / 社区等本体增强通道，原文切片语义检索不受影响。
+  const retrievalSchema = kbConfig?.knowledgeSchema ? normalizeKnowledgeSchema(kbConfig.knowledgeSchema) : null
+  const ontologyEntities = filterKbEntitiesForRetrieval(ontology?.entities || [], retrievalSchema)
+  const entities = ontologyEntities.map(e => ({
     id: e.id || e.name,
     name: e.name,
     type: e.nodeType || e.type,
     description: e.description || '',
   }))
-  const relations = (ontology?.relations || []).map(r => ({
+  const entityIds = new Set(entities.map(e => String(e.id)))
+  const rawTypeById = new Map(ontologyEntities.map((e: any) => [String(e.id || e.name), String(e.type || '')]))
+  const relations = (ontology?.relations || []).filter(r => !retrievalSchema || (
+    entityIds.has(String(r.source)) && entityIds.has(String(r.target))
+    && isKbRelationAllowed(retrievalSchema, String(r.type || 'related_to'), rawTypeById.get(String(r.source)) || '', rawTypeById.get(String(r.target)) || '')
+  )).map(r => ({
     source: r.source,
     target: r.target,
     type: r.type || 'related_to',
@@ -810,8 +830,10 @@ function buildRetrievalContextFromKb(params: {
 
   // 实体 → 关联切片索引（优先 .kb 存储的索引，缺失时按实体名在切片文本中匹配）
   const entityToBlocksIndex = new Map<string, Set<string>>()
+  const enabledEntityNames = new Set(entities.map(e => String(e.name || '').toLowerCase()))
   if (ontology?.entityToBlocksIndex) {
     for (const item of ontology.entityToBlocksIndex) {
+      if (retrievalSchema && !enabledEntityNames.has(String(item.entityName || '').toLowerCase())) continue
       entityToBlocksIndex.set(item.entityName.toLowerCase(), new Set(item.blockIds || []))
     }
   }
@@ -833,7 +855,10 @@ function buildRetrievalContextFromKb(params: {
   let assignments: Map<string, number> | undefined
   if (communityResult?.assignments) {
     assignments = new Map<string, number>()
-    for (const a of communityResult.assignments) assignments.set(a.nodeId, a.comId)
+    for (const a of communityResult.assignments) {
+      if (retrievalSchema && !entityIds.has(String(a.nodeId))) continue
+      assignments.set(a.nodeId, a.comId)
+    }
   }
   let communities: Map<number, string[]> | undefined
   if (communityResult?.communities) {
@@ -844,12 +869,18 @@ function buildRetrievalContextFromKb(params: {
       for (const c of raw) {
         const cid = Number(c?.id)
         const ids = c?.ids || c?.members || []
-        if (!Number.isNaN(cid) && Array.isArray(ids)) communities.set(cid, ids)
+        if (!Number.isNaN(cid) && Array.isArray(ids)) {
+          const kept = retrievalSchema ? ids.filter((id: any) => entityIds.has(String(id))) : ids
+          if (kept.length) communities.set(cid, kept)
+        }
       }
     } else if (typeof raw === 'object') {
       for (const [k, v] of Object.entries(raw)) {
         const cid = Number(k)
-        if (!Number.isNaN(cid) && Array.isArray(v)) communities.set(cid, v as string[])
+        if (!Number.isNaN(cid) && Array.isArray(v)) {
+          const kept = retrievalSchema ? (v as any[]).filter((id: any) => entityIds.has(String(id))) : (v as any[])
+          if (kept.length) communities.set(cid, kept as string[])
+        }
       }
     }
   }
@@ -862,7 +893,9 @@ function buildRetrievalContextFromKb(params: {
     entities,
     relations,
     entityToBlocksIndex,
-    communityReports,
+    communityReports: retrievalSchema && communities
+      ? (communityReports || []).filter((r: any) => communities!.has(Number(r?.communityId)))
+      : communityReports,
     communityResult: (assignments || communities)
       ? { assignments, communities, count: communityResult?.count }
       : undefined,

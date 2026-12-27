@@ -15,6 +15,7 @@ import questionView from '@/components/KnowledgeBase/knowledge/questionView.vue'
 import sliceView from '@/components/KnowledgeBase/knowledge/sliceView.vue'
 import fileView from '@/components/KnowledgeBase/knowledge/fileView.vue'
 import cardView from '@/components/KnowledgeBase/knowledge/cardView.vue'
+import reviewView from '@/components/KnowledgeBase/knowledge/reviewView.vue'
 import ModuleNav from '@/components/KnowledgeBase/shell/ModuleNav.vue'
 import SectionListPage from '@/components/KnowledgeBase/shell/SectionListPage.vue'
 import KbGraphPreview from '@/components/KnowledgeBase/shell/KbGraphPreview.vue'
@@ -65,6 +66,59 @@ import { closeVectorDbHandle, kbdbPathOf, getVectorDbInfo, buildVectorChunks, up
 import { cosineSimilarity, ensureSideVectorsForStrategy, makeVectorDbSliceScorer } from '@/shared/kbRetrieval'
 import { matchSliceKeyword } from '@/shared/kbSliceSearch'
 import { kbTestSnapshot } from '@/store/kbTestSnapshot'
+import {
+  appendKnowledgeHistory,
+  buildKbEvidenceRefs,
+  buildKbEvidenceRefsFromBlocks,
+  canVerifyKbItem,
+  kbEvidenceHealth,
+  kbTrustLabel,
+  kbTrustStatus,
+  knowledgeMetaOf,
+  newKnowledgeMeta,
+} from '@/shared/kbEvidence'
+import type { KbEvidenceRef, KbEvidenceVerification, KbKnowledgeOrigin, KbKnowledgeMeta, KbReviewEvent } from '@/shared/kbEvidence'
+import {
+  canonicalizeKbRelationType,
+  createDefaultKnowledgeSchema,
+  DEFAULT_KB_RELATION_TYPES_TEXT,
+  createKnowledgeSchemaFromLegacy,
+  formatKnowledgeSchemaForPrompt,
+  isKbRelationAllowed,
+  normalizeKbEntityFacts,
+  normalizeKnowledgeSchema,
+  normalizeKbRelationCode,
+  parseKbRelationCodes,
+  resolveKbEntityType,
+  withKbCandidatesFromEntities,
+} from '@/shared/kbSchema'
+import type { KbEntityFact, KbKnowledgeSchema } from '@/shared/kbSchema'
+import {
+  appendKbFileHistory,
+  classifyKbFileRole,
+  computeKbFileHealth,
+  dismissConversionChange,
+  makeKbHistoryEvent,
+  kbBytesHash,
+  kbFileBaseName,
+  kbFileExtension,
+  kbFileKey,
+  kbFileStem,
+  kbPathInsideRoot,
+  kbTextHash,
+  replaceKbPathStringsDeep,
+  rewriteKbMarkdownLinks,
+  textDiffStats,
+} from '@/shared/kbFileManager'
+import type { KbFileHealthState, KbFileHistoryEvent, KbFileHistoryType, KbFileJob, KbFileRecord, KbFileRegistry, KbFileRole, KbPathMapping } from '@/shared/kbFileManager'
+import {
+  groupSemanticCandidates,
+  mergeSemanticChunks,
+  prepareSemanticCandidates,
+  splitLongSemanticBlock,
+  splitStructuredMarkdown,
+} from '@/shared/kbSemanticSlice'
+import { acquireFileWatchFor, onFileSystemChanged, releaseFileWatchFor } from '@/lib/knowFile/fileWatch'
 
 const ontologyData = ref<{
   nodes: any[],
@@ -464,9 +518,10 @@ const navGroups = computed<NavGroup[]>(() => {
         {
             label: t('知识', 'Knowledge'),
             items: [
-                { key: 'question', label: t('问题', 'Questions'), icon: 'fa-question-circle-o', count: navQuestionCount.value },
-                { key: 'card', label: t('卡片', 'Cards'), icon: 'fa-cubes', count: globalEntities.value.size },
+                { key: 'card', label: t('百科', 'Encyclopedia'), icon: 'fa-cubes', count: globalEntities.value.size },
                 { key: 'ontology', label: t('图谱', 'Graph'), icon: 'fa-eercast', count: globalEntities.value.size },
+                { key: 'question', label: t('题库', 'Question bank'), icon: 'fa-question-circle-o', count: navQuestionCount.value },
+                { key: 'review', label: t('核对', 'Review'), icon: 'fa-check-square-o', count: pendingReviewCount.value },
             ],
         },
         {
@@ -972,6 +1027,8 @@ const curLlmCfg = kbAi.getProviderConfig(store.AIconfig?.llm, curLlmType) || {}
 
 // 嵌入模型是否被「知识库显式锁定」：true = 处理配置中用户自选 或 .kb 自带；false = 跟随设置页默认嵌入模型
 const embedPinned = ref(false)
+/** 旧版自由文本实体类型提示词的默认值；旧 .kb 没有 knowledgeSchema 时据此迁移。 */
+const LEGACY_ENTITY_TYPES_SEED = '概念、对象、事物、主体、人物、组织、地点、事件、时间、角色、系统、过程、方法、工具、材料、属性、状态、规则、策略'
 
 let model = ref({
     // 兼容旧字段（仅 Ollama 旧版地址，已不使用；连接配置取自 store.AIconfig.llm[type]）
@@ -1044,12 +1101,13 @@ let model = ref({
     // 实体链接（本体增强/多跳）是否允许 LLM 兜底匹配。默认 true（质量优先）；
     // 关闭后本体增强全程只用嵌入模型，避免每轮查询都因对话兜底调用而反复换载模型（批量评测提速明显）。
     entityLinkLlm: true,
-    // 本体推理描述词 - 实体类型
-    ontologyEntityTypes: '概念、对象、事物、主体、人物、组织、地点、事件、时间、地点、角色、系统、过程、方法、工具、材料、属性、状态、规则、策略',
+    // 旧版实体类型提示词（兼容读取）与升级后的可管理类型 Schema
+    ontologyEntityTypes: LEGACY_ENTITY_TYPES_SEED,
+    knowledgeSchema: createDefaultKnowledgeSchema(),
     // 卡片描述推理提示词模板（默认自带模板，留空则使用代码内置默认），占位符: {{entityName}} {{entityTypes}} {{content}} {{language}}
     entityDescriptionPrompt: '你是一个知识图谱专家。请根据提供的文本内容，为实体"{{entityName}}"生成一个准确、完整的描述。\n\n实体类型参考：{{entityTypes}}\n\n要求：\n1. 描述应完全基于提供的文本，不要添加外部知识\n2. 概括该实体的核心特征、定义、职能或作用\n3. 如果文本中有多个方面的信息，应综合概括\n4. 描述应简洁明了，控制在200字以内\n5. 不要用引号包裹整个描述\n6. 只返回描述文本，不要有任何其他内容\n\n文本内容：\n{{content}}',
     // 本体推理描述词 - 关系类型
-    ontologyRelationTypes: '- **is_a**：继承关系。例如："医疗保险" is_a "保险合同"\n- **part_of**：组成关系。例如："保险条款" part_of "保险合同"\n- **depends_on**：依赖关系。例如："理赔" depends_on "保险合同"\n- **related_to**：一般关联关系\n- **contains**：包含关系\n- **causes**：因果关系。例如："火灾" causes "烟雾"\n- **uses**：使用关系。例如："系统" uses "算法"\n- **located_in**：位置关系。例如："仓库" located_in "城市"\n- **produce**：产出关系。例如："工厂" produce "产品"\n- **influences**：影响关系。例如："政策" influences "经济"',
+    ontologyRelationTypes: DEFAULT_KB_RELATION_TYPES_TEXT,
 })
 
 // ==================== 统一模型来源客户端（多 provider 支持） ====================
@@ -1186,8 +1244,11 @@ function getSliceStrategyDesc(strategy: string): string {
     if (strategy === '智能') {
         return `按一级标题（章节/第X条/一、/1./【】等）切分；未识别到标题时自动回退到标识符策略，同样应用大小上限与重叠。`
     }
+    if (strategy === '结构') {
+        return `按 Markdown 标题、公式与表格/代码原子块打包到单切片上限（${maxChars} 字符），公式不单独成片；不调用嵌入模型，段落标题会跟随后续内容。`
+    }
     if (strategy === '语义') {
-        return `先将内容按段落拆分并向量化，计算相邻段落余弦相似度，在相似度低于阈值（${threshold}）的主题边界处切分；更适合无标题的连续性文档，无法切分时自动回退到标识符策略。`
+        return `先按结构块准备内容（标题向后绑定、公式跟随说明文字），再向量化并按相邻余弦相似度（阈值 ${threshold}）切主题边界；过短片段会合并到相邻内容，避免公式和短段落碎片化。`
     }
     return ''
 }
@@ -1418,7 +1479,11 @@ const addEntityManually = async () => {
             layer: 'data',
             description: '',
             associatedBlocks: matchedBlockIds,
-            associatedFiles: matchedFilePaths
+            associatedFiles: matchedFilePaths,
+            ...newKnowledgeMeta('human', {
+                descriptionAuthor: 'llm',
+                history: [{ at: Date.now(), actor: 'user', action: 'created-manually', note: `按名称匹配到 ${matchedBlockIds.length} 个切片` }],
+            }),
         }
         
         // 添加到全局实体
@@ -1473,11 +1538,47 @@ const addEntityManually = async () => {
 
 // 编辑实体描述
 const isEditingDescription = ref(false)
-const saveDescriptionToGlobal = () => {
+const descriptionEditOriginal = ref('')
+const toggleDescriptionEditing = (on: boolean) => {
+    const selected = selectedEntityForCards.value
+    if (on) {
+        descriptionEditOriginal.value = selected?.description || ''
+        isEditingDescription.value = true
+    } else {
+        // 卡片直接 v-model 到实体对象；退出编辑但未保存时恢复原值，避免“取消”实际改了内容。
+        if (selected && descriptionEditOriginal.value !== selected.description) selected.description = descriptionEditOriginal.value
+        isEditingDescription.value = false
+    }
+}
+const saveDescriptionToGlobal = (editedText?: string) => {
     if (!selectedEntityForCards.value) return
     const key = selectedEntityForCards.value.name.toLowerCase()
     const existing = globalEntities.value.get(key)
     if (existing) {
+        const previousDescription = isEditingDescription.value ? descriptionEditOriginal.value : (existing.description || '')
+        const nextDescription = typeof editedText === 'string' ? editedText : String(selectedEntityForCards.value.description || '')
+        Object.assign(existing, knowledgeMetaOf(existing))
+        if (previousDescription !== nextDescription) {
+            const previousVerification = existing.verification
+            const hadEvidence = (existing.evidence || []).length
+            existing.description = nextDescription
+            existing.descriptionAuthor = 'human'
+            existing.origin = 'human'
+            existing.verification = 'unverified'
+            // 旧证据只支撑旧描述；人工改写后清空，避免把不匹配的来源继续算在人工内容头上。
+            existing.evidence = []
+            existing.updatedAt = Date.now()
+            delete existing.reviewedAt
+            delete existing.reviewNote
+            appendKnowledgeHistory(existing, {
+                actor: 'user', action: 'description-edited', from: previousVerification, to: 'unverified',
+                note: hadEvidence ? `人工编辑描述；清除 ${hadEvidence} 条旧描述证据，需重新补查` : '人工编辑描述',
+            })
+            isEditingDescription.value = false
+            selectedEntityForCards.value = existing
+            descriptionEditOriginal.value = nextDescription
+            kb_state.value = store.locales === 'zh' ? '描述已保存为人工编辑，旧核对状态已重置' : 'Description saved as human-edited; prior verification was reset'
+        }
         existing.description = selectedEntityForCards.value.description
         globalEntities.value.set(key, existing)
         updateEntityCards()
@@ -2128,11 +2229,15 @@ const saveBuildProgress = () => {
             id: entity.id,
             name: entity.name,
             type: entity.type,
+            ...((entity as any).typeCandidate ? { typeCandidate: (entity as any).typeCandidate } : {}),
+            ...((entity as any).typeResolution ? { typeResolution: (entity as any).typeResolution } : {}),
+            ...(Array.isArray(entity.facts) && entity.facts.length ? { facts: entity.facts } : {}),
             nodeType: entity.nodeType,
             layer: entity.layer,
             description: entity.description,
             associatedBlocks: entity.associatedBlocks,
-            associatedFiles: entity.associatedFiles
+            associatedFiles: entity.associatedFiles,
+            ...knowledgeMetaOf(entity),
         })),
         relations: Array.from(globalRelations.value.entries()).map(([key, relation]) => ({
             key: key,
@@ -2142,7 +2247,9 @@ const saveBuildProgress = () => {
             type: relation.type,
             layer: relation.layer,
             description: relation.description,
-            sourceBlocks: relation.sourceBlocks
+            sourceBlocks: relation.sourceBlocks,
+            strength: relation.strength,
+            ...knowledgeMetaOf(relation),
         })),
         entityToBlocksIndex: Array.from(entityToBlocksIndex.value.entries()).map(([entityName, blockIds]) => ({
             entityName: entityName,
@@ -2731,6 +2838,10 @@ const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: strin
                         block = splitByHeadings(contentWithoutYaml);
                         strategyLabel = '智能'
                         kb_state.value = `文件 ${files.value[i].label} 使用智能策略，识别到 ${block.length} 个一级标题段落`;
+                    } else if (model.value.sliceStrategy === '结构') {
+                        block = splitStructuredMarkdown(contentWithoutYaml, model.value.sliceMaxChars);
+                        strategyLabel = '结构'
+                        kb_state.value = `文件 ${files.value[i].label} 使用结构策略，按标题与原子块打包为 ${block.length} 个片段`;
                     } else if (model.value.sliceStrategy === '语义') {
                         try {
                             block = await semanticSplitText(
@@ -2937,7 +3048,7 @@ const prepStatusItems = computed(() => {
         text: zh ? `问题 ${questionTotal}` : `Questions ${questionTotal}`,
         title: questionTotal > 0
             ? (zh ? `问题库：${questionTotal} 个问题（推理 ${reasonedTotal}，手动/导入 ${questionTotal - reasonedTotal}）` : `Question bank: ${questionTotal} (reasoned ${reasonedTotal}, manual/imported ${questionTotal - reasonedTotal})`)
-            : (zh ? '问题库：尚未提取问题（可在「问题」页提取）' : 'Question bank: no questions yet (extract in Questions tab)'),
+        : (zh ? '题库：尚未提取问题（可在「题库」页提取）' : 'Question bank: no questions yet (extract in Question bank tab)'),
     })
     // 独立性评审：进行中/结果状态（常驻显示，不随 kb_state 6s 自动清除）
     if (questionReviewStatus.value) {
@@ -2956,7 +3067,7 @@ const prepStatusItems = computed(() => {
             icon: 'fa-exclamation-triangle',
             status: 'error',
             text: zh ? `不合适 ${questionBadCount.value}` : `Bad ${questionBadCount.value}`,
-            title: zh ? `独立性评审：${questionBadCount.value} 个问题不适合独立作答（已在问题列表中标红；可在「问题」页清除评审标记）` : `Independence review: ${questionBadCount.value} unsuitable (marked red in the question list; clear marks in the Questions tab)`,
+        title: zh ? `独立性评审：${questionBadCount.value} 个问题不适合独立作答（已在问题列表中标红；可在「题库」页清除评审标记）` : `Independence review: ${questionBadCount.value} unsuitable (marked red in the question list; clear marks in the Question bank tab)`,
         })
     }
     // 本体（实体/关系）
@@ -3310,42 +3421,8 @@ function splitSentences(text: string): string[] {
 }
 
 function splitOversizedBlock(text: string, maxChars: number): string[] {
-    if (text.length <= maxChars) return [text]
-    const result: string[] = []
-    const paragraphs = text.split(/(?:\r?\n){2,}/)
-    let current = ''
-    for (const para of paragraphs) {
-        if ((current + '\n' + para).trim().length <= maxChars) {
-            current = current ? current + '\n' + para : para
-        } else {
-            if (current.trim()) result.push(current.trim())
-            current = ''
-            if (para.length > maxChars) {
-                const sentences = splitSentences(para)
-                let buf = ''
-                for (const sent of sentences) {
-                    if ((buf + sent).length <= maxChars) {
-                        buf += sent
-                    } else {
-                        if (buf.trim()) result.push(buf.trim())
-                        if (sent.length > maxChars) {
-                            for (let k = 0; k < sent.length; k += maxChars) {
-                                result.push(sent.slice(k, k + maxChars))
-                            }
-                            buf = ''
-                        } else {
-                            buf = sent
-                        }
-                    }
-                }
-                if (buf.trim()) result.push(buf.trim())
-            } else {
-                current = para
-            }
-        }
-    }
-    if (current.trim()) result.push(current.trim())
-    return result.filter(p => p.length > 0)
+    // 统一使用结构感知重切：保护公式/代码块，标题跟随正文，避免切片把公式单独切出
+    return splitLongSemanticBlock(text, maxChars)
 }
 
 function applyOverlapAndLimit(rawBlocks: string[], maxChars: number, overlapChars: number): { text: string; overlapText: string }[] {
@@ -3375,47 +3452,8 @@ async function semanticSplitText(
     maxChars: number,
     threshold: number,
 ): Promise<string[]> {
-    let candidates = content.split(/(?:\r?\n){2,}/).filter(p => p.trim().length > 0)
-    if (candidates.length === 0) return []
-
-    // 合并过短段落，避免碎片化嵌入
-    const merged: string[] = []
-    for (const c of candidates) {
-        if (merged.length > 0 && (merged[merged.length - 1].length < 80 || c.length < 40)) {
-            merged[merged.length - 1] += '\n' + c
-        } else {
-            merged.push(c)
-        }
-    }
-    candidates = merged
-
-    // 超长段按句再切
-    const finalCandidates: string[] = []
-    for (const m of candidates) {
-        if (m.length > maxChars * 1.5) {
-            const sentences = splitSentences(m)
-            let buf = ''
-            for (const s of sentences) {
-                if ((buf + s).length <= maxChars) {
-                    buf += s
-                } else {
-                    if (buf.trim()) finalCandidates.push(buf.trim())
-                    if (s.length > maxChars) {
-                        for (let k = 0; k < s.length; k += maxChars) {
-                            finalCandidates.push(s.slice(k, k + maxChars))
-                        }
-                        buf = ''
-                    } else {
-                        buf = s
-                    }
-                }
-            }
-            if (buf.trim()) finalCandidates.push(buf.trim())
-        } else {
-            finalCandidates.push(m)
-        }
-    }
-
+    // 候选准备：标题只向后绑定正文，避免短标题被并入上一个切片（纯逻辑见 kbSemanticSlice）。
+    const finalCandidates = prepareSemanticCandidates(content, maxChars)
     if (finalCandidates.length <= 1) return finalCandidates.filter(p => p.length > 0)
 
     // 嵌入候选段，计算相邻相似度找主题边界
@@ -3424,31 +3462,10 @@ async function semanticSplitText(
     for (let i = 0; i < vectors.length - 1; i++) {
         sims.push(cosineSimilarity(vectors[i], vectors[i + 1]))
     }
-
-    const boundaries = new Set<number>()
-    for (let i = 0; i < sims.length; i++) {
-        if (sims[i] < threshold) {
-            const left = i > 0 ? sims[i - 1] : Infinity
-            const right = i < sims.length - 1 ? sims[i + 1] : Infinity
-            if (sims[i] <= left && sims[i] <= right) {
-                boundaries.add(i + 1)
-            } else if (sims[i] < threshold * 0.95) {
-                boundaries.add(i + 1)
-            }
-        }
-    }
-
-    const result: string[] = []
-    let start = 0
-    const sorted = Array.from(boundaries).sort((a, b) => a - b)
-    for (const b of sorted) {
-        result.push(finalCandidates.slice(start, b).join('\n\n'))
-        start = b
-    }
-    if (start < finalCandidates.length) {
-        result.push(finalCandidates.slice(start).join('\n\n'))
-    }
-    return result.filter(p => p.trim().length > 0)
+    const grouped = groupSemanticCandidates(finalCandidates, sims, threshold)
+    // 粒度收敛：过短片段与相邻内容合并，避免公式/短段落被相似度切成碎片
+    const minChars = Math.min(maxChars, Math.max(80, Math.min(600, Math.floor(maxChars * 0.12))))
+    return mergeSemanticChunks(grouped, minChars, maxChars)
 }
 
 let previewContent = ref('') as any
@@ -3559,6 +3576,72 @@ const normalizeState = ref({
     convertingText: ''   // 转换进度文本
 })
 const normalizeTargets = ref<any[]>([])
+/** 文件管理：每个路径的来源/转换指纹、转换冲突与备份；随 .kb config.fileRegistry 保存。 */
+const fileRegistry = ref<KbFileRegistry>({})
+/** 本次会话的导入/转换处理队列（仅显示最近几十条，不持久化）。 */
+const fileJobs = ref<KbFileJob[]>([])
+let fileJobSeq = 0
+/** 正在等待确认的转换稿差异；不写盘，确认后才覆盖/保留。 */
+const conversionReview = ref<{
+  targetPath: string
+  sourcePath: string
+  oldContent: string
+  newContent: string
+  sourceHash: string
+  mode: 'conflict' | 'outdated' | 'initial'
+  stats: ReturnType<typeof textDiffStats>
+} | null>(null)
+/** 批量检查转换稿时，等待用户依次确认的差异预览队列。 */
+const pendingConversionReviews = ref<any[]>([])
+/** 知识库目录实时监听状态（供文件页显示）。 */
+const fileWatchState = reactive({
+    supported: hasCapability('fs.watch'),
+    active: false,
+    lastEventAt: 0,
+    lastEventFile: '',
+})
+const KB_FILE_WATCH_OWNER = 'knowledge-base'
+let disposeKbFileWatch: (() => void) | null = null
+let kbFileWatchAcquired = false
+let kbWatchRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let kbSelfWriteUntil = 0
+let kbImportInProgress = false
+let fileRenameInProgress = false
+
+function markKbSelfWrite(ms = 1500) {
+    kbSelfWriteUntil = Math.max(kbSelfWriteUntil, Date.now() + ms)
+}
+
+/** 向单个文件的历史时间线追加事件（最新在前，限长 80 条，随 .kb 保存）。 */
+function recordFileHistory(
+    path: string,
+    type: KbFileHistoryType,
+    message: string,
+    extra: Partial<Omit<KbFileHistoryEvent, 'id' | 'type' | 'message'>> = {},
+) {
+    const key = kbFileKey(path)
+    if (!key) return
+    const rec = fileRegistry.value[key] || {}
+    const event = makeKbHistoryEvent(type, message, extra)
+    fileRegistry.value = {
+        ...fileRegistry.value,
+        [key]: { ...rec, history: appendKbFileHistory(rec, event), updatedAt: Date.now() },
+    }
+}
+
+function enqueueConversionReview(rv: NonNullable<typeof conversionReview.value>) {
+    if (!conversionReview.value) conversionReview.value = rv
+    else pendingConversionReviews.value.push(rv)
+}
+
+function showNextConversionReview() {
+    conversionReview.value = pendingConversionReviews.value.shift() || null
+}
+
+function dismissConversionReview() {
+    conversionReview.value = null
+    showNextConversionReview()
+}
 
 // ---- 悬浮提示（跟随鼠标） ----
 const tooltipVisible = ref(false)
@@ -3645,50 +3728,104 @@ async function extractPdfText(filePath: string): Promise<string> {
     return text.trim()
 }
 
+function updateFileJob(id: string, patch: Partial<KbFileJob>) {
+    const idx = fileJobs.value.findIndex((j) => j.id === id)
+    if (idx >= 0) fileJobs.value[idx] = { ...fileJobs.value[idx], ...patch }
+}
+
+function startFileJob(kind: KbFileJob['kind'], name: string, sourcePath: string, targetPath = ''): KbFileJob {
+    const job: KbFileJob = {
+        id: `filejob-${Date.now().toString(36)}-${++fileJobSeq}`, kind, name, status: 'queued',
+        message: store.locales === 'zh' ? '排队中' : 'Queued', sourcePath, targetPath, at: Date.now(),
+    }
+    fileJobs.value.unshift(job)
+    if (fileJobs.value.length > 60) fileJobs.value.length = 60
+    return job
+}
+
+function patchFileRegistry(path: string, patch: Partial<KbFileRecord>) {
+    const key = kbFileKey(path)
+    if (!key) return
+    fileRegistry.value = {
+        ...fileRegistry.value,
+        [key]: { ...(fileRegistry.value[key] || {}), ...patch, updatedAt: Date.now() },
+    }
+}
+
+async function readFileBytesHash(path: string): Promise<string> {
+    try {
+        const bytes = await getPlatform().fs.readBinary(path)
+        return bytes ? kbBytesHash(bytes) : ''
+    } catch { return '' }
+}
+
+/** 把一个 PDF/Word 转成 Markdown 文本（只生成内容，不写盘）。 */
+async function renderConvertibleMarkdown(target: any): Promise<string> {
+    let markdown = ''
+    if (isPdfFile(target.extension)) {
+        markdown = await extractPdfText(target.path)
+    } else {
+        const result: any = await getPlatform().fs.readText(target.path)
+        markdown = (typeof result === 'object' && result !== null) ? (result.content || '') : (result ?? '')
+    }
+    if (typeof markdown !== 'string' || /^Error reading file/.test(markdown) || /^不支持的文件格式/.test(markdown)) {
+        throw new Error(markdown || 'unsupported file')
+    }
+    return markdown
+}
+
 // 转换缺失的 PDF/Word 文件为同名 .md 文档（PDF 参考 PdfViewer.vue，Word 参考主进程 readFile）
-async function normalizeFiles() {
+async function normalizeFiles(targetsOverride?: any[]) {
     if (normalizeState.value.converting) return
-    const targets = normalizeTargets.value
+    const targets = Array.isArray(targetsOverride) && targetsOverride.length ? targetsOverride : normalizeTargets.value
     if (targets.length === 0) {
         ElMessage.info(store.locales == 'zh' ? '所有 PDF/Word 文件均已规范化' : 'All PDF/Word files are already normalized')
         return
     }
 
     normalizeState.value.converting = true
+    markKbSelfWrite(60000)
     const successList: any[] = []
+    const generatedContent = new Map<string, string>()
     let failed = 0
     const total = targets.length
     for (let i = 0; i < total; i++) {
         const target = targets[i]
         normalizeState.value.convertingText = `(${i + 1}/${total}) ${target.label}`
+        const mdPath = mdPathOf(target.path)
+        const job = startFileJob('convert', target.label || kbFileBaseName(target.path), target.path, mdPath)
+        updateFileJob(job.id, { status: 'running', message: store.locales === 'zh' ? '正在转换为 Markdown…' : 'Converting to Markdown…' })
         try {
-            let markdown = ''
-            if (isPdfFile(target.extension)) {
-                markdown = await extractPdfText(target.path)
-            } else {
-                // Word 文件转换参考 electron/main/index.ts 的 readFile：
-                // .docx / .doc 均由主进程按文件头转 Markdown（.doc 为纯文本段落 + 管道表格）
-                const result: any = await getPlatform().fs.readText(target.path)
-                markdown = (typeof result === 'object' && result !== null)
-                    ? (result.content || '')
-                    : (result ?? '')
-            }
-
-            // 读取失败（错误信息文本）时不写入 .md，避免生成垃圾文件
-            if (typeof markdown === 'string' && (/^Error reading file/.test(markdown) || /^不支持的文件格式/.test(markdown))) {
-                failed++
-                continue
-            }
-
-            const writeResult = await getPlatform().fs.writeText(mdPathOf(target.path), markdown)
+            const markdown = await renderConvertibleMarkdown(target)
+            const sourceHash = await readFileBytesHash(target.path)
+            const writeResult = await getPlatform().fs.writeText(mdPath, markdown)
             if (writeResult && writeResult.success) {
                 successList.push(target)
+                generatedContent.set(target.path, markdown)
+                const now = Date.now()
+                patchFileRegistry(mdPath, {
+                    role: 'converted', derivedFrom: target.path, sourceHash,
+                    sourceSize: Number(target.size) || 0, sourceMtime: Number(target.mtime) || 0,
+                    generatedHash: kbTextHash(markdown), generatedAt: now, conversionStatus: 'current',
+                })
+                patchFileRegistry(target.path, { role: 'original', sourceHash, lastError: '' })
+                recordFileHistory(mdPath, 'converted', store.locales === 'zh' ? '由原始文档生成 Markdown 转换稿' : 'Converted from source document', {
+                    fromPath: target.path, toPath: mdPath, size: markdown.length, hash: sourceHash,
+                })
+                recordFileHistory(target.path, 'converted', store.locales === 'zh' ? '已生成同名 Markdown 转换稿' : 'Generated matching Markdown note', {
+                    fromPath: target.path, toPath: mdPath, size: markdown.length, hash: sourceHash,
+                })
+                updateFileJob(job.id, { status: 'success', endedAt: now, message: store.locales === 'zh' ? '已生成同名 Markdown' : 'Markdown generated', targetPath: mdPath })
             } else {
-                failed++
+                throw new Error(writeResult?.error || '写入 Markdown 失败')
             }
-        } catch (e) {
+        } catch (e: any) {
             console.error('规范化失败', target.path, e)
             failed++
+            const message = String(e?.message || e || (store.locales === 'zh' ? '转换失败' : 'Conversion failed'))
+            patchFileRegistry(target.path, { lastError: message })
+            recordFileHistory(target.path, 'error', store.locales === 'zh' ? '转换为 Markdown 失败' : 'Markdown conversion failed', { detail: message })
+            updateFileJob(job.id, { status: 'failed', endedAt: Date.now(), message, retryable: true })
         }
     }
 
@@ -3696,24 +3833,663 @@ async function normalizeFiles() {
     for (const t of successList) {
         const mdPath = mdPathOf(t.path)
         const label = mdPath.split(/[\\/]/).pop() || mdPath
-        files.value.push({
-            label,
-            path: mdPath,
-            extension: '.md',
-            size: 0,
-            content: '',
-            attributes: {}
-        })
-        const docName = label.lastIndexOf('.') > 0 ? label.substring(0, label.lastIndexOf('.')) : label
-        documents.value.push({ name: docName })
+        if (!files.value.some((f: any) => kbFileKey(f.path) === kbFileKey(mdPath))) {
+            const markdown = generatedContent.get(t.path) || ''
+            files.value.push({
+                label, path: mdPath, extension: '.md', size: markdown.length, mtime: Date.now(),
+                content: markdown, contentLoaded: true, attributes: {}
+            })
+            const docName = label.lastIndexOf('.') > 0 ? label.substring(0, label.lastIndexOf('.')) : label
+            documents.value.push({ name: docName })
+        }
     }
 
+    if (successList.length) {
+        // 用磁盘实际 size/mtime 回填，避免监听刷新把本次转换误记为“外部修改”
+        try { await refreshFileListPreservingState() } catch { /* 刷新失败不影响转换结果 */ }
+    }
     scanNormalizeStatus()
     // 规范化会新增 .md 文档（尚无摘要），同步刷新摘要提示状态
     scanSummaryStatus()
+    markKbSelfWrite(1500)
     kb_state.value = store.locales == 'zh'
         ? `规范化完成：成功 ${successList.length} 个，失败 ${failed} 个`
         : `Normalization done: ${successList.length} succeeded, ${failed} failed`
+}
+
+// ====================== 文件管理：刷新、导入队列、转换稿保护、缺失重连 ======================
+/** 在不破坏已加载的切片/问题/向量基础上刷新工作区文件元数据（导入文件后使用）。 */
+async function refreshFileListPreservingState(opts: {
+    selectPath?: string
+    reloadSelected?: boolean
+    recordExternalChanges?: boolean
+} = {}) {
+    if (!store.root) return
+    const result = await getPlatform().fs.listTreeWithRelations(store.root, 3)
+    if (!result?.fileList) return
+    const oldByKey = new Map<string, any>((files.value || []).map((f: any) => [kbFileKey(f.path), f]))
+    const currentSelectedPath = selectedFileIndex.value >= 0 ? files.value[selectedFileIndex.value]?.path : ''
+    const selectedKey = kbFileKey(opts.selectPath || currentSelectedPath)
+    const previousDoc = documentName.value
+    const nextFiles: any[] = []
+    const nextKeys = new Set<string>()
+    let selectedDirty = false
+    const zh = store.locales === 'zh'
+    for (const f of result.fileList.filter((x: any) => x.type === 'file' && !isKbSidecarFile(x.path))) {
+        const key = kbFileKey(f.path)
+        nextKeys.add(key)
+        const old = oldByKey.get(key)
+        if (old) {
+            const changed = Number(old.size || 0) !== Number(f.size || 0) || Number(old.mtime || 0) !== Number(f.mtime || 0)
+            if (changed) {
+                const oldExt = String(old.extension || '').toLowerCase()
+                // Markdown/Word 预览内容失效，下次选中时重新读盘
+                if (oldExt === '.md' || isWordFile(oldExt)) { old.contentLoaded = false; old.content = '' }
+                if (key === selectedKey) selectedDirty = true
+                if (opts.recordExternalChanges) {
+                    recordFileHistory(f.path, 'external-modified', zh ? '文件在知识库外被修改' : 'File modified outside the knowledge base', {
+                        size: Number(f.size || 0), mtime: Number(f.mtime || 0),
+                    })
+                }
+            }
+            old.label = f.label || old.label
+            old.size = f.size ?? old.size
+            old.mtime = f.mtime ?? old.mtime
+            if (f.attributes) old.attributes = f.attributes
+            nextFiles.push(old)
+            continue
+        }
+        const ext = (f.extension || '').toLowerCase()
+        const nf: any = { label: f.label, path: f.path, extension: f.extension, size: f.size || 0, mtime: f.mtime || 0, content: '', contentLoaded: false, attributes: f.attributes || {} }
+        if (isPdfFile(ext)) { nf.content = store.locales == 'zh' ? '[PDF文件 - 使用预览功能查看]' : '[PDF file - use the preview panel]'; nf.contentLoaded = true }
+        else if (isImageFile(ext)) { nf.content = store.locales == 'zh' ? '[图片文件 - 不参与切片]' : '[Image file - not sliced]'; nf.contentLoaded = true }
+        else if (isMediaFile(ext)) { nf.content = store.locales == 'zh' ? '[音视频文件 - 不参与切片]' : '[Media file - not sliced]'; nf.contentLoaded = true }
+        else if (ext === '.md') extractFileSummary(nf)
+        if (opts.recordExternalChanges) {
+            recordFileHistory(f.path, 'discovered', zh ? '目录监听发现新文件' : 'New file discovered by folder watch', {
+                size: Number(f.size || 0), mtime: Number(f.mtime || 0),
+            })
+        }
+        nextFiles.push(nf)
+    }
+    if (opts.recordExternalChanges) {
+        for (const [key, old] of oldByKey) {
+            if (!nextKeys.has(key)) recordFileHistory(old.path, 'missing', zh ? '文件已从工作区移除或丢失' : 'File removed from or missing in the workspace')
+        }
+    }
+    files.value = nextFiles
+    const names: string[] = []
+    for (const f of nextFiles) {
+        if ((f.extension || '').toLowerCase() !== '.md') continue
+        const name = kbFileStem(f.path)
+        if (name && !names.includes(name)) names.push(name)
+    }
+    documents.value = [{ name: '全部' }, ...names.map((name) => ({ name }))]
+    documentName.value = names.includes(previousDoc) ? previousDoc : '全部'
+    const idx = nextFiles.findIndex((f: any) => kbFileKey(f.path) === selectedKey)
+    if (idx >= 0) {
+        selectedFileIndex.value = idx
+        if (opts.reloadSelected || selectedDirty) await previewFile(idx)
+    }
+    else if (nextFiles.length) { selectedFileIndex.value = 0; await previewFile(0) }
+    else selectedFileIndex.value = -1
+    scanNormalizeStatus()
+    scanSummaryStatus()
+    scheduleFileViewChangeCheck()
+}
+
+// ====================== 文件管理：实时监听 / 批量处理 / 重命名与链接修复 ======================
+/** 知识库目录监听：与文件树面板共享根目录并集，不抢占对方的 watcher。 */
+async function startKbFileWatcher() {
+    if (!fileWatchState.supported) { fileWatchState.active = false; return }
+    if (!disposeKbFileWatch) disposeKbFileWatch = onFileSystemChanged(onKbFileSystemChanged)
+    if (!store.root) {
+        if (kbFileWatchAcquired) { releaseFileWatchFor(KB_FILE_WATCH_OWNER); kbFileWatchAcquired = false }
+        fileWatchState.active = false
+        return
+    }
+    try {
+        await acquireFileWatchFor(KB_FILE_WATCH_OWNER, [store.root])
+        kbFileWatchAcquired = true
+        fileWatchState.active = true
+    } catch (e) {
+        console.warn('[知识库] 目录监听启动失败:', e)
+        fileWatchState.active = false
+    }
+}
+
+function stopKbFileWatcher() {
+    if (kbWatchRefreshTimer) { clearTimeout(kbWatchRefreshTimer); kbWatchRefreshTimer = null }
+    if (disposeKbFileWatch) { disposeKbFileWatch(); disposeKbFileWatch = null }
+    if (kbFileWatchAcquired) { releaseFileWatchFor(KB_FILE_WATCH_OWNER); kbFileWatchAcquired = false }
+    fileWatchState.active = false
+}
+
+function onKbFileSystemChanged(payload: any) {
+    if (!store.root || !fileWatchState.supported) return
+    const folders = [payload?.folder, payload?.dir, ...(Array.isArray(payload?.dirs) ? payload.dirs : [])]
+        .filter((p: any) => typeof p === 'string' && p)
+    // 只处理当前知识库根目录（或其子目录）的事件；共享 watcher 可能同时监听其它根目录
+    if (folders.length && !folders.some((p: string) => kbPathInsideRoot(store.root, p))) return
+    if (!folders.length && !payload?.file) return
+    if (Date.now() < kbSelfWriteUntil) return
+    fileWatchState.lastEventAt = Date.now()
+    fileWatchState.lastEventFile = String(payload?.file || '')
+    scheduleKbWatchRefresh()
+}
+
+function scheduleKbWatchRefresh(delay = 650) {
+    if (kbWatchRefreshTimer) clearTimeout(kbWatchRefreshTimer)
+    kbWatchRefreshTimer = setTimeout(async () => {
+        kbWatchRefreshTimer = null
+        if (!store.root) return
+        if (normalizeState.value.converting || fileRenameInProgress || kbImportInProgress) {
+            scheduleKbWatchRefresh(800)
+            return
+        }
+        if (Date.now() < kbSelfWriteUntil) { scheduleKbWatchRefresh(700); return }
+        try {
+            await refreshFileListPreservingState({
+                recordExternalChanges: true,
+                reloadSelected: viewMode.value === 'file',
+            })
+        } catch (e) { console.warn('[知识库] 实时刷新文件列表失败:', e) }
+    }, delay)
+}
+
+watch(() => store.root, () => {
+    if (kbFileWatchAcquired || disposeKbFileWatch) void startKbFileWatcher()
+})
+
+function findConvertedSourceFor(mdFile: any): any | null {
+    if (!mdFile || String(mdFile.extension || '').toLowerCase() !== '.md') return null
+    const mdPath = String(mdFile.path || '')
+    const rec = fileRegistry.value[kbFileKey(mdPath)] || {}
+    const stem = kbFileStem(mdPath).toLowerCase()
+    const dir = mdPath.replace(/\\/g, '/').replace(/\/[^/]*$/, '').toLowerCase()
+    return (files.value as any[]).find((f: any) => {
+        if (!(isPdfFile(f.extension) || isWordFile(f.extension))) return false
+        const fp = String(f.path || '').replace(/\\/g, '/')
+        return (rec.derivedFrom && kbFileKey(fp) === kbFileKey(rec.derivedFrom))
+            || (fp.replace(/\/[^/]*$/, '').toLowerCase() === dir && kbFileStem(fp).toLowerCase() === stem)
+    }) || null
+}
+
+/** 批量转换所选 PDF/Word（只处理缺同名 md 的源文件，避免覆盖已有笔记）。 */
+async function batchConvertSelectedFiles(paths: string[]) {
+    const zh = store.locales === 'zh'
+    const chosen = new Set((paths || []).map(kbFileKey))
+    const convertible = (files.value as any[]).filter((f: any) =>
+        chosen.has(kbFileKey(f.path)) && (isPdfFile(f.extension) || isWordFile(f.extension)))
+    if (!convertible.length) {
+        ElMessage.info(zh ? '所选文件中没有 PDF/Word 原始文档' : 'No PDF/Word sources selected')
+        return
+    }
+    const targets = convertible.filter((f: any) => !hasCorrespondingMd(f, files.value))
+    const skipped = convertible.length - targets.length
+    if (!targets.length) {
+        ElMessage.info(zh ? '所选原始文档都已有同名 Markdown；如需更新请勾选转换稿后批量检查' : 'All selected sources already have Markdown notes; select the converted notes to check for updates')
+        return
+    }
+    await normalizeFiles(targets)
+    if (skipped) ElMessage.info(zh ? `已跳过 ${skipped} 个已有转换稿的源文件，避免覆盖笔记` : `Skipped ${skipped} source(s) that already have notes to avoid overwriting them`)
+}
+
+/** 批量检查所选转换稿：依次检查，发现差异放入统一的确认队列。 */
+async function batchCheckConvertedFiles(paths: string[]) {
+    const zh = store.locales === 'zh'
+    const chosen = new Set((paths || []).map(kbFileKey))
+    const targets = (files.value as any[]).filter((f: any) =>
+        chosen.has(kbFileKey(f.path)) && String(f.extension || '').toLowerCase() === '.md' && !!findConvertedSourceFor(f))
+    if (!targets.length) {
+        ElMessage.info(zh ? '所选文件中没有可检查的转换稿' : 'No converted notes selected to check')
+        return
+    }
+    let current = 0, review = 0, failed = 0, busy = 0
+    for (const f of targets) {
+        const r = await checkConvertedSource(f.path, { silent: true })
+        if (r === 'current') current++
+        else if (r === 'review') review++
+        else if (r === 'failed') failed++
+        else if (r === 'busy') busy++
+    }
+    const parts: string[] = []
+    if (current) parts.push(zh ? `${current} 个已最新` : `${current} current`)
+    if (review) parts.push(zh ? `${review} 个待确认` : `${review} awaiting review`)
+    if (failed) parts.push(zh ? `${failed} 个失败` : `${failed} failed`)
+    if (busy) parts.push(zh ? `${busy} 个因转换进行中跳过` : `${busy} skipped while converting`)
+    const msg = (zh ? '批量检查完成：' : 'Batch check: ') + (parts.join(zh ? '，' : ', ') || (zh ? '没有结果' : 'no results'))
+    if (failed) ElMessage.warning(msg)
+    else ElMessage.success(msg)
+}
+
+function rekeyFileMap(map: Map<string, any>, mappings: KbPathMapping[]): number {
+    const byOld = new Map(mappings.map((m) => [kbFileKey(m.oldPath), m.newPath]))
+    let moved = 0
+    for (const [k, v] of Array.from(map.entries())) {
+        const next = byOld.get(kbFileKey(k))
+        if (!next) continue
+        map.delete(k)
+        map.set(next, v)
+        moved++
+    }
+    return moved
+}
+
+/** 重命名/重新定位后：同步切片、问题、实体、关系、摘要、清单与文件记录的路径引用。 */
+function migrateKbFileReferences(mappings: KbPathMapping[]): number {
+    if (!mappings.length) return 0
+    let refs = 0
+    refs += replaceKbPathStringsDeep(blocks.value, mappings)
+    refs += replaceKbPathStringsDeep(questionBank.value, mappings)
+    refs += replaceKbPathStringsDeep(communityReports.value, mappings)
+    refs += replaceKbPathStringsDeep(testCases.value, mappings)
+    for (const e of globalEntities.value.values()) refs += replaceKbPathStringsDeep(e, mappings)
+    for (const r of globalRelations.value.values()) refs += replaceKbPathStringsDeep(r, mappings)
+    refs += rekeyFileMap(fileSummaries.value as Map<string, any>, mappings)
+    refs += rekeyFileMap(fileIndex.value as Map<string, any>, mappings)
+
+    const manifest = buildManifest.value || {}
+    const byOld = new Map(mappings.map((m) => [kbFileKey(m.oldPath), m.newPath]))
+    for (const key of Object.keys(manifest)) {
+        const next = byOld.get(kbFileKey(key))
+        if (!next) continue
+        manifest[next] = manifest[key]
+        delete manifest[key]
+        refs++
+    }
+    buildManifest.value = manifest
+
+    const nextReg: KbFileRegistry = { ...fileRegistry.value }
+    for (const m of mappings) {
+        const ok = kbFileKey(m.oldPath)
+        const nk = kbFileKey(m.newPath)
+        if (!nextReg[ok]) continue
+        nextReg[nk] = { ...nextReg[ok], updatedAt: Date.now() }
+        delete nextReg[ok]
+        refs++
+    }
+    for (const key of Object.keys(nextReg)) {
+        const rec = nextReg[key]
+        if (!rec?.derivedFrom) continue
+        const next = byOld.get(kbFileKey(rec.derivedFrom))
+        if (next) { nextReg[key] = { ...rec, derivedFrom: next, updatedAt: Date.now() }; refs++ }
+    }
+    fileRegistry.value = nextReg
+    return refs
+}
+
+/** 重命名后改写知识库内所有 Markdown/Wiki 内部链接，并更新清单哈希避免误报修改。 */
+async function repairKbMarkdownLinksAfterRename(mappings: KbPathMapping[], zh: boolean): Promise<{ files: number; links: number; failed: number }> {
+    let changedFiles = 0
+    let totalLinks = 0
+    let failed = 0
+    if (!store.root) return { files: 0, links: 0, failed: 0 }
+    const mdFiles = (files.value as any[]).filter((f: any) =>
+        String(f.extension || '').toLowerCase() === '.md' && !isKbSidecarFile(f.path))
+    for (const f of mdFiles) {
+        markKbSelfWrite(1800)
+        try {
+            const raw: any = await getPlatform().fs.readText(f.path)
+            const content = typeof raw === 'object' && raw !== null ? String(raw.content || '') : String(raw ?? '')
+            if (!content || /^Error reading file/.test(content)) continue
+            const res = rewriteKbMarkdownLinks(content, mappings, store.root, f.path)
+            if (res.count <= 0) continue
+            const wr = await getPlatform().fs.writeText(f.path, res.content)
+            if (!wr?.success) { failed++; continue }
+            const now = Date.now()
+            f.content = res.content
+            f.contentLoaded = true
+            f.size = res.content.length
+            f.mtime = now
+            const manifest = buildManifest.value || {}
+            if (manifest[f.path]) {
+                manifest[f.path].hash = kbTextHash(res.content)
+                manifest[f.path].size = res.content.length
+                manifest[f.path].mtime = now
+            }
+            changedFiles++
+            totalLinks += res.count
+            recordFileHistory(f.path, 'links-repaired', zh ? `重命名后自动修复 ${res.count} 个内部链接` : `Repaired ${res.count} internal link(s) after rename`, {
+                fromPath: mappings.length === 1 ? mappings[0].oldPath : undefined,
+                toPath: mappings.length === 1 ? mappings[0].newPath : undefined,
+                count: res.count,
+            })
+        } catch (e) {
+            console.warn('[知识库] 修复内部链接失败:', f.path, e)
+            failed++
+        }
+    }
+    return { files: changedFiles, links: totalLinks, failed }
+}
+
+/**
+ * 重命名知识库文件：保留扩展名；重命名原始 PDF/Word 时同步重命名已有同名转换稿；
+ * 自动更新所有内部路径引用并修复 Markdown/Wiki 链接。同名目标已存在时拒绝。
+ */
+async function renameKbFile(path: string) {
+    const zh = store.locales === 'zh'
+    if (fileRenameInProgress || normalizeState.value.converting) {
+        ElMessage.info(zh ? '有文件正在处理，请稍后再重命名' : 'A file operation is running; rename later')
+        return
+    }
+    const oldFile = (files.value as any[]).find((f: any) => kbFileKey(f.path) === kbFileKey(path))
+    if (!oldFile) return
+    const oldPath = String(oldFile.path)
+    const oldName = kbFileBaseName(oldPath)
+    const oldExt = kbFileExtension(oldPath)
+    let inputValue = ''
+    try {
+        const res = await ElMessageBox.prompt(
+            zh
+                ? `将“${oldName}”重命名为：\n保留原扩展名；若这是已有的 PDF/Word 原件且存在转换稿，转换稿会一起重命名，并自动修复知识库内所有内部链接。`
+                : `Rename "${oldName}" to:\nKeep the extension. If this source PDF/Word has a converted note, both are renamed and all internal links in the knowledge base are repaired.`,
+            zh ? '重命名文件' : 'Rename file',
+            {
+                confirmButtonText: zh ? '重命名并修复链接' : 'Rename & repair links',
+                cancelButtonText: zh ? '取消' : 'Cancel',
+                inputValue: oldName,
+                closeOnClickModal: false,
+            },
+        )
+        inputValue = String((res as any)?.value || '').trim()
+    } catch { return }
+    if (!inputValue || inputValue === oldName) return
+    if (/[\\/:*?"<>|]/.test(inputValue) || inputValue === '.' || inputValue === '..') {
+        ElMessage.warning(zh ? '文件名不能包含 \\ / : * ? " < > | 等字符' : 'File name cannot contain \\ / : * ? " < > |')
+        return
+    }
+    let newName = inputValue
+    const inputExt = kbFileExtension(newName)
+    if (!inputExt) newName += oldExt
+    else if (inputExt.toLowerCase() !== oldExt.toLowerCase()) {
+        ElMessage.warning(zh ? '重命名时请保留原文件扩展名' : 'Keep the original file extension when renaming')
+        return
+    }
+    if (newName === oldName) return
+    const dir = oldPath.replace(/\\/g, '/').replace(/\/[^/]*$/, '')
+    const newPath = `${dir}/${newName}`
+    const mappings: KbPathMapping[] = [{ oldPath, newPath }]
+    // 原始 PDF/Word 重命名时，已有同名转换稿同步重命名，保持配对关系
+    if (oldExt !== '.md' && (isPdfFile(oldExt) || isWordFile(oldExt))) {
+        const mdOld = mdPathOf(oldPath)
+        const mdFile = (files.value as any[]).find((f: any) => kbFileKey(f.path) === kbFileKey(mdOld))
+        if (mdFile) {
+            const mdNew = `${dir}/${kbFileStem(newName)}.md`
+            if (kbFileKey(mdOld) !== kbFileKey(mdNew)) mappings.push({ oldPath: mdFile.path, newPath: mdNew })
+        }
+    }
+    const oldKeys = new Set(mappings.map((m) => kbFileKey(m.oldPath)))
+    const targetKeys = new Set(mappings.map((m) => kbFileKey(m.newPath)))
+    if (targetKeys.size !== mappings.length) {
+        ElMessage.warning(zh ? '重命名目标发生冲突' : 'Rename targets conflict')
+        return
+    }
+    const conflict = (files.value as any[]).find((f: any) =>
+        !oldKeys.has(kbFileKey(f.path)) && targetKeys.has(kbFileKey(f.path)))
+    if (conflict) {
+        ElMessage.warning(zh ? `目标已存在：${kbFileBaseName(conflict.path)}` : `Target already exists: ${kbFileBaseName(conflict.path)}`)
+        return
+    }
+
+    const job = startFileJob('rename', oldName, oldPath, newPath)
+    updateFileJob(job.id, { status: 'running', message: zh ? '正在重命名…' : 'Renaming…' })
+    fileRenameInProgress = true
+    markKbSelfWrite(60000)
+    const done: KbPathMapping[] = []
+    try {
+        for (const m of mappings) {
+            const r: any = await getPlatform().fs.renameFile(m.oldPath, kbFileBaseName(m.newPath))
+            if (!r?.success) throw new Error(r?.error || (zh ? '重命名失败' : 'Rename failed'))
+            const actual = r.newPath ? String(r.newPath) : m.newPath
+            done.push({ oldPath: m.oldPath, newPath: actual })
+            m.newPath = actual
+            markKbSelfWrite(2500)
+        }
+    } catch (e: any) {
+        // 平台重命名阶段失败：回滚已经完成的映射，不动内存数据
+        for (let i = done.length - 1; i >= 0; i--) {
+            try { await getPlatform().fs.renameFile(done[i].newPath, kbFileBaseName(done[i].oldPath)) } catch { /* 回滚尽力而为 */ }
+        }
+        const msg = String(e?.message || e || (zh ? '重命名失败' : 'Rename failed'))
+        updateFileJob(job.id, { status: 'failed', endedAt: Date.now(), retryable: false, message: msg })
+        recordFileHistory(oldPath, 'error', zh ? '重命名失败' : 'Rename failed', { detail: msg })
+        fileRenameInProgress = false
+        markKbSelfWrite(1200)
+        ElMessage.error(msg)
+        return
+    }
+
+    try {
+        const refs = migrateKbFileReferences(mappings)
+        const selectedNew = (mappings.find((m) => kbFileKey(m.oldPath) === kbFileKey(oldPath)) || mappings[0]).newPath
+        await refreshFileListPreservingState({ selectPath: selectedNew, reloadSelected: true })
+        const now = Date.now()
+        for (const m of mappings) {
+            recordFileHistory(m.newPath, 'renamed', zh ? '重命名文件' : 'Renamed file', {
+                fromPath: m.oldPath, toPath: m.newPath, at: now,
+                detail: zh ? `已同步更新内部路径引用 ${refs} 处` : `${refs} internal path references updated`,
+            })
+        }
+        const linkRes = await repairKbMarkdownLinksAfterRename(mappings, zh)
+        if (linkRes.files > 0 && selectedFileIndex.value >= 0
+            && String(files.value[selectedFileIndex.value]?.extension || '').toLowerCase() === '.md') {
+            try { await previewFile(selectedFileIndex.value) } catch { /* 预览刷新失败不影响重命名 */ }
+        }
+        try { await refreshFileListPreservingState({ selectPath: selectedNew, reloadSelected: true }) } catch { /* 忽略元数据刷新失败 */ }
+        await detectFileChanges()
+        scheduleRefreshAtlas(120)
+        const msg = zh
+            ? `已重命名${mappings.length > 1 ? '源文件与转换稿' : ''}，更新 ${refs} 处内部引用，修复 ${linkRes.files} 个文件中的 ${linkRes.links} 个链接${linkRes.failed ? `（${linkRes.failed} 个文件修复失败）` : ''}`
+            : `Renamed${mappings.length > 1 ? ' source and converted note' : ''}: ${refs} references updated; ${linkRes.links} links repaired in ${linkRes.files} files${linkRes.failed ? ` (${linkRes.failed} failed)` : ''}`
+        updateFileJob(job.id, { status: linkRes.failed ? 'failed' : 'success', endedAt: Date.now(), targetPath: selectedNew, message: msg, retryable: false })
+        kb_state.value = msg
+        if (linkRes.failed) ElMessage.warning(msg)
+        else ElMessage.success(msg)
+    } catch (e: any) {
+        const msg = String(e?.message || e || (zh ? '重命名后更新引用失败' : 'Failed to update references after rename'))
+        updateFileJob(job.id, { status: 'failed', endedAt: Date.now(), retryable: false, message: msg })
+        recordFileHistory(mappings[0].newPath, 'error', zh ? '重命名后更新引用失败' : 'Post-rename reference update failed', { detail: msg })
+        ElMessage.error(msg)
+    } finally {
+        fileRenameInProgress = false
+        markKbSelfWrite(1500)
+    }
+}
+
+/** 收件箱：选择文件 → 复制到知识库目录（同名不覆盖，复用副本名）→ 生成状态队列 → 自动转换可转换文档。 */
+async function importFilesIntoWorkspace(preselected?: string[]) {
+    const zh = store.locales === 'zh'
+    if (!store.root) { ElMessage.warning(zh ? '请先选择知识库文件夹' : 'Select a KB folder first'); return }
+    let paths: string[] = Array.isArray(preselected) ? preselected : []
+    if (!paths.length) {
+        paths = await getPlatform().dialog.pickFiles({
+            filters: [
+                { name: zh ? '知识文档' : 'Knowledge files', extensions: ['md', 'markdown', 'txt', 'pdf', 'doc', 'docx', 'xlsx', 'xls', 'pptx', 'csv', 'png', 'jpg', 'jpeg', 'webp'] },
+                { name: zh ? '所有文件' : 'All files', extensions: ['*'] },
+            ],
+        }).catch(() => [] as string[])
+    }
+    if (!paths.length) return
+    kbImportInProgress = true
+    markKbSelfWrite(60000)
+    try {
+    const imported: string[] = []
+    const total = paths.length
+    for (let i = 0; i < paths.length; i++) {
+        const sourcePath = paths[i]
+        const name = kbFileBaseName(sourcePath)
+        normalizeState.value.convertingText = `(${i + 1}/${total}) ${name}`
+        const job = startFileJob('import', name, sourcePath)
+        updateFileJob(job.id, { status: 'running', message: zh ? '正在复制到知识库…' : 'Copying into the knowledge base…' })
+        try {
+            const bytes = await getPlatform().fs.readBinary(sourcePath)
+            if (!bytes) throw new Error(zh ? '无法读取源文件' : 'Cannot read source file')
+            const hash = kbBytesHash(bytes)
+            const existing = (files.value as any[]).find((f: any) => kbPathInsideRoot(store.root, f.path) && kbFileBaseName(f.path).toLowerCase() === name.toLowerCase())
+            if (existing) {
+                const rec = fileRegistry.value[kbFileKey(existing.path)]
+                const existingHash = rec?.sourceHash || await readFileBytesHash(existing.path)
+                if (existingHash && existingHash === hash) {
+                    updateFileJob(job.id, { status: 'skipped', endedAt: Date.now(), message: zh ? '知识库中已有同名同内容文件，未重复导入' : 'Same name and content already exists; skipped' })
+                    continue
+                }
+            }
+            const copied = await getPlatform().fs.copyFile(sourcePath, store.root)
+            if (!copied?.success || !(copied.newPath || copied.path)) throw new Error(copied?.error || (zh ? '复制失败' : 'Copy failed'))
+            const newPath = String(copied.newPath || copied.path)
+            const ext = kbFileExtension(newPath)
+            patchFileRegistry(newPath, {
+                role: ext === '.md' ? 'note' : 'original', originPath: sourcePath, sourceHash: hash, sourceSize: bytes.length,
+                importedAt: Date.now(), lastError: '',
+            })
+            recordFileHistory(newPath, 'imported', zh ? '导入知识库' : 'Imported into the knowledge base', {
+                fromPath: sourcePath, toPath: newPath, hash, size: bytes.length,
+            })
+            imported.push(newPath)
+            const renamed = kbFileBaseName(newPath).toLowerCase() !== name.toLowerCase()
+            updateFileJob(job.id, {
+                status: 'success', endedAt: Date.now(), targetPath: newPath,
+                message: renamed ? (zh ? `保留已有文件，新版本另存为 ${kbFileBaseName(newPath)}` : `Kept existing file; new version saved as ${kbFileBaseName(newPath)}`) : (zh ? '已复制到知识库目录' : 'Copied into the KB folder'),
+            })
+        } catch (e: any) {
+            updateFileJob(job.id, { status: 'failed', endedAt: Date.now(), retryable: true, message: String(e?.message || e || (zh ? '导入失败' : 'Import failed')) })
+        }
+    }
+    if (imported.length) {
+        await refreshFileListPreservingState()
+        const convertible = (files.value as any[]).filter((f: any) => imported.some((p) => kbFileKey(p) === kbFileKey(f.path)) && (isPdfFile(f.extension) || isWordFile(f.extension)))
+        if (convertible.length) await normalizeFiles(convertible)
+    }
+    const ok = imported.length
+    kb_state.value = zh ? `导入完成：成功 ${ok} 个，未导入 ${paths.length - ok} 个` : `Import done: ${ok} succeeded, ${paths.length - ok} not imported`
+    } finally {
+        kbImportInProgress = false
+        markKbSelfWrite(1500)
+    }
+}
+
+async function retryFileJob(job: KbFileJob) {
+    if (!job || job.status !== 'failed') return
+    const zh = store.locales === 'zh'
+    if (job.kind === 'import' && job.sourcePath) {
+        updateFileJob(job.id, { status: 'skipped', message: zh ? '已重新提交' : 'Resubmitted' })
+        await importFilesIntoWorkspace([job.sourcePath])
+        return
+    }
+    if (job.kind === 'convert') {
+        const target = (files.value as any[]).find((f: any) => kbFileKey(f.path) === kbFileKey(job.sourcePath))
+        if (!target) {
+            updateFileJob(job.id, { status: 'failed', message: zh ? '源文件不在当前文件列表，无法重试' : 'Source is no longer present' })
+            return
+        }
+        updateFileJob(job.id, { status: 'skipped', message: zh ? '已重新提交' : 'Resubmitted' })
+        await normalizeFiles([target])
+    }
+}
+
+function clearFinishedFileJobs() { fileJobs.value = fileJobs.value.filter((j) => j.status === 'failed' || j.status === 'queued' || j.status === 'running') }
+function dismissFileJob(id: string) { fileJobs.value = fileJobs.value.filter((j) => j.id !== id) }
+
+/** 从转换稿的“检查更新”：读取源文件与当前 Markdown，只在有差异时弹预览，不直接覆盖。 */
+async function checkConvertedSource(mdPath: string, opts: { silent?: boolean } = {}): Promise<'busy' | 'no-source' | 'current' | 'review' | 'failed'> {
+    if (normalizeState.value.converting) return 'busy'
+    const zh = store.locales === 'zh'
+    const mdFile = (files.value as any[]).find((f: any) => kbFileKey(f.path) === kbFileKey(mdPath))
+    if (!mdFile) return 'no-source'
+    const rec = fileRegistry.value[kbFileKey(mdPath)] || {}
+    const source = findConvertedSourceFor(mdFile)
+    if (!source) {
+        if (!opts.silent) ElMessage.info(zh ? '没有找到生成这份转换稿的 PDF/Word 原文档' : 'No PDF/Word source found for this converted note')
+        return 'no-source'
+    }
+    const job = startFileJob('convert', mdFile.label || '', source.path, mdPath)
+    updateFileJob(job.id, { status: 'running', message: zh ? '正在检查源文档变化…' : 'Checking source changes…' })
+    try {
+        const sourceHash = await readFileBytesHash(source.path)
+        const oldRaw: any = await getPlatform().fs.readText(mdPath)
+        const oldContent = typeof oldRaw === 'object' ? String(oldRaw?.content || '') : String(oldRaw || '')
+        const mdHash = kbTextHash(oldContent)
+        if (rec.generatedHash === mdHash && (rec.sourceHash === sourceHash || rec.dismissedSourceHash === sourceHash)) {
+            patchFileRegistry(mdPath, { conversionStatus: 'current', sourceHash, lastError: '' })
+            recordFileHistory(mdPath, 'conversion-checked', zh ? '检查源文档：转换稿已是最新' : 'Source checked: converted note is current', { fromPath: source.path })
+            updateFileJob(job.id, { status: 'success', endedAt: Date.now(), message: zh ? '转换稿已是最新，原文档没有新变化' : 'Converted note is already current' })
+            if (!opts.silent) ElMessage.info(zh ? '转换稿已是最新' : 'Converted note is up to date')
+            return 'current'
+        }
+        const newContent = await renderConvertibleMarkdown(source)
+        if (newContent === oldContent) {
+            patchFileRegistry(mdPath, { role: 'converted', derivedFrom: source.path, sourceHash, generatedHash: mdHash, generatedAt: Date.now(), conversionStatus: 'current', lastError: '', dismissedSourceHash: '' })
+            recordFileHistory(mdPath, 'conversion-checked', zh ? '检查源文档：内容一致' : 'Source checked: content matches', { fromPath: source.path })
+            updateFileJob(job.id, { status: 'success', endedAt: Date.now(), message: zh ? '内容一致，无需更新' : 'No content changes' })
+            if (!opts.silent) ElMessage.info(zh ? '转换稿与原文档内容一致' : 'Converted note already matches the source')
+            return 'current'
+        }
+        const mode = rec.generatedHash ? (rec.generatedHash === mdHash ? 'outdated' : 'conflict') : 'conflict'
+        enqueueConversionReview({
+            targetPath: mdPath, sourcePath: source.path, oldContent, newContent, sourceHash,
+            mode, stats: textDiffStats(oldContent, newContent),
+        })
+        patchFileRegistry(mdPath, { conversionStatus: mode === 'outdated' ? 'changed' : 'conflict', lastError: '' })
+        recordFileHistory(mdPath, 'conversion-conflict', mode === 'outdated'
+            ? (zh ? '源文档有更新，等待确认是否更新转换稿' : 'Source changed; waiting to confirm conversion update')
+            : (zh ? '源文档变化且当前笔记有修改，等待人工选择' : 'Source changed and note was edited; waiting for manual choice'), {
+            fromPath: source.path, detail: `${textDiffStats(oldContent, newContent).oldLines} → ${textDiffStats(oldContent, newContent).newLines}`,
+        })
+        updateFileJob(job.id, { status: 'success', endedAt: Date.now(), message: zh ? '发现差异，等待确认是否更新' : 'Changes found; waiting for confirmation' })
+        return 'review'
+    } catch (e: any) {
+        const message = String(e?.message || e || (zh ? '检查失败' : 'Check failed'))
+        patchFileRegistry(mdPath, { lastError: message })
+        recordFileHistory(mdPath, 'error', zh ? '检查源文档失败' : 'Source check failed', { detail: message })
+        updateFileJob(job.id, { status: 'failed', endedAt: Date.now(), retryable: true, message })
+        return 'failed'
+    }
+}
+
+/** 预览中的选择：keep = 保留当前笔记并忽略该源版本；update = 备份旧稿后写入新转换稿。 */
+async function resolveConversionReview(choice: 'keep' | 'update') {
+    const rv = conversionReview.value
+    if (!rv) return
+    const zh = store.locales === 'zh'
+    if (choice === 'keep') {
+        const rec = fileRegistry.value[kbFileKey(rv.targetPath)] || {}
+        patchFileRegistry(rv.targetPath, { ...dismissConversionChange(rec, rv.sourceHash), lastError: '' })
+        recordFileHistory(rv.targetPath, 'conversion-kept', zh ? '保留当前笔记，忽略此源文档版本' : 'Kept current note; ignored this source version', {
+            fromPath: rv.sourcePath, toPath: rv.targetPath, hash: rv.sourceHash,
+        })
+        dismissConversionReview()
+        ElMessage.info(zh ? '已保留当前笔记；原文档这一版本不再提醒，修改原文后会再次检测' : 'Kept the current note; this source version will not prompt again')
+        return
+    }
+    try {
+        markKbSelfWrite(60000)
+        const write = await getPlatform().fs.writeText(rv.targetPath, rv.newContent)
+        if (!write?.success) throw new Error(write?.error || 'write failed')
+        const now = Date.now()
+        const oldRec = fileRegistry.value[kbFileKey(rv.targetPath)] || {}
+        patchFileRegistry(rv.targetPath, {
+            role: 'converted', derivedFrom: rv.sourcePath, sourceHash: rv.sourceHash,
+            generatedHash: kbTextHash(rv.newContent), generatedAt: now, conversionStatus: 'current',
+            backupContent: rv.oldContent, backupAt: now, dismissedSourceHash: '', lastError: '',
+        })
+        recordFileHistory(rv.targetPath, 'conversion-updated', zh ? '从源文档更新转换稿，旧稿已备份' : 'Converted note updated from source; old draft backed up', {
+            fromPath: rv.sourcePath, toPath: rv.targetPath, hash: rv.sourceHash, size: rv.newContent.length,
+        })
+        const f = (files.value as any[]).find((x: any) => kbFileKey(x.path) === kbFileKey(rv.targetPath))
+        if (f) { f.content = rv.newContent; f.contentLoaded = true; f.size = rv.newContent.length; f.mtime = now }
+        // 旧摘要/摘要向量不代表新内容：清掉派生摘要，并让健康状态提示缺摘要与待增量更新。
+        fileSummaries.value.delete(rv.targetPath)
+        fileIndex.value.delete(rv.targetPath)
+        scanSummaryStatus()
+        await detectFileChanges()
+        try { await refreshFileListPreservingState({ selectPath: rv.targetPath }) } catch { /* 忽略元数据刷新失败 */ }
+        markKbSelfWrite(1500)
+        dismissConversionReview()
+        ElMessage.success(zh ? '转换稿已更新，旧稿已备份到 .kb；请运行增量更新以刷新切片/摘要' : 'Converted note updated; old draft backed up in .kb. Run incremental update to refresh slices/summary')
+    } catch (e: any) {
+        ElMessage.error(String(e?.message || e || (zh ? '更新转换稿失败' : 'Failed to update converted note')))
+    }
 }
 
 // ====================== 文件摘要状态（判断 + 批量生成缺失摘要） ======================
@@ -3737,6 +4513,34 @@ const hasFileSummary = (file: any): boolean => {
     if (a.summary || a.摘要 || a.abstract) return true
     return false
 }
+
+/** 文件管理行/筛选使用的角色与健康状态（纯派生，不写盘）。 */
+const fileHealthMap = computed<Record<string, { role: KbFileRole; states: KbFileHealthState[] }>>(() => {
+    const map: Record<string, { role: KbFileRole; states: KbFileHealthState[] }> = {}
+    const added = new Set((fileChanges.value?.added || []).map(kbFileKey))
+    const modified = new Set((fileChanges.value?.modified || []).map(kbFileKey))
+    const deleted = new Set((fileChanges.value?.deleted || []).map(kbFileKey))
+    for (const f of files.value as any[]) {
+        const key = kbFileKey(f.path)
+        const role = classifyKbFileRole(f, files.value as any[], fileRegistry.value)
+        const stats = fileSliceStats.value[f.path] || { total: 0, ready: 0 }
+        const ext = String(f.extension || '').toLowerCase()
+        const changeType = deleted.has(key) ? 'deleted' : modified.has(key) ? 'modified' : added.has(key) ? 'added' : ''
+        const states = computeKbFileHealth({
+            extension: ext,
+            role,
+            sliceCount: stats.total,
+            embeddedCount: stats.ready,
+            hasSummary: hasFileSummary(f),
+            changeType,
+            hasMarkdownPair: ext === '.md' ? true : hasCorrespondingMd(f, files.value as any[]),
+            convertible: isPdfFile(ext) || isWordFile(ext),
+            record: fileRegistry.value[key] || null,
+        })
+        map[key] = { role, states }
+    }
+    return map
+})
 
 /** 扫描文件摘要状态：统计文件列表中缺少摘要的 Markdown 文档 */
 const scanSummaryStatus = () => {
@@ -4193,7 +4997,7 @@ const ensureIngestionReady = async (sid: string): Promise<boolean> => {
             const AUTO_EMBED_MAX = 200
             if (missingVectors > AUTO_EMBED_MAX) {
                 kb_state.value = store.locales === 'zh'
-                    ? `问题库有 ${missingVectors} 条缺向量（超过自动补全上限 ${AUTO_EMBED_MAX}），本次按已有向量检索；可到「问题」页点「补全向量」。`
+        ? `题库有 ${missingVectors} 条缺向量（超过自动补全上限 ${AUTO_EMBED_MAX}），本次按已有向量检索；可到「题库」页点「补全向量」。`
                     : `${missingVectors} questions lack vectors (auto-embed limit ${AUTO_EMBED_MAX}); retrieving with available vectors. Run "Embed missing" on the Questions page.`
                 console.warn(`[KB] 跳过自动补问题向量：${missingVectors} 条`)
                 return true
@@ -4342,7 +5146,7 @@ const baseNameOf = (p: any) => String(p || '').replace(/\\/g, '/').split('/').po
  * - 只做提示与手动清理，不会自动执行（切片仍保留，避免误删内容）；
  * - 未选择文件夹 / 无构建基准（自动知识库）时为空。
  */
-const missingFiles = computed<string[]>(() => {
+const allMissingFiles = computed<string[]>(() => {
     if (!store.root) return []
     const recorded = Object.keys(buildManifest.value || {})
     if (recorded.length === 0) return []
@@ -4360,6 +5164,131 @@ const missingFiles = computed<string[]>(() => {
         return !(n && haveNames.has(n))
     })
 })
+const missingFiles = computed<string[]>(() => allMissingFiles.value.filter((p) => !fileRegistry.value[kbFileKey(p)]?.ignoredMissing))
+const ignoredMissingFiles = computed<string[]>(() => allMissingFiles.value.filter((p) => !!fileRegistry.value[kbFileKey(p)]?.ignoredMissing))
+
+/** 缺失文件影响预览：不修改任何数据。 */
+const missingFileImpact = (path: string) => {
+    const key = kbFileKey(path)
+    const affectedBlocks = (blocks.value as any[]).filter((b: any) => kbFileKey(b.filePath) === key)
+    const ids = new Set(affectedBlocks.map((b: any) => b.id))
+    const affectedQuestions = (questionBank.value as any[]).filter((q: any) =>
+        (q.srcBlockId && ids.has(q.srcBlockId)) || (q.answerBlocks || []).some((r: any) => r?.blockId && ids.has(r.blockId)))
+    const affectedEntities = Array.from(globalEntities.value.values()).filter((e: any) =>
+        (e.associatedBlocks || []).some((id: string) => ids.has(id)) || (e.evidence || []).some((r: any) => ids.has(r.blockId)))
+    return { path, blocks: affectedBlocks.length, questions: affectedQuestions.length, entities: affectedEntities.length, hasSummary: fileSummaries.value.has(path) || fileIndex.value.has(path) }
+}
+
+const showMissingFileImpact = (path: string) => {
+    const zh = store.locales === 'zh'
+    const im = missingFileImpact(path)
+    ElMessageBox.alert(
+        zh
+            ? `缺失文件：${path}\n\n受影响的数据：\n• 切片 ${im.blocks} 个\n• 问题 ${im.questions} 条\n• 实体 ${im.entities} 个仍引用这些切片\n• 摘要/索引 ${im.hasSummary ? '1 份' : '0 份'}\n\n这些数据目前仍保留；重新定位可恢复路径关联，清理则会移除上述派生数据（实体保留）。`
+            : `Missing file: ${path}\n\nAffected data:\n• ${im.blocks} slices\n• ${im.questions} questions\n• ${im.entities} entities reference these slices\n• ${im.hasSummary ? '1' : '0'} summary/index\n\nNothing has been deleted. Relink restores the path association; cleanup removes derived data but keeps entities.`,
+        zh ? '缺失文件影响预览' : 'Missing-file impact preview', { confirmButtonText: zh ? '知道了' : 'OK' },
+    ).catch(() => {})
+}
+
+const toggleIgnoreMissingFile = (path: string) => {
+    const rec = fileRegistry.value[kbFileKey(path)] || {}
+    const nextIgnored = !rec.ignoredMissing
+    patchFileRegistry(path, { ignoredMissing: nextIgnored })
+    recordFileHistory(path, nextIgnored ? 'missing-ignored' : 'missing-restored', nextIgnored
+        ? (store.locales === 'zh' ? '忽略缺失提醒' : 'Missing-file reminder ignored')
+        : (store.locales === 'zh' ? '恢复缺失提醒' : 'Missing-file reminder restored'))
+}
+
+/** 将缺失的旧路径重新关联到用户选中的文件；自动复制到知识库根目录以保持工作区可携带。 */
+const relinkMissingFile = async (oldPath: string) => {
+    const zh = store.locales === 'zh'
+    if (!store.root) return
+    markKbSelfWrite(60000)
+    const chosen = await getPlatform().dialog.pickFile({
+        properties: ['openFile'],
+    }).catch(() => null)
+    if (!chosen) return
+    let newPath = String(chosen)
+    try {
+        const bytes = await getPlatform().fs.readBinary(newPath)
+        if (!bytes) throw new Error(zh ? '无法读取所选文件' : 'Cannot read selected file')
+        if (!kbPathInsideRoot(store.root, newPath)) {
+            const copied = await getPlatform().fs.copyFile(newPath, store.root)
+            if (!copied?.success || !(copied.newPath || copied.path)) throw new Error(copied?.error || 'copy failed')
+            newPath = String(copied.newPath || copied.path)
+            await refreshFileListPreservingState()
+        }
+        if (!(files.value as any[]).some((f: any) => kbFileKey(f.path) === kbFileKey(newPath))) {
+            await refreshFileListPreservingState()
+        }
+        const oldKey = kbFileKey(oldPath)
+        const newKey = kbFileKey(newPath)
+        if (oldKey === newKey) {
+            // 文件回到原位：只需恢复提醒状态。
+            patchFileRegistry(oldPath, { ignoredMissing: false })
+            ElMessage.success(zh ? '文件已回到原位置，关联保持有效' : 'File is back at its original path')
+            return
+        }
+        let movedBlocks = 0
+        for (const b of blocks.value as any[]) {
+            if (kbFileKey(b.filePath) === oldKey) { b.filePath = newPath; b.path = newPath; movedBlocks++ }
+        }
+        for (const mapRef of [fileSummaries, fileIndex]) {
+            const map = mapRef.value as Map<string, any>
+            for (const k of Array.from(map.keys())) {
+                if (kbFileKey(k) === oldKey) {
+                    const value = map.get(k)
+                    map.delete(k)
+                    map.set(newPath, value)
+                }
+            }
+        }
+        const manifest = buildManifest.value || {}
+        const oldManifestKey = Object.keys(manifest).find((k) => kbFileKey(k) === oldKey)
+        if (oldManifestKey) {
+            const oldEntry = manifest[oldManifestKey]
+            delete manifest[oldManifestKey]
+            manifest[newPath] = { ...oldEntry, hash: undefined }
+        }
+        let movedEntities = 0
+        for (const e of globalEntities.value.values()) {
+            const filesList: string[] = (e as any).associatedFiles || []
+            if (filesList.some((p) => kbFileKey(p) === oldKey)) {
+                ;(e as any).associatedFiles = Array.from(new Set(filesList.map((p) => kbFileKey(p) === oldKey ? newPath : p)))
+                movedEntities++
+            }
+        }
+        const oldRec = fileRegistry.value[oldKey]
+        if (oldRec) {
+            const next = { ...fileRegistry.value }
+            delete next[oldKey]
+            next[newKey] = {
+                ...oldRec, ignoredMissing: false, updatedAt: Date.now(),
+                history: appendKbFileHistory(oldRec, makeKbHistoryEvent('relinked', zh ? '重新定位到新路径' : 'Relinked to a new path', { fromPath: oldPath, toPath: newPath })),
+            }
+            fileRegistry.value = next
+        } else {
+            patchFileRegistry(newPath, { ignoredMissing: false })
+            recordFileHistory(newPath, 'relinked', zh ? '重新定位到新路径' : 'Relinked to a new path', { fromPath: oldPath, toPath: newPath })
+        }
+        // 把深层引用（问题 srcFilePath、实体证据 filePath、关系证据等）一并改为新路径
+        const relinkMappings: KbPathMapping[] = [{ oldPath, newPath }]
+        replaceKbPathStringsDeep(blocks.value, relinkMappings)
+        replaceKbPathStringsDeep(questionBank.value, relinkMappings)
+        replaceKbPathStringsDeep(communityReports.value, relinkMappings)
+        replaceKbPathStringsDeep(testCases.value, relinkMappings)
+        for (const e of globalEntities.value.values()) replaceKbPathStringsDeep(e, relinkMappings)
+        for (const r of globalRelations.value.values()) replaceKbPathStringsDeep(r, relinkMappings)
+        updateOntologyViewer()
+        updateEntityCards()
+        fileChanges.value = { added: [], modified: [], deleted: [] }
+        kb_state.value = zh ? `已重新定位：${kbFileBaseName(oldPath)} → ${kbFileBaseName(newPath)}，更新 ${movedBlocks} 个切片、${movedEntities} 个实体关联` : `Relinked ${kbFileBaseName(oldPath)} → ${kbFileBaseName(newPath)} (${movedBlocks} slices, ${movedEntities} entities)`
+        ElMessage.success(kb_state.value)
+        markKbSelfWrite(1500)
+    } catch (e: any) {
+        ElMessage.error(String(e?.message || e || (zh ? '重新定位失败' : 'Relink failed')))
+    }
+}
 
 /**
  * 清理「缺失文件」相关的数据（需确认）：切片 / 问题 / 文件摘要 / 构建清单条目，
@@ -4397,6 +5326,12 @@ const cleanupMissingFiles = async () => {
         fileIndex.value.delete(p)
         fileSummaries.value.delete(p)
         delete buildManifest.value[p]
+        const rk = kbFileKey(p)
+        if (fileRegistry.value[rk]) {
+            const next = { ...fileRegistry.value }
+            delete next[rk]
+            fileRegistry.value = next
+        }
     }
     // 实体：去掉被删切片的关联引用（实体保留为孤立概念，避免推理结果凭空消失）
     for (const e of globalEntities.value.values()) {
@@ -5355,11 +6290,15 @@ const save = async function(opts?: { targetPath?: string }){
                 id: entity.id,
                 name: entity.name,
                 type: entity.type,
+                ...((entity as any).typeCandidate ? { typeCandidate: (entity as any).typeCandidate } : {}),
+                ...((entity as any).typeResolution ? { typeResolution: (entity as any).typeResolution } : {}),
+                ...(Array.isArray(entity.facts) && entity.facts.length ? { facts: entity.facts } : {}),
                 nodeType: entity.nodeType,
                 layer: entity.layer,
                 description: entity.description,
                 associatedBlocks: entity.associatedBlocks,
-                associatedFiles: entity.associatedFiles
+                associatedFiles: entity.associatedFiles,
+                ...knowledgeMetaOf(entity),
             })),
             relations: Array.from(globalRelations.value.entries()).map(([key, relation]) => ({
                 key: key,
@@ -5369,7 +6308,9 @@ const save = async function(opts?: { targetPath?: string }){
                 type: relation.type,
                 layer: relation.layer,
                 description: relation.description,
-                sourceBlocks: relation.sourceBlocks
+                sourceBlocks: relation.sourceBlocks,
+                strength: relation.strength,
+                ...knowledgeMetaOf(relation),
             })),
             entityToBlocksIndex: Array.from(entityToBlocksIndex.value.entries()).map(([entityName, blockIds]) => ({
                 entityName: entityName,
@@ -5384,11 +6325,15 @@ const save = async function(opts?: { targetPath?: string }){
             id: entity.id,
             name: entity.name,
             type: entity.type,
+            ...((entity as any).typeCandidate ? { typeCandidate: (entity as any).typeCandidate } : {}),
+            ...((entity as any).typeResolution ? { typeResolution: (entity as any).typeResolution } : {}),
+            ...(Array.isArray(entity.facts) && entity.facts.length ? { facts: entity.facts } : {}),
             nodeType: entity.nodeType,
             layer: entity.layer,
             description: entity.description,
             associatedBlocks: entity.associatedBlocks,
-            associatedFiles: entity.associatedFiles
+            associatedFiles: entity.associatedFiles,
+            ...knowledgeMetaOf(entity),
         })),
         relations: Array.from(globalRelations.value.entries()).map(([key, relation]) => ({
             key: key,
@@ -5398,7 +6343,9 @@ const save = async function(opts?: { targetPath?: string }){
             type: relation.type,
             layer: relation.layer,
             description: relation.description,
-            sourceBlocks: relation.sourceBlocks
+            sourceBlocks: relation.sourceBlocks,
+            strength: relation.strength,
+            ...knowledgeMetaOf(relation),
         })),
         entityToBlocksIndex: Array.from(entityToBlocksIndex.value.entries()).map(([entityName, blockIds]) => ({
             entityName: entityName,
@@ -5432,6 +6379,10 @@ const save = async function(opts?: { targetPath?: string }){
             summaryWeight: model.value.summaryWeight,
             sliceWeight: model.value.sliceWeight,
             ontologyBatchSize: model.value.ontologyBatchSize,
+            // 类型 Schema 随知识库保存；含别名、来源范围与事实/检索/关系行为，旧版可忽略。
+            knowledgeSchema: normalizeKnowledgeSchema(model.value.knowledgeSchema, String(model.value.ontologyEntityTypes || LEGACY_ENTITY_TYPES_SEED)),
+            // 文件角色/来源指纹/转换稿保护与最近旧稿备份；体积远小于切片，随 .kb 一起携带。
+            fileRegistry: JSON.parse(JSON.stringify(fileRegistry.value || {})),
             // 提取问题时是否边推理边向量化（默认 false：推理结束后统一补一次，避免反复切换嵌入模型）
             extractEmbedQuestions: !!model.value.extractEmbedQuestions,
             // 实体链接是否允许 LLM 兜底匹配（默认 true）
@@ -5821,6 +6772,13 @@ const loadKnowledgeBases = async function(index?: number) {
         if (saveData.config.ontologyBatchSize !== undefined) {
             model.value.ontologyBatchSize = saveData.config.ontologyBatchSize
         }
+        // 新版读取自己的类型 Schema；旧 .kb 没有该字段时从旧实体类型提示词迁移，不继承上一个知识库的临时 schema。
+        model.value.knowledgeSchema = saveData.config.knowledgeSchema
+            ? normalizeKnowledgeSchema(saveData.config.knowledgeSchema)
+            : createKnowledgeSchemaFromLegacy(String(model.value.ontologyEntityTypes || LEGACY_ENTITY_TYPES_SEED))
+        fileRegistry.value = saveData.config.fileRegistry && typeof saveData.config.fileRegistry === 'object'
+            ? JSON.parse(JSON.stringify(saveData.config.fileRegistry))
+            : {}
         if (saveData.config.extractEmbedQuestions !== undefined) {
             model.value.extractEmbedQuestions = !!saveData.config.extractEmbedQuestions
         }
@@ -5867,11 +6825,15 @@ const loadKnowledgeBases = async function(index?: number) {
                     id: entityData.id,
                     name: entityData.name,
                     type: entityData.type || 'entity',
+                    ...(entityData.typeCandidate ? { typeCandidate: entityData.typeCandidate } : {}),
+                    ...(entityData.typeResolution ? { typeResolution: entityData.typeResolution } : {}),
+                    ...(Array.isArray(entityData.facts) && entityData.facts.length ? { facts: entityData.facts } : {}),
                     nodeType: entityData.nodeType || entityData.type || 'entity',
                     layer: entityData.layer || 'data',
                     description: entityData.description,
                     associatedBlocks: entityData.associatedBlocks,
-                    associatedFiles: entityData.associatedFiles
+                    associatedFiles: entityData.associatedFiles,
+                    ...knowledgeMetaOf(entityData),
                 }
                 globalEntities.value.set(entityData.key || entityData.name.toLowerCase(), entity)
             }
@@ -5884,7 +6846,9 @@ const loadKnowledgeBases = async function(index?: number) {
                     type: relationData.type,
                     layer: relationData.layer,
                     description: relationData.description,
-                    sourceBlocks: relationData.sourceBlocks || []
+                    sourceBlocks: relationData.sourceBlocks || [],
+                    strength: relationData.strength,
+                    ...knowledgeMetaOf(relationData),
                 }
                 globalRelations.value.set(relationData.key, relation)
             }
@@ -5948,6 +6912,7 @@ const loadKnowledgeBases = async function(index?: number) {
             // 恢复本体数据和社区数据后再更新视图（确保 communityId 能写入节点）
             updateOntologyViewer()
             updateEntityCards()
+            reconcileEntityTypesWithSchema()
             // 知识库概况（本体/社区等）由问答页底部状态栏显示，此处不再弹通知
         } else {
             kb_state.value = (store.locales === 'zh' ? 
@@ -5982,11 +6947,15 @@ const loadKnowledgeBases = async function(index?: number) {
                         id: entityData.id,
                         name: entityData.name,
                         type: entityData.type || 'entity',
+                        ...(entityData.typeCandidate ? { typeCandidate: entityData.typeCandidate } : {}),
+                        ...(entityData.typeResolution ? { typeResolution: entityData.typeResolution } : {}),
+                        ...(Array.isArray(entityData.facts) && entityData.facts.length ? { facts: entityData.facts } : {}),
                         nodeType: entityData.nodeType || entityData.type || 'entity',
                         layer: entityData.layer || 'data',
                         description: entityData.description,
                         associatedBlocks: entityData.associatedBlocks,
-                        associatedFiles: entityData.associatedFiles
+                        associatedFiles: entityData.associatedFiles,
+                        ...knowledgeMetaOf(entityData),
                     }
                     globalEntities.value.set(entityData.key, entity)
                 }
@@ -5999,7 +6968,9 @@ const loadKnowledgeBases = async function(index?: number) {
                         type: relationData.type,
                         layer: relationData.layer,
                         description: relationData.description,
-                        sourceBlocks: relationData.sourceBlocks
+                        sourceBlocks: relationData.sourceBlocks || [],
+                        strength: relationData.strength,
+                        ...knowledgeMetaOf(relationData),
                     }
                     globalRelations.value.set(relationData.key, relation)
                 }
@@ -6010,6 +6981,7 @@ const loadKnowledgeBases = async function(index?: number) {
                 
                 updateOntologyViewer()
                 updateEntityCards()
+                reconcileEntityTypesWithSchema()
             }
             
             // 与「问题提取」一致：加载到未完成/进行中的本体构建进度时不自动继续，
@@ -6219,6 +7191,7 @@ const openKbByPath = async (path: string) => {
 
 /** 初始化是否已完成（init 内含工作区文件扫描，期间不让 onActivated 抢先消费打开标记，避免列表重建后丢选中的知识库） */
 let kbInitDone = false
+const pendingKbCitation = ref<{ kbPath?: string; blockId?: string; filePath?: string; nonce: number } | null>(null)
 
 /** 消费 store.kbPathToOpen 标记并加载对应的知识库文件（文件关联双击 / 知识管理打开 .kb） */
 const openExternalKb = async () => {
@@ -6235,6 +7208,8 @@ const openExternalKb = async () => {
         const loaded = isKbLoaded.value && cur && String(cur.path || '').toLowerCase() === path.toLowerCase()
         if (loaded) {
             ElMessage.success(isZhKb ? `已打开知识库: ${label}` : `Opened knowledge base: ${label}`)
+            await nextTick()
+            tryLocatePendingCitation()
             return true
         } else {
             // 未加载成功：把具体原因（loadKnowledgeBases 写入的 kb_state）回显给用户，避免“看起来没反应”
@@ -6254,6 +7229,13 @@ const openExternalKb = async () => {
 watch(() => store.kbPathToOpen, (val) => {
     if (val) openExternalKb()
 })
+// P0：主页“知识召回”点来源 → 等目标库加载完 → 定位原切片。
+watch(() => store.kbCitationToOpen, (req) => {
+    if (!req) return
+    pendingKbCitation.value = req
+    store.kbCitationToOpen = null
+    if (isKbLoaded.value) nextTick(() => tryLocatePendingCitation())
+})
 
 function cleanupScrollListener() {
     const container = document.querySelector('.blocks')
@@ -6268,11 +7250,25 @@ interface OntologyEntity {
   id: string
   name: string
   type: string
+  /** 原始返回类型不是当前 schema 的正式类型时保留为候选（type 则是安全回退的正式类型） */
+  typeCandidate?: string
+  typeResolution?: 'declared' | 'alias' | 'default' | 'candidate' | 'out-of-scope'
+  /** 仅 schema 开启事实抽取的类型保存实体级事实 */
+  facts?: KbEntityFact[]
   nodeType: string
   layer: string
   description: string
   associatedBlocks: string[]
   associatedFiles: string[]
+  origin?: KbKnowledgeOrigin
+  verification?: KbEvidenceVerification
+  createdAt?: number
+  updatedAt?: number
+  reviewedAt?: number
+  reviewNote?: string
+  descriptionAuthor?: 'human' | 'llm'
+  evidence?: KbEvidenceRef[]
+  history?: KbReviewEvent[]
 }
 
 interface OntologyRelation {
@@ -6283,6 +7279,16 @@ interface OntologyRelation {
   layer: string
   description: string
   sourceBlocks: string[]
+  strength?: number
+  origin?: KbKnowledgeOrigin
+  verification?: KbEvidenceVerification
+  createdAt?: number
+  updatedAt?: number
+  reviewedAt?: number
+  reviewNote?: string
+  descriptionAuthor?: 'human' | 'llm'
+  evidence?: KbEvidenceRef[]
+  history?: KbReviewEvent[]
 }
 
 const globalEntities = ref<Map<string, OntologyEntity>>(new Map())
@@ -6293,10 +7299,23 @@ const entityToBlocksIndex = ref<Map<string, Set<string>>>(new Map())
 const entityCards = ref<Array<{
   id: string
   name: string
+  type: string
+  typeCandidate?: string
+  typeResolution?: string
+  facts?: KbEntityFact[]
   description: string
   layer: string
   associatedBlocks: string[]
   associatedFiles: string[]
+  origin?: KbKnowledgeOrigin
+  verification?: KbEvidenceVerification
+  createdAt?: number
+  updatedAt?: number
+  reviewedAt?: number
+  reviewNote?: string
+  descriptionAuthor?: 'human' | 'llm'
+  evidence?: KbEvidenceRef[]
+  history?: KbReviewEvent[]
 }>>([])
 
 const selectedEntityForCards = ref<OntologyEntity | null>(null)
@@ -6333,7 +7352,9 @@ const handleCardSearch = () => {
     
     filteredEntityCards.value = entityCards.value.filter(card => 
         card.name.toLowerCase().includes(keyword) || 
-        card.description.toLowerCase().includes(keyword)
+        card.description.toLowerCase().includes(keyword) ||
+        String((card as any).type || '').toLowerCase().includes(keyword) ||
+        String((card as any).typeCandidate || '').toLowerCase().includes(keyword)
     )
 }
 
@@ -6350,7 +7371,7 @@ const batchReasoningAllCards = async () => {
     )
     
     if (batchReasoningQueue.value.length === 0) {
-        kb_state.value = store.locales === 'zh' ? '所有卡片都已有描述' : 'All cards already have descriptions'
+        kb_state.value = store.locales === 'zh' ? '所有百科条目都已有描述' : 'All encyclopedia entries already have descriptions'
         return
     }
     
@@ -6358,7 +7379,7 @@ const batchReasoningAllCards = async () => {
     batchReasoningCurrentIndex.value = 0
     
     kb_state.value = store.locales === 'zh' ?
-        `开始批量推理 ${batchReasoningQueue.value.length} 个卡片...` :
+        `开始批量推理 ${batchReasoningQueue.value.length} 个百科条目...` :
         `Starting batch reasoning for ${batchReasoningQueue.value.length} cards...`
     
     for (let i = 0; i < batchReasoningQueue.value.length; i++) {
@@ -6385,7 +7406,7 @@ const batchReasoningAllCards = async () => {
     handleCardSearch()
     
     kb_state.value = store.locales === 'zh' ?
-        `批量推理完成！共处理 ${batchReasoningCurrentIndex.value} 个卡片` :
+        `批量推理完成！共处理 ${batchReasoningCurrentIndex.value} 个百科条目` :
         `Batch reasoning completed! Processed ${batchReasoningCurrentIndex.value} cards`
 }
 
@@ -6425,6 +7446,13 @@ const reasonSingleCardFromDetail = async () => {
 const reasonEntityDescription = async (entity: OntologyEntity, card?: any) => {
     const entityId = entity.id
     const cardId = card?.id || entityId
+    Object.assign(entity, knowledgeMetaOf(entity))
+    if (entity.descriptionAuthor === 'human' || entity.verification === 'verified' || entity.verification === 'disputed') {
+        kb_state.value = store.locales === 'zh'
+            ? `“${entity.name}”的描述是人工编辑、已核对或有争议内容，AI 推理不会覆盖；如需重新生成请先恢复为待核对。`
+            : `The description of "${entity.name}" is edited, verified or disputed; AI reasoning will not overwrite it.`
+        return
+    }
     
     reasoningCardsSet.value.add(cardId)
     if (selectedEntityForCards.value?.id === entity.id) {
@@ -6432,18 +7460,18 @@ const reasonEntityDescription = async (entity: OntologyEntity, card?: any) => {
     }
     
     try {
-        // 获取所有关联切片的内容
+        // 获取所有关联切片的内容；同时保留实际用于推理的 block 列表以供来源校验。
         const associatedBlocksContent: string[] = []
+        const usedEvidenceBlocks: any[] = []
         for (const blockId of entity.associatedBlocks || []) {
             const block = blocks.value.find((b: any) => b.id === blockId)
             if (block && block.A) {
                 associatedBlocksContent.push(block.A)
+                usedEvidenceBlocks.push(block)
             }
         }
         
         if (associatedBlocksContent.length === 0) {
-            entity.description = store.locales === 'zh' ? '无关联切片，无法生成描述' : 'No associated blocks, cannot generate description'
-            globalEntities.value.set(entity.name.toLowerCase(), entity)
             kb_state.value = store.locales === 'zh' ?
                 `实体"${entity.name}"没有关联切片` :
                 `Entity "${entity.name}" has no associated blocks`
@@ -6456,8 +7484,18 @@ const reasonEntityDescription = async (entity: OntologyEntity, card?: any) => {
             combinedContent = combinedContent.substring(0, 8000) + '...'
         }
         
-        // 使用 GraphRAG 风格的描述提示词
-        const entityTypeDescriptors = model.value.ontologyEntityTypes || '概念、对象、事物、主体、人物、组织、地点等'
+        // 使用 GraphRAG 风格的描述提示词：把该实体的实际类型与说明放在最前，再附可用类型参考。
+        const descriptionSchema = getKnowledgeSchema()
+        const actualType = resolveKbEntityType(String((entity as any).typeCandidate || entity.type || ''), descriptionSchema, {
+          filePaths: entity.associatedFiles || [],
+        })
+        const actualTypeDesc = actualType.definition?.description ? `${store.locales === 'zh' ? '：' : ': '}${actualType.definition.description}` : ''
+        const actualTypeLine = store.locales === 'zh'
+          ? `当前实体的类型是「${actualType.type}」${actualTypeDesc}${actualType.candidate ? `（原始类型「${actualType.candidate}」仍为待确认候选）` : ''}。\n`
+          : `This entity's type is "${actualType.type}"${actualTypeDesc}${actualType.candidate ? ` (raw type "${actualType.candidate}" is still an unconfirmed candidate)` : ''}.\n`
+        const entityTypeDescriptors = actualTypeLine + (formatKnowledgeSchemaForPrompt(descriptionSchema, {
+          filePaths: entity.associatedFiles || [],
+        }) || model.value.ontologyEntityTypes || '概念、对象、事物、主体、人物、组织、地点等')
         const descriptionPrompt = buildEntityDescriptionPrompt({
           entityName: entity.name,
           entityTypes: entityTypeDescriptors,
@@ -6477,7 +7515,18 @@ const reasonEntityDescription = async (entity: OntologyEntity, card?: any) => {
             description = description.substring(0, 500) + '...'
         }
         
+        const now = Date.now()
         entity.description = description
+        entity.descriptionAuthor = 'llm'
+        entity.origin = entity.origin === 'legacy-unknown' ? 'llm' : entity.origin
+        entity.verification = 'unverified'
+        entity.createdAt = entity.createdAt || now
+        entity.updatedAt = now
+        entity.evidence = buildKbEvidenceRefsFromBlocks(usedEvidenceBlocks, entity.name, { at: now, idPrefix: 'ev-description' })
+        appendKnowledgeHistory(entity, {
+            actor: 'llm', action: 'ai-description-reasoned', to: 'unverified',
+            note: `由 ${usedEvidenceBlocks.length} 个关联切片生成；证据为各切片中与实体相关的原文片段`,
+        })
         globalEntities.value.set(entity.name.toLowerCase(), entity)
         
         kb_state.value = store.locales === 'zh' ?
@@ -6486,8 +7535,7 @@ const reasonEntityDescription = async (entity: OntologyEntity, card?: any) => {
             
     } catch (error) {
         console.error('推理实体描述失败:', error)
-        entity.description = store.locales === 'zh' ? '描述生成失败，请重试' : 'Description generation failed, please retry'
-        globalEntities.value.set(entity.name.toLowerCase(), entity)
+        // 失败时保留已有描述和证据，不把错误提示写入知识内容。
         kb_state.value = store.locales === 'zh' ?
             `为"${entity.name}"生成描述失败: ${error}` :
             `Failed to generate description for "${entity.name}": ${error}`
@@ -6505,10 +7553,15 @@ const updateEntityCards = () => {
     cards.push({
       id: entity.id,
       name: entity.name,
+      type: entity.type || '',
+      ...((entity as any).typeCandidate ? { typeCandidate: (entity as any).typeCandidate } : {}),
+      ...((entity as any).typeResolution ? { typeResolution: (entity as any).typeResolution } : {}),
+      facts: Array.isArray(entity.facts) ? entity.facts : [],
       description: entity.description || '无描述',
       layer: entity.layer,
       associatedBlocks: entity.associatedBlocks || [],
-      associatedFiles: entity.associatedFiles || []
+      associatedFiles: entity.associatedFiles || [],
+      ...knowledgeMetaOf(entity),
     })
   }
   entityCards.value = cards
@@ -6773,7 +7826,7 @@ const processSingleFileWithBatchProgress = async (filePath: string, fileIndex: n
         }
         
         if (batchResult.relations.length > 0) {
-            await mergeRelationsToGlobal(batchResult.relations, filePath)
+            await mergeRelationsToGlobal(batchResult.relations, filePath, batch)
         }
         
         if (batchResult.entities.length > 0 || batchResult.relations.length > 0) {
@@ -6781,6 +7834,32 @@ const processSingleFileWithBatchProgress = async (filePath: string, fileIndex: n
             updateEntityCards()
         }
     }
+}
+
+const tryLocatePendingCitation = () => {
+    const req = pendingKbCitation.value
+    if (!req) return false
+    const loadedPath = String(currentKbPath.value || lastLoadedKbPath || '')
+    if (req.kbPath && loadedPath && loadedPath.toLowerCase() !== req.kbPath.toLowerCase()) return false
+    if (!isKbLoaded.value || !blocks.value.length) return false
+    const target = blocks.value.find((b: any) => b.id === req.blockId)
+    if (!target) {
+        pendingKbCitation.value = null
+        kb_state.value = store.locales === 'zh'
+            ? '原切片已不在当前知识库中（可能已重新切片或来自旧版本），无法定位。'
+            : 'The original slice is no longer in this knowledge base.'
+        ElMessage.warning(kb_state.value)
+        return false
+    }
+    const idx = blocks.value.findIndex((b: any) => b.id === target.id)
+    documentName.value = '全部'
+    sliceSearchKeyword.value = ''
+    // 切片列表分 40 条一页：目标在已加载范围外时先扩到目标位置，再滚动高亮。
+    displayedCount.value = Math.max(displayedCount.value, idx + 1)
+    viewMode.value = 'slice'
+    pendingKbCitation.value = null
+    nextTick(() => setTimeout(() => viewBlockContent(target), 80))
+    return true
 }
 
 const extractOntologyFromBatch = async (content: string, blocks: any[], contextOntology?: { entities: any[], relations: any[] }) => {
@@ -6808,8 +7887,12 @@ ${topRelations.map((r: any) => `- ${r.source} → ${r.target} (${r.type})`).join
 `
     }
     
-    const entityTypes = model.value.ontologyEntityTypes || '概念、对象、事物、主体、人物、组织、地点等'
-    const relationTypes = model.value.ontologyRelationTypes || '- **is_a**：继承关系。例如："医疗保险" is_a "保险合同"\n- **part_of**：组成关系。例如："保险条款" part_of "保险合同"\n- **depends_on**：依赖关系。例如："理赔" depends_on "保险合同"\n- **related_to**：一般关联关系\n- **contains**：包含关系'
+    const entityTypes = formatKnowledgeSchemaForPrompt(getKnowledgeSchema(), {
+      filePath: blocks[0]?.filePath || '',
+      fileName: blocks[0]?.label || '',
+      extension: blocks[0]?.extension || '',
+    }) || model.value.ontologyEntityTypes || '概念、对象、事物、主体、人物、组织、地点等'
+    const relationTypes = model.value.ontologyRelationTypes || DEFAULT_KB_RELATION_TYPES_TEXT
 
     // 使用 GraphRAG 风格的提示词构建
     const systemPrompt = buildExtractionSystemPrompt({
@@ -6844,8 +7927,10 @@ ${topRelations.map((r: any) => `- ${r.source} → ${r.target} (${r.type})`).join
     let lastErr: any = null
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
-        const userContent = content.substring(0, 6000) + (attempt > 1
-          ? `\n\n[注意] 你上一次的输出不是合法 JSON。请只输出一个严格合法的 JSON 对象：{"entities":[{"name":"实体名","type":"类型","description":"描述"}],"relations":[{"source":"源实体","target":"目标实体","type":"关系code","description":"描述"}]}。不要 Markdown 代码围栏、不要注释、不要任何其它文字。`
+        // 原文必须带稳定 blockId 交给模型；evidence.quote 之后会被逐条验证确实存在于对应切片。
+        const evidenceInput = blocks.map((b: any) => `[blockId: ${b.id}]\n${String(b.A || '')}`).join('\n\n---\n\n')
+        const userContent = (evidenceInput || content).substring(0, 8000) + (attempt > 1
+          ? `\n\n[注意] 你上一次的输出不是合法 JSON。请只输出一个严格合法的 JSON 对象：{"entities":[{"name":"实体名","type":"类型","description":"描述","evidence":[{"blockId":"上面给出的 blockId","quote":"该块中逐字连续的原文"}]}],"relations":[{"source":"源实体","target":"目标实体","type":"关系code","description":"描述","strength":5,"evidence":[{"blockId":"上面给出的 blockId","quote":"明确陈述该关系的原文"}]}]}。找不到原文依据时 evidence 用 []。不要 Markdown 代码围栏、不要注释、不要任何其它文字。`
           : '')
         const response = await kbChat([
           { role: 'system', content: systemPrompt },
@@ -6859,20 +7944,29 @@ ${topRelations.map((r: any) => `- ${r.source} → ${r.target} (${r.type})`).join
           ).map((e: any) => ({
               name: e.name.trim(),
               type: e.type || '概念',
-              description: (e.description || '').trim()
+              description: (e.description || '').trim(),
+              evidence: Array.isArray(e.evidence) ? e.evidence : [],
+              facts: Array.isArray(e.facts) ? e.facts : [],
           }))
           
           // 验证关系 - 需要源、目标和类型
+          const relationDefinitionText = String(model.value?.ontologyRelationTypes || '')
           const validRelations: ExtractedRelation[] = (result.relations || []).filter((r: any) => 
               r.source && typeof r.source === 'string' && r.source.trim().length > 0 &&
               r.target && typeof r.target === 'string' && r.target.trim().length > 0
-          ).map((r: any) => ({
-              source: r.source.trim(),
-              target: r.target.trim(),
-              type: r.type || 'related_to',
-              description: (r.description || '').trim(),
-              strength: Math.min(10, Math.max(1, Math.round(r.strength || 5)))
-          }))
+          ).map((r: any) => {
+              const rawType = String(r.type || '').trim()
+              // 模型可能输出中文名称/别名/大小写变体：归一到定义中的稳定 code
+              const type = canonicalizeKbRelationType(relationDefinitionText, rawType) || normalizeKbRelationCode(rawType) || 'related_to'
+              return {
+                  source: r.source.trim(),
+                  target: r.target.trim(),
+                  type,
+                  description: (r.description || '').trim(),
+                  strength: Math.min(10, Math.max(1, Math.round(r.strength || 5))),
+                  evidence: Array.isArray(r.evidence) ? r.evidence : []
+              }
+          })
           
           // 如果有新增实体不在当前实体列表中，保留关系（可能在全局中有）
           return { entities: validEntities, relations: validRelations }
@@ -6928,6 +8022,7 @@ const calculateStringSimilarity = (str1: string, str2: string): number => {
 
 const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: string, fileBlocks: any[]): Promise<number> => {
     let addedCount = 0
+    const now = Date.now()
     
     for (const newEntity of newEntities) {
         if (!newEntity.name || typeof newEntity.name !== 'string') {
@@ -6937,6 +8032,14 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
         
         const key = newEntity.name.toLowerCase()
         const existing = globalEntities.value.get(key)
+        const evidenceResult = buildKbEvidenceRefs(newEntity.evidence, fileBlocks, { at: now, idPrefix: 'ev-entity' })
+        const schema = getKnowledgeSchema()
+        const sourceCtx = { filePath }
+        const rawType = String(newEntity.type || '').trim()
+        const resolved = resolveKbEntityType(rawType, schema, sourceCtx)
+        // 候选/越界类型先隔离：即使回退类型的 extractFacts=true，也不为未知类型保存事实，批准后重抽取再生效。
+        const factsAllowed = resolved.status !== 'candidate' && resolved.status !== 'out-of-scope' && resolved.definition?.extractFacts === true
+        const facts = normalizeKbEntityFacts(newEntity.facts, factsAllowed)
         
         const matchedBlockIds: string[] = []
         for (const block of fileBlocks) {
@@ -6949,6 +8052,9 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
                 }
             }
         }
+        for (const ref of evidenceResult.refs) {
+            if (!matchedBlockIds.includes(ref.blockId)) matchedBlockIds.push(ref.blockId)
+        }
         
         if (matchedBlockIds.length === 0) {
             // 方案 A（更严）：字面零命中不再丢弃——保留该概念为孤立实体节点，避免推理出的概念凭空消失，便于后续手动补关联
@@ -6959,16 +8065,39 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
             const entity: OntologyEntity = {
                 id: shortId('entity'),
                 name: newEntity.name,
-                type: newEntity.type || '概念',       // 使用 LLM 识别的类型
+                type: resolved.type,
+                ...(resolved.status === 'candidate' || resolved.status === 'out-of-scope'
+                    ? { typeCandidate: String(resolved.candidate || rawType), typeResolution: resolved.status }
+                    : { typeResolution: resolved.status }),
+                facts,
                 nodeType: 'entity',
                 layer: 'data',
                 description: newEntity.description || '',
                 associatedBlocks: matchedBlockIds,
-                associatedFiles: [filePath]
+                associatedFiles: [filePath],
+                ...newKnowledgeMeta('llm', {
+                    createdAt: now,
+                    updatedAt: now,
+                    descriptionAuthor: 'llm',
+                    evidence: evidenceResult.refs,
+                    history: [{
+                        at: now,
+                        actor: 'llm',
+                        action: 'extracted',
+                        note: `${resolved.status === 'candidate' || resolved.status === 'out-of-scope' ? `原始类型「${resolved.candidate || rawType}」作为候选，暂归「${resolved.type}」` : `类型「${resolved.type}」${resolved.status === 'alias' ? '（别名规范化）' : ''}`}${evidenceResult.rejected ? `；${evidenceResult.rejected} 条摘录未通过原文校验，已忽略` : ''}${facts.length ? `；抽取 ${facts.length} 条事实` : ''}`,
+                    }],
+                }),
             }
             globalEntities.value.set(key, entity)
             addedCount++
         } else {
+            Object.assign(existing, knowledgeMetaOf(existing))
+            if (!Array.isArray(existing.evidence)) existing.evidence = []
+            if (!Array.isArray(existing.history)) existing.history = []
+            const beforeVerification = existing.verification
+            const protectedDescription = existing.descriptionAuthor === 'human'
+                || existing.verification === 'verified' || existing.verification === 'disputed'
+            let descriptionUpdated = false
             let newAssociations = 0
             for (const blockId of matchedBlockIds) {
                 if (!existing.associatedBlocks.includes(blockId)) {
@@ -6981,15 +8110,65 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
                 existing.associatedFiles.push(filePath)
             }
             
-            // 合并描述：优先使用更详细的
-            if (newEntity.description && newEntity.description.length > existing.description.length) {
+            // 重新抽取只更新未核对的 AI 描述；人工编辑、已核对或有争议的内容必须保留。
+            if (!protectedDescription && newEntity.description && newEntity.description.length > existing.description.length) {
                 existing.description = newEntity.description
+                existing.descriptionAuthor = 'llm'
+                existing.origin = existing.origin === 'legacy-unknown' ? 'llm' : existing.origin
+                existing.verification = 'unverified'
+                existing.createdAt = existing.createdAt || now
+                existing.updatedAt = now
+                appendKnowledgeHistory(existing, { actor: 'llm', action: 'ai-description-updated', from: beforeVerification, to: 'unverified', note: '更详细的新抽取描述' })
+                descriptionUpdated = true
+            } else if (protectedDescription && newEntity.description && newEntity.description !== existing.description) {
+                appendKnowledgeHistory(existing, { actor: 'llm', action: 'ai-candidate-skipped', note: '人工编辑/已核对/有争议的描述未被重新抽取覆盖' })
             }
             
-            // 更新实体类型（如果之前未分类）
-            if (newEntity.type && (existing.type === 'entity' || existing.type === '概念')) {
-                existing.type = newEntity.type
+            // 类型按 schema 规范化：未知/越界类型记为候选，不静默成为正式类型。
+            const existingCandidate = String((existing as any).typeCandidate || '')
+            if (resolved.status === 'candidate' || resolved.status === 'out-of-scope') {
+                if (!existingCandidate && (existing.type === 'entity' || existing.type === schema.defaultType)) {
+                    existing.type = resolved.type
+                    ;(existing as any).typeCandidate = String(resolved.candidate || rawType)
+                    ;(existing as any).typeResolution = resolved.status
+                }
+            } else if (resolved.status === 'declared' || resolved.status === 'alias') {
+                if (!existingCandidate && (existing.type === 'entity' || existing.type === schema.defaultType || existing.type === '概念')) {
+                    existing.type = resolved.type
+                    ;(existing as any).typeResolution = resolved.status
+                } else if (existingCandidate) {
+                    // 新批次明确使用了已声明类型：候选可升级为正式类型
+                    existing.type = resolved.type
+                    delete (existing as any).typeCandidate
+                    ;(existing as any).typeResolution = resolved.status
+                }
+            } else if (!existingCandidate && (existing.type === 'entity' || existing.type === '概念')) {
+                existing.type = resolved.type
+                ;(existing as any).typeResolution = resolved.status
             }
+            if (facts.length) {
+                const merged = normalizeKbEntityFacts([...(Array.isArray(existing.facts) ? existing.facts : []), ...facts], true)
+                if (merged.length !== (existing.facts?.length || 0)) {
+                    existing.facts = merged
+                    existing.updatedAt = now
+                    appendKnowledgeHistory(existing, { actor: 'llm', action: 'facts-extracted', note: `合并实体事实 ${facts.length} 条（类型允许事实抽取）` })
+                }
+            }
+
+            // 未被保护时证据只增不减；同一 blockId+引文+版本自动去重。
+            if (!protectedDescription && evidenceResult.refs.length) {
+                const seen = new Set(existing.evidence.map((r) => `${r.blockId}\u0000${r.quote}\u0000${r.blockHash}`))
+                let addedEvidence = 0
+                for (const ref of evidenceResult.refs) {
+                    const sig = `${ref.blockId}\u0000${ref.quote}\u0000${ref.blockHash}`
+                    if (!seen.has(sig)) { existing.evidence.push(ref); seen.add(sig); addedEvidence++ }
+                }
+                if (addedEvidence) {
+                    existing.updatedAt = now
+                    appendKnowledgeHistory(existing, { actor: 'llm', action: 'evidence-added', note: `新增 ${addedEvidence} 条证据${evidenceResult.rejected ? `；${evidenceResult.rejected} 条未通过原文校验` : ''}` })
+                }
+            }
+            if (descriptionUpdated) existing.descriptionAuthor = 'llm'
             
             globalEntities.value.set(key, existing)
         }
@@ -7003,11 +8182,14 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
         }
     }
     
+    refreshKnowledgeSchemaCandidates(getKnowledgeSchema())
+    updateEntityCards()
     return addedCount
 }
 
-const mergeRelationsToGlobal = async (newRelations: ExtractedRelation[], filePath: string): Promise<number> => {
+const mergeRelationsToGlobal = async (newRelations: ExtractedRelation[], filePath: string, fileBlocks: any[] = []): Promise<number> => {
     let addedCount = 0
+    const now = Date.now()
     
     for (const newRel of newRelations) {
         const sourceKey = newRel.source?.toLowerCase()
@@ -7037,28 +8219,83 @@ const mergeRelationsToGlobal = async (newRelations: ExtractedRelation[], filePat
         if (!sourceEntity || !targetEntity) {
             continue
         }
+        // 候选类型的实体尚未成为正式知识：不写入正式关系，批准类型后重新抽取即可建立。
+        if ((sourceEntity as any).typeCandidate || (targetEntity as any).typeCandidate) {
+            console.warn(`跳过关系 ${sourceEntity.name} -[${newRel.type || 'related_to'}]-> ${targetEntity.name}：端点仍是候选类型`)
+            continue
+        }
         
-        const relKey = `${sourceEntity.id}|${targetEntity.id}|${newRel.type}`
+        const relationDefinitionText = String(model.value?.ontologyRelationTypes || '')
+        const rawRelationType = String(newRel.type || 'related_to').trim() || 'related_to'
+        const relationType = canonicalizeKbRelationType(relationDefinitionText, rawRelationType)
+            || normalizeKbRelationCode(rawRelationType)
+            || 'related_to'
+        // 类型的“允许关系”是硬约束：源、目标任一不允许就不写入关系（包括证据）。
+        if (!isKbRelationAllowed(getKnowledgeSchema(), relationType, sourceEntity.type, targetEntity.type)) {
+            console.warn(`跳过关系 ${sourceEntity.name}(${sourceEntity.type}) -[${relationType}]-> ${targetEntity.name}(${targetEntity.type})：不在类型允许的关系中`)
+            continue
+        }
+        const relKey = `${sourceEntity.id}|${targetEntity.id}|${relationType}`
+        const evidenceResult = buildKbEvidenceRefs(newRel.evidence, fileBlocks, { at: now, idPrefix: 'ev-relation' })
+        const refs = evidenceResult.refs
         
         if (!globalRelations.value.has(relKey)) {
             const relation: OntologyRelation = {
                 id: shortId('relation'),
                 source: sourceEntity.id,
                 target: targetEntity.id,
-                type: newRel.type || 'related_to',
+                type: relationType,
                 layer: 'data',
                 description: newRel.description || '',
-                sourceBlocks: []
+                sourceBlocks: Array.from(new Set(refs.map((r) => r.blockId))),
+                strength: newRel.strength,
+                ...newKnowledgeMeta('llm', {
+                    createdAt: now,
+                    updatedAt: now,
+                    descriptionAuthor: 'llm',
+                    evidence: refs,
+                    history: [{
+                        at: now,
+                        actor: 'llm',
+                        action: 'extracted',
+                        note: `${relationType}${evidenceResult.rejected ? `；${evidenceResult.rejected} 条摘录未通过原文校验，已忽略` : ''}`,
+                    }],
+                }),
             }
             globalRelations.value.set(relKey, relation)
             addedCount++
         } else {
-            // 已有关系，更新描述（如果更详细）
+            // 同一组实体+类型的关系：证据只增不减；描述更新仍保护人工核对过的内容。
             const existingRel = globalRelations.value.get(relKey)!
-            if (newRel.description && newRel.description.length > existingRel.description.length) {
-                existingRel.description = newRel.description
-                globalRelations.value.set(relKey, existingRel)
+            Object.assign(existingRel, knowledgeMetaOf(existingRel))
+            if (!Array.isArray(existingRel.evidence)) existingRel.evidence = []
+            if (!Array.isArray(existingRel.history)) existingRel.history = []
+            if (!existingRel.sourceBlocks) existingRel.sourceBlocks = []
+            const beforeVerification = existingRel.verification
+            const protectedDescription = existingRel.descriptionAuthor === 'human'
+                || existingRel.verification === 'verified' || existingRel.verification === 'disputed'
+            let changed = false
+            for (const ref of refs) {
+                if (!existingRel.evidence.some((r) => r.blockId === ref.blockId && r.quote === ref.quote && r.blockHash === ref.blockHash)) {
+                    existingRel.evidence.push(ref); changed = true
+                }
+                if (!existingRel.sourceBlocks.includes(ref.blockId)) existingRel.sourceBlocks.push(ref.blockId)
             }
+            if (changed) appendKnowledgeHistory(existingRel, { actor: 'llm', action: 'evidence-added', note: `新增原文证据${evidenceResult.rejected ? `；${evidenceResult.rejected} 条未通过原文校验` : ''}` })
+            if (!protectedDescription && newRel.description && newRel.description.length > existingRel.description.length) {
+                existingRel.description = newRel.description
+                existingRel.descriptionAuthor = 'llm'
+                existingRel.origin = existingRel.origin === 'legacy-unknown' ? 'llm' : existingRel.origin
+                existingRel.verification = 'unverified'
+                existingRel.updatedAt = now
+                appendKnowledgeHistory(existingRel, { actor: 'llm', action: 'ai-description-updated', from: beforeVerification, to: 'unverified', note: '更详细的新抽取描述' })
+                changed = true
+            } else if (protectedDescription && newRel.description && newRel.description !== existingRel.description) {
+                appendKnowledgeHistory(existingRel, { actor: 'llm', action: 'ai-candidate-skipped', note: '人工编辑/已核对/有争议的关系描述未被重新抽取覆盖' })
+                changed = true
+            }
+            if (newRel.strength) existingRel.strength = Math.max(existingRel.strength || 0, newRel.strength)
+            if (changed) { existingRel.updatedAt = now; globalRelations.value.set(relKey, existingRel) }
         }
     }
     
@@ -7074,9 +8311,7 @@ const relationZhLabel = (t: string): string => {
     return map[t] || t
 }
 const allowedRelationCodes = (): string[] => {
-    const s = String(model.value?.ontologyRelationTypes || '')
-    const codes = Array.from(s.matchAll(/\*\*([\w_]+)\*\*/g)).map(m => m[1])
-    return codes.length ? codes : ['is_a', 'part_of', 'depends_on', 'related_to', 'contains', 'causes', 'uses', 'located_in', 'produce', 'influences']
+    return parseKbRelationCodes(String(model.value?.ontologyRelationTypes || ''))
 }
 const extractJsonObject = (raw: string): any | null => {
     if (!raw) return null
@@ -7086,7 +8321,9 @@ const extractJsonObject = (raw: string): any | null => {
 }
 /** 大模型判定 A、B 两个概念之间的关系类型（仅概念之间；由本体图手动连线调用） */
 const inferManualRelationType = async (A: any, B: any): Promise<{ type: string; reversed: boolean; description: string } | null> => {
-    const codes = allowedRelationCodes()
+    const schema = getKnowledgeSchema()
+    const codes = allowedRelationCodes().filter((code) => isKbRelationAllowed(schema, code, A.type, B.type))
+    if (!codes.length) return null
     const definitions = String(model.value?.ontologyRelationTypes || '')
     const prompt = (store.locales == 'zh'
         ? `你是一名本体建模专家。下面给出两个知识实体（概念）：\nA：「${A.name}」${A.description ? `\n描述：${String(A.description).slice(0, 200)}` : ''}\nB：「${B.name}」${B.description ? `\n描述：${String(B.description).slice(0, 200)}` : ''}\n\n请判断 A 与 B 之间是否存在有意义的本体关系。若存在，从以下允许的关系类型中选择最贴切的一个：\n${definitions}\n\n默认方向为 A → B；若该关系更自然的方向是 B → A，请设 reversed=true。若无合适关系，type 填 "none"。\n只输出 JSON：{"type":"关系code或none","reversed":true或false,"description":"≤25字的一句话中文说明"}，不要其它文字。`
@@ -7095,9 +8332,14 @@ const inferManualRelationType = async (A: any, B: any): Promise<{ type: string; 
         const out = await kbChat([{ role: 'user', content: prompt }])
         const obj = extractJsonObject(out || '')
         if (!obj) return null
-        const type = String(obj.type || '').trim()
-        if (!type || type === 'none') return null
-        return { type: codes.includes(type) ? type : 'related_to', reversed: obj.reversed === true, description: String(obj.description || '').trim().slice(0, 60) }
+        const rawType = String(obj.type || '').trim()
+        if (!rawType || rawType === 'none') return null
+        const canonical = canonicalizeKbRelationType(definitions, rawType) || normalizeKbRelationCode(rawType)
+        const type = canonical && canonical !== 'none'
+            ? (codes.includes(canonical) ? canonical : (codes.includes('related_to') ? 'related_to' : ''))
+            : ''
+        if (!type) return null
+        return { type, reversed: obj.reversed === true, description: String(obj.description || '').trim().slice(0, 60) }
     } catch (e) { console.error('手动连线判型失败:', e); return null }
 }
 /** 本体图手动连线：两个概念节点 → 大模型判型 → 写入本体关系（随 .kb 保存） */
@@ -7106,6 +8348,10 @@ const handleManualLink = async (payload: { source: any; target: any }) => {
     const B = findEntityByIdInGlobal(payload.target?.id)
     if (!A || !B) { kb_state.value = store.locales == 'zh' ? '连线失败：节点不存在（请先构建本体）' : 'Link failed: node not found (build the ontology first)'; return }
     if (A.id === B.id) return
+    if ((A as any).typeCandidate || (B as any).typeCandidate) {
+        kb_state.value = store.locales == 'zh' ? '候选类型的实体尚未确认，不能建立正式关系；请先在设置 → 知识类型 Schema 中批准或忽略候选' : 'Candidate-type entities cannot form official relations until their type is approved or ignored in Settings → Knowledge type schema'
+        return
+    }
     for (const rel of globalRelations.value.values()) {
         if ((rel.source === A.id && rel.target === B.id) || (rel.source === B.id && rel.target === A.id)) {
             kb_state.value = store.locales == 'zh' ? `「${A.name}」与「${B.name}」之间已有连线` : `"${A.name}" and "${B.name}" are already linked`
@@ -7117,9 +8363,21 @@ const handleManualLink = async (payload: { source: any; target: any }) => {
     if (!info) { kb_state.value = store.locales == 'zh' ? '大模型判定两者之间无合适关系，未连线' : 'LLM found no meaningful relation — not linked'; return }
     const source = info.reversed ? B : A
     const target = info.reversed ? A : B
+    if (!isKbRelationAllowed(getKnowledgeSchema(), info.type, source.type, target.type)) {
+        kb_state.value = store.locales == 'zh'
+            ? `类型规则不允许「${source.type}」-${info.type}-「${target.type}」，未写入关系`
+            : `The type schema does not allow ${source.type} -${info.type}-> ${target.type}; relation not saved`
+        return
+    }
     const key = `${source.id}|${target.id}|${info.type}`
     if (globalRelations.value.has(key)) { kb_state.value = store.locales == 'zh' ? '该连线已存在' : 'That link already exists'; return }
-    globalRelations.value.set(key, { id: shortId('relation'), source: source.id, target: target.id, type: info.type, layer: 'data', description: info.description || '', sourceBlocks: [] })
+    globalRelations.value.set(key, {
+        id: shortId('relation'), source: source.id, target: target.id, type: info.type, layer: 'data',
+        description: info.description || '', sourceBlocks: [], descriptionAuthor: 'llm',
+        ...newKnowledgeMeta('llm', {
+            history: [{ at: Date.now(), actor: 'llm', action: 'manual-link', note: '由模型根据两个实体的描述推断；没有原文直接证据' }],
+        }),
+    })
     updateOntologyViewer()
     kb_state.value = store.locales == 'zh' ? `已连线：${A.name} → ${B.name}（${relationZhLabel(info.type)}${info.reversed ? ' · 反向' : ''}）` : `Linked: ${A.name} → ${B.name} (${info.type})`
 }
@@ -7136,10 +8394,18 @@ const updateOntologyViewer = () => {
             id: entity.id,
             name: entity.name,
             type: entity.nodeType,
+            entityType: entity.type || '',
+            entityTypeCandidate: (entity as any).typeCandidate || '',
+            entityTypeResolution: (entity as any).typeResolution || '',
+            facts: Array.isArray(entity.facts) ? entity.facts : [],
             layer: entity.layer,
             description: entity.description,
             associatedBlocks: entity.associatedBlocks || [],
             associatedFiles: entity.associatedFiles || [],
+            origin: entity.origin,
+            verification: entity.verification,
+            evidence: entity.evidence || [],
+            history: entity.history || [],
             communityId: communityAssign?.get(entity.id) ?? -1,
             size: 20,
             x: cached ? cached.x : (Math.random() * 800),
@@ -7148,13 +8414,23 @@ const updateOntologyViewer = () => {
     }
     
     for (const relation of globalRelations.value.values()) {
+        const meta = knowledgeMetaOf(relation)
+        const trust = kbTrustStatus(meta, blocks.value)
         edges.push({
             id: relation.id,
             source: relation.source,
             target: relation.target,
             type: relation.type,
             layer: relation.layer,
-            description: relation.description || ''
+            description: relation.description || '',
+            origin: meta.origin,
+            verification: meta.verification,
+            evidence: meta.evidence,
+            history: meta.history,
+            strength: relation.strength,
+            evidenceHealth: trust.health,
+            trustStatus: trust.status,
+            evidenceCount: trust.evidenceCount,
         })
     }
     
@@ -7167,6 +8443,174 @@ const updateOntologyViewer = () => {
     ontologyData.value.nodes = nodes
     ontologyData.value.edges = edges
 }
+
+// ==================== P0：来源核对（不在低层删除/覆盖证据，只改变人工结论并留痕） ====================
+type KnowledgeReviewKind = 'entity' | 'relation'
+
+const findReviewTarget = (kind: KnowledgeReviewKind, id: string): any => {
+    if (kind === 'entity') return findEntityByIdInGlobal(id)
+    for (const relation of globalRelations.value.values()) if (relation.id === id) return relation
+    return null
+}
+
+const syncKnowledgeViewsAfterReview = () => {
+    updateOntologyViewer()
+    updateEntityCards()
+    if (selectedEntityForCards.value && showEntityCardDetail.value) {
+        const fresh = globalEntities.value.get(selectedEntityForCards.value.name.toLowerCase())
+        if (fresh) selectedEntityForCards.value = fresh
+    }
+}
+
+const reviewKnowledgeItem = (
+    kind: KnowledgeReviewKind,
+    id: string,
+    nextVerification: KbEvidenceVerification,
+    note = '',
+): boolean => {
+    const target = findReviewTarget(kind, id)
+    if (!target) return false
+    Object.assign(target, knowledgeMetaOf(target))
+    if (nextVerification === 'verified' && !canVerifyKbItem(target, blocks.value)) {
+        kb_state.value = store.locales === 'zh'
+            ? '原摘录已失效、来源缺失或没有可核验摘录，不能标记为已核对；请先补查依据或编辑。'
+            : 'The excerpt is invalid, source is missing or there is no verifiable evidence; cannot mark as verified.'
+        ElMessage.warning(kb_state.value)
+        return false
+    }
+    const before = target.verification
+    const now = Date.now()
+    target.verification = nextVerification
+    target.updatedAt = now
+    if (nextVerification === 'unverified') {
+        delete target.reviewedAt
+        delete target.reviewNote
+    } else {
+        target.reviewedAt = now
+        target.reviewNote = String(note || '').slice(0, 500)
+    }
+    appendKnowledgeHistory(target, {
+        at: now, actor: 'user', action: nextVerification === 'verified' ? 'verified' : nextVerification === 'disputed' ? 'disputed' : 'reset-unverified',
+        from: before, to: nextVerification, ...(note ? { note } : {}),
+    })
+    syncKnowledgeViewsAfterReview()
+    kb_state.value = store.locales === 'zh'
+        ? `已更新核对状态：${kbTrustLabel(nextVerification, true)}`
+        : `Verification updated: ${kbTrustLabel(nextVerification, false)}`
+    return true
+}
+
+/** 旧数据补查：仅用已有切片中实体名附近的真实原文，结果仍是未核对。 */
+const backfillEntityEvidence = (entityId: string): boolean => {
+    const entity = findEntityByIdInGlobal(entityId)
+    if (!entity) return false
+    Object.assign(entity, knowledgeMetaOf(entity))
+    if ((entity.evidence || []).length > 0) {
+        kb_state.value = store.locales === 'zh' ? '该实体已有证据引用，不重复追加' : 'This entity already has evidence references'
+        return false
+    }
+    const related = (entity.associatedBlocks || []).map((id: string) => blocks.value.find((b: any) => b.id === id)).filter(Boolean)
+    const refs = buildKbEvidenceRefsFromBlocks(related, entity.name, { idPrefix: 'ev-backfill' })
+    if (!refs.length) {
+        kb_state.value = store.locales === 'zh' ? '关联切片没有可用的原文片段' : 'No usable excerpts in associated blocks'
+        return false
+    }
+    const now = Date.now()
+    entity.evidence = refs
+    entity.createdAt = entity.createdAt || now
+    entity.updatedAt = now
+    appendKnowledgeHistory(entity, { at: now, actor: 'import', action: 'evidence-backfilled', note: `从 ${refs.length} 个关联切片补查原文片段；未自动确认` })
+    syncKnowledgeViewsAfterReview()
+    kb_state.value = store.locales === 'zh' ? `已补查 ${refs.length} 条原文片段，仍需人工核对` : `Backfilled ${refs.length} excerpts; still unverified`
+    return true
+}
+
+const reviewEntities = computed(() => Array.from(globalEntities.value.values()))
+const reviewRelations = computed(() => Array.from(globalRelations.value.values()))
+const pendingReviewCount = computed(() => {
+    let pending = 0
+    for (const item of reviewEntities.value) if (kbTrustStatus(item, blocks.value).status !== 'verified') pending++
+    for (const item of reviewRelations.value) if (kbTrustStatus(item, blocks.value).status !== 'verified') pending++
+    return pending
+})
+
+// ==================== 知识类型 Schema：实体规范化、候选与覆盖率 ====================
+const getKnowledgeSchema = (): KbKnowledgeSchema => {
+    let schema = model.value.knowledgeSchema
+    if (!schema || schema.version !== 1 || !Array.isArray(schema.types) || !schema.types.length) {
+        schema = normalizeKnowledgeSchema(schema, String(model.value.ontologyEntityTypes || LEGACY_ENTITY_TYPES_SEED))
+        model.value.knowledgeSchema = schema
+    }
+    return schema
+}
+
+/** 候选列表完全由当前实体推导（保留首次发现时间与示例），不靠抽取时累加计数造成漂移。 */
+const refreshKnowledgeSchemaCandidates = (schema: KbKnowledgeSchema) => {
+    const next = withKbCandidatesFromEntities(schema, reviewEntities.value, Date.now())
+    if (JSON.stringify(next.candidates) !== JSON.stringify(schema.candidates)) {
+        schema.candidates = next.candidates
+        schema.updatedAt = Date.now()
+    }
+}
+
+const schemaContextForEntity = (entity: any) => ({
+    filePaths: Array.isArray(entity?.associatedFiles) ? entity.associatedFiles : [],
+})
+
+/** 把实体当前/原始 type 重新按 schema 解析；未知或越出目录/来源的类型只进入候选。 */
+const reconcileEntityTypesWithSchema = (): boolean => {
+    const schema = getKnowledgeSchema()
+    let changed = false
+    const now = Date.now()
+    for (const entity of globalEntities.value.values()) {
+        const raw = String((entity as any).typeCandidate || entity.type || '').trim()
+        if (!raw) continue
+        const res = resolveKbEntityType(raw, schema, schemaContextForEntity(entity))
+        const before = `${entity.type || ''}\u0000${(entity as any).typeCandidate || ''}\u0000${(entity as any).typeResolution || ''}`
+        const isCandidate = res.status === 'candidate' || res.status === 'out-of-scope'
+        const nextType = isCandidate ? res.type : res.type
+        const nextCandidate = isCandidate ? String(res.candidate || res.raw || raw) : ''
+        const nextStatus = res.status
+        if ((entity.type || '') !== nextType) entity.type = nextType
+        if (nextCandidate) (entity as any).typeCandidate = nextCandidate
+        else delete (entity as any).typeCandidate
+        ;(entity as any).typeResolution = nextStatus
+        const after = `${entity.type || ''}\u0000${(entity as any).typeCandidate || ''}\u0000${(entity as any).typeResolution || ''}`
+        if (before !== after) {
+            appendKnowledgeHistory(entity, {
+                at: now, actor: 'import', action: 'schema-type-resolved',
+                note: isCandidate
+                    ? `类型「${nextCandidate}」${res.status === 'out-of-scope' ? '不适用于当前目录/来源' : '尚未在 schema 中声明'}，作为候选保留，暂归入「${entity.type}」`
+                    : `类型解析为「${entity.type}」（${res.status === 'alias' ? '别名规范化' : '已声明'}）`,
+            })
+            ;(entity as any).updatedAt = now
+            changed = true
+        }
+    }
+    refreshKnowledgeSchemaCandidates(schema)
+    if (changed) {
+        updateOntologyViewer()
+        updateEntityCards()
+        if (selectedEntityForCards.value && showEntityCardDetail.value) {
+            const fresh = globalEntities.value.get(selectedEntityForCards.value.name.toLowerCase())
+            if (fresh) selectedEntityForCards.value = fresh
+        }
+    }
+    return changed
+}
+
+// 设置页编辑名称/别名/来源范围、批准候选后，自动重解析已有实体并刷新候选与覆盖率。
+watch(
+    () => {
+        const s = getKnowledgeSchema()
+        return JSON.stringify({
+            defaultType: s.defaultType,
+            types: s.types.map((t) => [t.id, t.name, t.aliases, t.scope]),
+            ignoredTypes: s.ignoredTypes,
+        })
+    },
+    () => { reconcileEntityTypesWithSchema() },
+)
 
 /** 清空本体/百科的实际动作（无确认框）：供 resetKbState 等内部状态重置复用，内部流程不应弹确认 */
 const doClearOntology = () => {
@@ -7198,7 +8642,7 @@ const clearOntology = async () => {
     try {
         await ElMessageBox.confirm(
             store.locales === 'zh'
-                ? '确定要清空本体/百科吗？将删除全部实体（即百科条目/卡片）及其实体间的关系，并清除由此派生的社区与报告；切片内容不受影响。此操作无法撤销。'
+        ? '确定要清空本体/百科吗？将删除全部实体（即百科条目）及其实体间的关系，并清除由此派生的社区与报告；切片内容不受影响。此操作无法撤销。'
                 : 'Clear the ontology/encyclopedia? This removes all entities (the encyclopedia cards), their relations, and the derived communities/reports. Slice content is unaffected. This cannot be undone.',
             store.locales === 'zh' ? '清空本体' : 'Clear Ontology',
             {
@@ -7229,6 +8673,10 @@ const resetKbState = () => {
     fileIndex.value.clear()
     buildManifest.value = {}
     fileChanges.value = { added: [], modified: [], deleted: [] }
+    fileRegistry.value = {}
+  fileJobs.value = []
+  conversionReview.value = null
+  pendingConversionReviews.value = []
     // 内部重置（非用户点「清空本体」）：直接清，不弹确认框
     doClearOntology()
     clearExtractProgress()
@@ -7741,6 +9189,11 @@ onMounted(async () => {
     // 外部打开（文件关联双击 .kb / 知识管理双击 .kb）：**优先处理**，不等 init。
     // init 内含工作区文件扫描（loadFolderFiles），工作区大或含大文件时会非常慢，
     // 排在它后面会导致「知识库模块打开了，但目标知识库很久/一直没加载」。
+    // 首次挂载前 store 已收到引用回跳请求时，watch 不会补发；先收进本地待定位状态。
+    if (store.kbCitationToOpen && !pendingKbCitation.value) {
+        pendingKbCitation.value = store.kbCitationToOpen
+        store.kbCitationToOpen = null
+    }
     await nextTick()
     const loadedExternalKb = await openExternalKb()
     kbInitDone = true
@@ -7755,18 +9208,26 @@ onMounted(async () => {
     window.addEventListener('resize', onWindowResize)
     // 外部程序改动知识库文件后切回应用时，自动检测并刷新「文件」标签页徽标
     window.addEventListener('focus', onWindowFocusFileCheck)
+    // 当前文件夹的实时监听（与知识树 watcher 共享根目录并集）
+    await startKbFileWatcher()
 })
 
 // KeepAlive 缓存：切回本面板时恢复 Atlas 视图（首次挂载由 onMounted 走 init，这里不重复初始化）
 onActivated(() => {
     console.log('[知识库] 从缓存恢复（keep-alive 生效：切片/问题/测试结果保留）')
     // 兜底：初始化已完成而仍有待打开标记（如面板在后台时收到「打开 .kb」请求）→ 补做加载
+    if (store.kbCitationToOpen && !pendingKbCitation.value) {
+        pendingKbCitation.value = store.kbCitationToOpen
+        store.kbCitationToOpen = null
+    }
     if (kbInitDone && store.kbPathToOpen) openExternalKb()
+    else if (pendingKbCitation.value) nextTick(() => tryLocatePendingCitation())
     if (viewMode.value === 'atlas' && atlasModuleRef.value) {
         try { atlasModuleRef.value.refreshAtlas() } catch (e) {}
     }
     // 切回本面板时若停在「文件」标签页，检测一次文件变更
     if (viewMode.value === 'file') scheduleFileViewChangeCheck()
+    void startKbFileWatcher()
 })
 
 // KeepAlive 缓存：切走本面板时清理 Atlas 释放资源（后台任务如切片/构建不受影响）
@@ -7775,6 +9236,7 @@ onDeactivated(() => {
     if (atlasModuleRef.value) {
         atlasModuleRef.value.cleanupAtlas()
     }
+    stopKbFileWatcher()
 })
 
 onBeforeUnmount(() => {
@@ -7787,6 +9249,7 @@ onBeforeUnmount(() => {
     window.removeEventListener('resize', onWindowResize)
     window.removeEventListener('resize', syncViewportWidth)
     window.removeEventListener('focus', onWindowFocusFileCheck)
+    stopKbFileWatcher()
     store.saveConfig()
 })
 </script>
@@ -7997,12 +9460,13 @@ onBeforeUnmount(() => {
                         <!-- 原文 / 实体 / 问题 / 推理列表：与图谱同一个面板，按钮切换 -->
                         <div v-else class="qa-side-list scoll">
                             <template v-if="qaSideView === 'evidence'">
-                                <div v-for="(ev, idx) in qaEvidenceList" :key="ev.id" class="evidence-item">
+                                <div v-for="(ev, idx) in qaEvidenceList" :key="ev.id" class="evidence-item evidence-clickable" :title="zh ? '点击定位到原切片' : 'Click to locate the source slice'" @click="ev.id && viewBlockContent({ id: ev.id })">
                                     <div class="evidence-item-head">
                                         <span class="evidence-idx">{{ idx + 1 }}</span>
                                         <span class="evidence-label" :title="ev.filePath">{{ ev.label }}</span>
                                         <span class="evidence-method">{{ getEvidenceMethodLabel(ev.method) }}</span>
                                         <span class="evidence-score" v-if="ev.score > 0 && evidenceMaxScore > 0">{{ ((ev.score / evidenceMaxScore) * 100).toFixed(1) }}%</span>
+                                        <span class="evidence-locate"><i class="fa fa-crosshairs"></i> {{ zh ? '定位原文' : 'Locate' }}</span>
                                     </div>
                                     <div class="evidence-content">
                                         <block_md :content="ev.content" :fontSize="'10px'"/>
@@ -8070,6 +9534,7 @@ onBeforeUnmount(() => {
                             </select>
 
                             <select class="qa-select" v-model="model.sliceStrategy" :title="zh ? '切片策略（自动准备 / 增量切片时生效）' : 'Slice strategy'">
+                                <option value="结构">{{ zh ? '结构' : 'structure' }}</option>
                                 <option value="语义">{{ zh ? '语义' : 'semantic' }}</option>
                                 <option value="智能">{{ zh ? '智能' : 'smart' }}</option>
                                 <option value="标识符">{{ zh ? '标识符' : 'identifier' }}</option>
@@ -8117,7 +9582,26 @@ onBeforeUnmount(() => {
                         :selected-file-index="selectedFileIndex"
                         :file-changes="fileChanges"
                         :missing-files="missingFiles"
+                        :ignored-missing-files="ignoredMissingFiles"
+                        :file-health="fileHealthMap"
+                        :file-registry="fileRegistry"
+                        :file-jobs="fileJobs"
+                        :conversion-review="conversionReview"
+                        :file-watch-state="fileWatchState"
                         :on-cleanup-missing="cleanupMissingFiles"
+                        :on-import-files="importFilesIntoWorkspace"
+                        :on-retry-file-job="retryFileJob"
+                        :on-dismiss-file-job="dismissFileJob"
+                        :on-clear-file-jobs="clearFinishedFileJobs"
+                        :on-relink-missing="relinkMissingFile"
+                        :on-show-missing-impact="showMissingFileImpact"
+                        :on-ignore-missing="toggleIgnoreMissingFile"
+                        :on-check-converted="checkConvertedSource"
+                        :on-batch-convert="batchConvertSelectedFiles"
+                        :on-batch-check="batchCheckConvertedFiles"
+                        :on-rename-file="renameKbFile"
+                        :on-resolve-conversion="resolveConversionReview"
+                        :on-dismiss-conversion="dismissConversionReview"
                         :current-file-summary="currentFileSummary"
                         :preview-content="previewContent"
                         :preview-loading="previewLoading"
@@ -8205,6 +9689,19 @@ onBeforeUnmount(() => {
                         />
                     </div>
 
+                    <!-- 知识核对（P0：证据 + 人工状态，不自动裁决） -->
+                    <reviewView
+                        v-if="viewMode=='review'"
+                        :store="store"
+                        :entities="reviewEntities"
+                        :relations="reviewRelations"
+                        :blocks="blocks"
+                        :on-review="(kind: 'entity' | 'relation', id: string, status: KbEvidenceVerification, note?: string) => reviewKnowledgeItem(kind, id, status, note)"
+                        :on-backfill-evidence="backfillEntityEvidence"
+                        :on-view-block="viewBlockContent"
+                        style="flex:1;min-height:0;"
+                    />
+
                     <!-- 卡片视图 -->
                     <!-- 百科视图（实体卡片；搜索/推理/描述编辑等逻辑由父壳注入） -->
                     <cardView
@@ -8218,6 +9715,7 @@ onBeforeUnmount(() => {
                         :batch-reasoning-progress-text="batchReasoningProgressText"
                         :show-detail="showEntityCardDetail"
                         :selected="selectedEntityForCards"
+                        :blocks="blocks"
                         :entity-card-detail-blocks="entityCardDetailBlocks"
                         :is-reasoning-detail="isReasoningDetail"
                         :editing="isEditingDescription"
@@ -8231,8 +9729,10 @@ onBeforeUnmount(() => {
                         :on-delete="deleteEntity"
                         :on-close-detail="closeEntityCardDetail"
                         :on-reason-detail="reasonSingleCardFromDetail"
-                        :on-toggle-edit="(on: boolean) => { isEditingDescription = on }"
+                        :on-toggle-edit="toggleDescriptionEditing"
                         :on-save-description="saveDescriptionToGlobal"
+                        :on-review-entity="(id: string, status: KbEvidenceVerification, note?: string) => reviewKnowledgeItem('entity', id, status, note)"
+                        :on-backfill-evidence="backfillEntityEvidence"
                         :on-view-block="viewBlockContent"
                         :on-get-file-icon="getFileIcon"
                         :on-get-block-file-info="getBlockFileInfo"
@@ -8250,6 +9750,8 @@ onBeforeUnmount(() => {
                         <configManager
                             :store="store"
                             :model="model"
+                            :entities="reviewEntities"
+                            :relations="graphRelations"
                             :getModel="getModel"
                             :initial-group="configGroup"
                             @updateState="(state:any) => kb_state = state"
@@ -9832,4 +11334,8 @@ onBeforeUnmount(() => {
     .main.narrow .prep-status-panel::-webkit-scrollbar {
         display: none;
     }
+    /* P0：问答证据可点击定位回原切片 */
+    .evidence-clickable { cursor: pointer; transition: border-color .15s ease, background .15s ease; }
+    .evidence-clickable:hover { border-color: #2196F3; background: rgba(33, 150, 243, .06); }
+    .evidence-locate { margin-left: auto; color: #2196F3; font-size: 9px; white-space: nowrap; }
 </style>

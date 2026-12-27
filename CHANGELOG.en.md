@@ -7,6 +7,37 @@
 
 ---
 
+## 2026-12-28
+
+### Added
+
+- **Knowledge type schema management**: settings are grouped by configuration purpose and include a type manager for names, aliases, descriptions, applicable directories/sources, fact extraction, ontology retrieval and allowed relations; legacy entity-type prompt lists migrate automatically.
+- **Type coverage and candidate review**: unknown or out-of-scope types stay as candidates under the default type instead of becoming official; encyclopedia cards and the graph now show semantic entity types.
+- **Knowledge file ingest and recovery**: the Files page now has an import queue with retry, source/converted/note role and health filters, converted-note update checks with diff confirmation and draft backup, plus missing-file impact preview, relink and ignore reminders.
+- **File batch actions and live watching**: the Files page supports multi-select batch conversion of source documents and batch converted-note checks, and refreshes the file list and current preview when the folder changes.
+- **Safe rename and internal link repair**: renaming updates slices, questions, entities and path references, repairs Markdown/Wiki links in the knowledge base, and renames a matching converted note together with its source document.
+- **Per-file history timeline**: each file shows its import, conversion, rename, relink, link-repair and external-edit history, saved with the knowledge base.
+- **Semantic slicing heading fix**: headings and consecutive heading levels now stay with the body that follows them instead of being merged into the previous slice.
+- **Slice granularity and formula protection**: semantic slicing no longer isolates display formulas and merges undersized fragments into neighbours; the new Structure strategy packs by headings and atomic formula/table/code blocks.
+- **Knowledge UI cleanup**: review-card source, evidence and status metadata moved to the right side of the title row, and the file list no longer shows a bottom hit counter.
+- **Files toolbar moved up**: search, filters, import and batch actions now share one toolbar at the top of the Files panel, giving the left file list more room.
+- **Slice strategy configuration guide**: the Slicing & segmentation settings page now includes strategy cards covering each strategy's logic, suitable material, cautions and current parameter effects; click a card to switch strategy.
+- **Relation vocabulary improvements**: relation type descriptors now document direction, scope and aliases; model-returned labels and aliases are canonicalized to a relation code, and the settings page adds writing guidance and bold-code parsing feedback.
+- **Relation type list manager**: relation descriptors are now edited as an expandable list with add/delete, direction/scope, aliases and examples; renaming a relation code migrates relation instances and entity-type constraints while keeping the legacy text format compatible.
+- **Longer browser waits**: fixed and condition waits in the built-in browser now allow up to one hour instead of 30 seconds.
+- **Settings categories consolidated**: the five settings categories are now three tabs: embedding/questions/saving; slicing and segmentation; ontology/relations/knowledge types.
+
+## 2026-12-27
+
+### Added
+
+- **Knowledge-base evidence and human review**: entity and relation extraction now records verifiable source excerpts, source versions and change history, with card status filters, evidence details, graph relation status and a Review queue; source changes trigger re-review and AI reruns never overwrite confirmed human content.
+- **Answer citations return to the original slice**: knowledge recall now keeps the slice ID, file path and version, and answer evidence lists plus the home knowledge-recall dock can locate the original slice.
+
+### Fixed
+
+- **Draw.io voice input**: voice input now recognizes text editors inside Draw.io and writes the recognized text at the current editing position.
+
 ## 2026-12-26
 
 ### Added
@@ -14,6 +45,8 @@
 - **Computer Use on Linux**: added an X11/XWayland helper with AT-SPI tree reading plus `invoke`/`setValue`, screenshots, coordinate clicks, dragging, keys and text typing; Linux coordinate/keyboard input needs session-scoped system-input consent, AT-SPI needs `python3-gi` and `gir1.2-atspi-2.0`, and native Wayland windows remain unsupported.
 - **Automatic consent for system input requests**: the side-panel switch is now “Allow input requests” and defaults on; the first real keyboard/mouse request in a session (including Windows typing/paste, scrolling and Linux XTest input) shows a session-scoped consent question, then automatically activates the target window and runs that operation; a denial suppresses further prompts for that session, consent expires on restart or a new session, and subagents or unattended runs cannot request it.
 - **Scheduled-tasks tab for the current conversation**: when the current chat has associated tasks, the right dock shows a Scheduled tasks shortcut and a singleton tab with each task's rule, status, next run, last result, delivery history and prompt; tasks can be paused/resumed, run immediately, expanded for history or deleted, and chats created by a delivery are added to the task's associated conversations.
+- **Computer Use key holds and sustained input**: added `sendKeyEvent(key, down/up)`, `toggleMouse(button, down/up)` and `holdMs` for `pressKey`, enabling games and other apps that need sustained key presses; held inputs are reported across calls, automatically released on program failure/cancellation/`cua_reset`, and unconfirmed cleanup blocks further input; `activate()` now waits for the window to actually become foreground to reduce `TARGET_NOT_FOREGROUND`.
+- **Computer Use least disruption and background-only mode**: the side panel now has a “Background only” switch that blocks `activate()`/`launch()` and real system input with `FOREGROUND_DISABLED`, leaving UIA/AT-SPI/window-message actions available; disabling “Allow input requests” also blocks activation/launch; Windows waits for keyboard/mouse quiet before activation or system input and returns `USER_ACTIVE` instead of stealing focus while the user is active, and `show()` restores without activating.
 
 ### Fixed
 

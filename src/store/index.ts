@@ -636,6 +636,8 @@ export const usestore = defineStore('data', {
         /** 局域网访客可见的插件 id；null = 未收到策略（不额外限制），[] = 不共享插件 */
         lanGuestVisiblePlugins: null as string[] | null,
         kbPathToOpen: null as string | null, // 待加载的知识库(.kb)文件路径（从知识库打开时跳转到知识处理模块）
+        /** P0：一次性“打开知识库并定位切片”请求（回答引用回跳；nonce 允许重复点击同一条） */
+        kbCitationToOpen: null as { kbPath?: string; blockId?: string; filePath?: string; nonce: number } | null,
         locales: 'zh', // 语言
         TrustedPython: false, // 兼容旧字段（pythonSandbox 三态模式）
         pythonSandbox: 'workspace' as 'safe' | 'workspace' | 'trusted', // Python 执行沙箱模式（借鉴 Codex sandbox_mode）：safe=只读 / workspace=工作区写入 / trusted=完全访问
@@ -3122,6 +3124,12 @@ export const usestore = defineStore('data', {
         openKbFile(path: string) {
             this.mainPanel = '知识处理'
             this.kbPathToOpen = path
+        },
+        /** 从回答的引用回到知识库中的原切片；KnowledgeBase 加载完成后消费 blockId。 */
+        openKbCitation(payload: { kbPath?: string; blockId?: string; filePath?: string }) {
+            this.mainPanel = '知识处理'
+            if (payload?.kbPath) this.kbPathToOpen = payload.kbPath
+            this.kbCitationToOpen = { ...payload, nonce: Date.now() + Math.random() }
         },
 
         /**

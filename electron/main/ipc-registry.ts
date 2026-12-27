@@ -303,8 +303,9 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
   registerIpc('cua:state', (payload) => cuaService.getState(String(payload?.rootId || '')))
   registerIpc('cua:revokeApp', (payload) => cuaService.revokeApp(String(payload?.rootId || ''), String(payload?.appId || '')))
   registerIpc('cua:setSystemInput', (payload) => cuaService.setSystemInputAllowed(payload?.allowed === true))
-  registerIpc('cua:pause', (payload) => { cuaService.setPaused(String(payload?.rootId || ''), true); return { paused: true } })
-  registerIpc('cua:resume', (payload) => { cuaService.setPaused(String(payload?.rootId || ''), false); return { paused: false } })
+  registerIpc('cua:setBackgroundOnly', (payload) => cuaService.setBackgroundOnly(payload?.enabled === true))
+  registerIpc('cua:pause', async (payload) => { await cuaService.setPaused(String(payload?.rootId || ''), true); return { paused: true } })
+  registerIpc('cua:resume', async (payload) => { await cuaService.setPaused(String(payload?.rootId || ''), false); return { paused: false } })
   /** 读外部会话的全部事件（首页导入记录用） */
   registerIpc('sessionLog:agentEvents', (payload) => {
     const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''

@@ -9,14 +9,20 @@
     <template v-else>
       <div class="cua-toolbar">
         <button class="cua-btn" :class="{ danger: state.paused }" @click="togglePause"><i class="fa" :class="state.paused ? 'fa-play' : 'fa-pause'"></i> {{ state.paused ? (zh ? '恢复操作' : 'Resume') : (zh ? '暂停操作' : 'Pause') }}</button>
-        <label class="cua-switch" :title="zh ? '允许模型在需要时请求真实系统鼠标键盘。开启不代表直接授权：本会话第一次系统键鼠操作会在对话中询问，拒绝后本次会话不再询问；重启或换会话后失效。关闭后模型无法使用真实键鼠，仍可使用无障碍树、invoke/setValue 与后台操作。' : 'Allow the model to request real system keyboard and mouse input. This switch alone does not grant it: the first system-input operation in a session asks for consent, a denial lasts for that session, and approval expires on restart or a new session. When off, accessibility and background operations remain available.'">
+        <label class="cua-switch" :title="zh ? '允许模型在需要时请求真实系统鼠标键盘。开启不代表直接授权：本会话第一次系统键鼠操作会在对话中询问，拒绝后本次会话不再询问；重启或换会话后失效。关闭后模型无法使用真实键鼠，也不能 activate/launch 抢前台，仍可使用无障碍树、invoke/setValue 与后台操作。' : 'Allow the model to request real system keyboard and mouse input. This switch alone does not grant it: the first system-input operation in a session asks for consent, a denial lasts for that session, and approval expires on restart or a new session. When off, real input and activate/launch are blocked; accessibility and background operations remain available.'">
           <input type="checkbox" :checked="state.systemInputAllowed" @change="toggleSystemInput" />
           <span class="cua-switch-track"></span>
           <span>{{ zh ? '允许键鼠请求' : 'Allow input requests' }}</span>
         </label>
+        <label class="cua-switch" :title="zh ? '仅后台模式（DSH 最小干扰原则）：禁止 activate()/launch() 抢前台，也禁止真实系统键鼠；只允许无障碍树、invoke/setValue、截图和后台窗口消息。开启时会自动松开已按住的键。游戏等必须前台的程序在此模式下不能操作。' : 'Background-only mode (DSH least-disruption): blocks activate()/launch(), foreground focus and real system input; accessibility, screenshots and window-message actions remain. Held keys are released on enable. Games that require the foreground cannot be driven in this mode.'">
+          <input type="checkbox" :checked="state.backgroundOnly" @change="toggleBackgroundOnly" />
+          <span class="cua-switch-track"></span>
+          <span>{{ zh ? '仅后台 · 不抢前台' : 'Background only' }}</span>
+        </label>
       </div>
       <div class="cua-hint">
-        <template v-if="!state.systemInputAllowed">{{ zh ? '已禁止请求真实系统键鼠：Windows 文字输入/粘贴、滚轮与 Linux 坐标/键盘输入不可用；无障碍操作仍可用。' : 'System-input requests are disabled: Windows typing/paste and scrolling, and Linux coordinate/keyboard input are unavailable; accessibility operations still work.' }}</template>
+        <template v-if="state.backgroundOnly">{{ zh ? '仅后台模式已开启：不会激活/抢前台，也不会发送真实系统键鼠；适合普通办公应用，游戏需关闭此模式并授权系统键鼠。' : 'Background-only mode is on: AI-KM will not activate or take focus and will not send real system input. Suitable for ordinary apps; games need this mode off plus system-input consent.' }}</template>
+        <template v-else-if="!state.systemInputAllowed">{{ zh ? '已禁止请求真实系统键鼠：Windows 文字输入/粘贴、滚轮与 Linux 坐标/键盘输入不可用；activate() 也已被禁止；无障碍操作仍可用。' : 'System-input requests are disabled: Windows typing/paste and scrolling, and Linux coordinate/keyboard input are unavailable; activate() is blocked too; accessibility operations still work.' }}</template>
         <template v-else-if="state.systemInputApproved">{{ zh ? '本会话已授权系统键鼠；仅当前会话有效，重启 AI-KM 或新会话后需要重新同意。' : 'Real system input is approved for this session only; restarting AI-KM or starting another session requires fresh consent.' }}</template>
         <template v-else>{{ zh ? '尚未授权真实键鼠：模型首次请求系统输入时会在对话中弹出授权，同意后 DSH 式流程会自动激活目标窗口并执行该次操作。' : 'Real system input is not approved yet: the first request shows a consent card in the conversation, then the DSH-style flow activates the target window and runs that operation.' }}</template>
       </div>
@@ -40,7 +46,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { emptyCuaState, getCuaState, revokeCuaApp, setCuaPaused, setCuaSystemInput, type CuaGrant, type CuaState } from '@/lib/cuaClient'
+import { emptyCuaState, getCuaState, revokeCuaApp, setCuaBackgroundOnly, setCuaPaused, setCuaSystemInput, type CuaGrant, type CuaState } from '@/lib/cuaClient'
 
 const props = defineProps<{ rootId: string; zh: boolean }>()
 const state = ref<CuaState>(emptyCuaState(props.rootId))
@@ -62,6 +68,15 @@ const toggleSystemInput = async () => {
     ElMessage[next ? 'success' : 'info'](next
       ? (props.zh ? '已允许模型请求系统键鼠：首次使用时会在对话中询问，不会自动授予真实键鼠' : 'The model may now request system input; the first use asks for consent and is never granted silently')
       : (props.zh ? '已禁止模型请求系统键鼠：真实鼠标键盘、Windows 文字输入/粘贴与滚轮不可用；无障碍操作仍可用' : 'System-input requests are disabled: real mouse/keyboard, Windows typing/paste and scrolling are unavailable; accessibility operations still work'))
+  } catch (e: any) { ElMessage.error(e?.message || String(e)) }
+}
+const toggleBackgroundOnly = async () => {
+  const next = !state.value.backgroundOnly
+  try {
+    await setCuaBackgroundOnly(next); await load()
+    ElMessage[next ? 'success' : 'info'](next
+      ? (props.zh ? '已开启仅后台模式：禁止抢前台和真实键鼠，已按住的键会自动松开' : 'Background-only mode on: foreground activation and real input are blocked, and held keys are released')
+      : (props.zh ? '已关闭仅后台模式：模型仍须按会话授权后才能请求真实键鼠' : 'Background-only mode off: the model still needs session consent before real input'))
   } catch (e: any) { ElMessage.error(e?.message || String(e)) }
 }
 const revoke = async (g: CuaGrant) => {

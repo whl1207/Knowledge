@@ -5,6 +5,10 @@ export interface ExtractedEntity {
   name: string
   type: string        // 实体类型，如 person, organization, geo, event, concept
   description: string
+  /** 支撑该实体描述的原文片段；由上层用 blockId+quote 做存在性校验。 */
+  evidence?: Array<{ blockId?: string; quote?: string }>
+  /** 仅当实体类型开启事实抽取时保留；键值均由原文明确支持。 */
+  facts?: Array<{ key: string; value: string }>
 }
 
 export interface ExtractedRelation {
@@ -13,6 +17,8 @@ export interface ExtractedRelation {
   type: string        // 关系类型，如 is_a, part_of, depends_on, related_to
   description: string
   strength: number    // 关系强度 1-10
+  /** 明确陈述该关系的原文片段，不是实体名称碰巧出现的位置。 */
+  evidence?: Array<{ blockId?: string; quote?: string }>
 }
 
 export interface BatchExtractionResult {

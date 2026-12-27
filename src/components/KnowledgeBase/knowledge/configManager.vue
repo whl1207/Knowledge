@@ -4,6 +4,8 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
 import strategyConfig from '@/components/KnowledgeBase/knowledge/strategyConfig.vue'
+import KnowledgeSchemaManager from '@/components/KnowledgeBase/knowledge/knowledgeSchemaManager.vue'
+import RelationSchemaManager from '@/components/KnowledgeBase/knowledge/relationSchemaManager.vue'
 import { getPlatform } from '@/platform'
 import {
   isVectorDbAvailable,
@@ -25,6 +27,10 @@ interface Props {
   getModel: () => Promise<void>
   /** 模块工具栏的三个配置按钮决定当前分组 */
   initialGroup?: 'knowledgebase' | 'strategy' | 'process'
+  /** 当前知识库实体：类型 Schema 面板用于实时覆盖率与候选示例 */
+  entities?: any[]
+  /** 当前知识库关系实例：关系类型管理用于改名迁移与使用计数 */
+  relations?: any[]
 }
 
 const props = defineProps<Props>()
@@ -49,6 +55,8 @@ interface ConfigItem {
   label: string
   labelEn: string
   type: 'text' | 'select' | 'number' | 'range' | 'textarea' | 'checkbox' | 'display' | 'embed'
+  /** 设置页内按配置用途分类的视觉分组（与内部 group 不同，不改持久化字段） */
+  category?: string
   placeholder?: string
   placeholderEn?: string
   description: string
@@ -631,12 +639,13 @@ const configItems = computed<ConfigItem[]>(() => [
     labelEn: 'Slice Strategy',
     type: 'select',
     options: [
+      { value: '结构', label: t('结构（按标题层级与原子块打包）', 'Structure (Pack by headings and atomic blocks)') },
       { value: '语义', label: t('语义（按主题相似度切分）', 'Semantic (Split by topic similarity)') },
       { value: '智能', label: t('智能（按一级标题切分）', 'Smart (Split by top-level headings)') },
       { value: '标识符', label: t('标识符（按多个空行切分）', 'Identifier (Split by empty lines)') }
     ],
-    description: '文档切片时使用的策略',
-    descriptionEn: 'Strategy used for document slicing'
+    description: '文档切片时使用的策略；下方说明卡展示每种策略的切分逻辑与适用内容',
+    descriptionEn: 'Strategy used for document slicing; the guide below explains each strategy\'s logic and suitable content'
   },
   {
     group: 'process',
@@ -671,8 +680,8 @@ const configItems = computed<ConfigItem[]>(() => [
     min: 500,
     max: 20000,
     step: 100,
-    description: '单个切片的最大字符数，超过的切片会按句子二次切分',
-    descriptionEn: 'Max characters per slice; oversized slices are re-split by sentences'
+    description: '单个切片的最大字符数；超过时在保护公式/代码块的前提下按结构块或句子再切分',
+    descriptionEn: 'Max characters per slice; oversized slices are re-split by structure blocks or sentences while protecting formulas/code'
   },
   {
     group: 'process',
@@ -696,8 +705,8 @@ const configItems = computed<ConfigItem[]>(() => [
     max: 0.99,
     step: 0.01,
     show: () => props.model.sliceStrategy === '语义',
-    description: '语义切分时相邻片段相似度低于此值视为主题边界（越低切分越粗）',
-    descriptionEn: 'Adjacent segment similarity below this is a topic boundary (lower = coarser split)'
+    description: '语义切分时相邻片段相似度低于此值视为主题边界（越低切分越粗，越高越细碎）；分组后仍会合并过短片段',
+    descriptionEn: 'Adjacent segment similarity below this is a topic boundary (lower = coarser, higher = finer); undersized groups are still merged afterwards'
   },
   {
     group: 'process',
@@ -778,10 +787,10 @@ const configItems = computed<ConfigItem[]>(() => [
     label: '关系类型描述词',
     labelEn: 'Relation Type Descriptors',
     type: 'textarea',
-    placeholder: '- **is_a**：继承关系。例如："医疗保险" is_a "保险合同"',
-    placeholderEn: '- **is_a**: Inheritance relationship',
-    description: '本体构建时AI识别关系类型的描述，每行一个关系类型定义',
-    descriptionEn: 'Relation type descriptors for AI during ontology building, one type per line'
+    placeholder: '- **is_a**：继承关系。方向：子类 → 父类。适用：A 是 B 的一种。别名：subtype_of、属于。例如："线性规划" is_a "运筹学方法"',
+    placeholderEn: '- **is_a**: Inheritance. Direction: subtype → supertype. Use when: A is a kind of B. Aliases: subtype_of. Example: "Linear programming" is_a "Operations research method"',
+    description: '每行一个关系类型：- **code**：名称。方向：源 → 目标。适用：何时使用。别名：同义写法。code 会进入类型约束，模型输出会自动归一到 code',
+    descriptionEn: 'One relation per line: - **code**: label. Direction: source → target. Use when: applicability. Aliases: synonyms. Codes enforce endpoint constraints and model output is canonicalized to a code'
   },
   {
     group: 'process',
@@ -824,6 +833,94 @@ const currentConfigItems = computed(() => {
     return true
   })
 })
+
+// ==================== 设置页分类（仅视觉分组，不改变字段 key 与保存格式） ====================
+const configCategoryMeta = computed<Record<string, { title: string; icon: string; description: string; color: string }>>(() => ({
+  embedding: { title: t('嵌入、题库与保存', 'Embedding, questions & saving'), icon: 'fa fa-cube', description: t('嵌入模型、向量存储、问题提取与去重、测试集数量及测试结果落盘', 'Embedding model, vector storage, question extraction/dedupe, test-set limits and result persistence'), color: 'blue' },
+  slicing: { title: t('切片与分段', 'Slicing & segmentation'), icon: 'fa fa-scissors', description: t('如何把原文切成可检索的知识片段', 'How source text becomes retrievable slices'), color: 'purple' },
+  ontology: { title: t('本体、关系与知识类型', 'Ontology, relations & knowledge types'), icon: 'fa fa-eercast', description: t('知识类型 Schema、关系类型列表、批量抽取、描述提示词与实体链接兜底', 'Knowledge type schema, relation type list, batch size, description prompt and entity-link LLM fallback'), color: 'orange' },
+}))
+
+// 切片策略说明：直接显示在「切片与分段」配置页，点击卡片即可切换策略。
+const slicingStrategyGuides = computed(() => [
+  {
+    value: '结构',
+    icon: 'fa-sitemap',
+    name: t('结构', 'Structure'),
+    logic: t(
+      '先保护公式、代码围栏、表格等原子块，再按 Markdown 标题和顶层块打包到单切片上限；标题只跟随后文，公式只跟随说明，过短片段会合并到相邻内容。',
+      'Protects formulas, code fences and tables as atomic blocks, then packs Markdown headings and top-level blocks up to the per-slice limit; headings follow their body, formulas follow their explanation, and undersized pieces merge into neighbours.',
+    ),
+    fit: t('教材、讲义、技术文档等标题层级清晰、公式/表格较多的 Markdown。', 'Textbooks, course notes and technical docs with clear heading hierarchy and many formulas or tables.'),
+    caution: t('不依赖语义相似度；标题很少时会按字符上限打包，建议把切片上限调到约 800–1200 控制粒度。', 'Does not use semantic similarity; with few headings it packs by the character limit. Use a limit around 800–1200 to control granularity.'),
+  },
+  {
+    value: '语义',
+    icon: 'fa-link',
+    name: t('语义', 'Semantic'),
+    logic: t(
+      '先按结构块准备内容（标题向后绑定、保护公式/表格等），再向量化相邻块并按余弦相似度阈值切主题边界；分组后会自动合并过短片段。',
+      'Prepares structure-aware blocks (headings bind forward; formulas/tables protected), embeds adjacent blocks, cuts topic boundaries where cosine similarity drops below the threshold, then merges undersized groups.',
+    ),
+    fit: t('无标题或标题稀疏的连续叙述、论文、长文，以及主题自然过渡、难以靠标题切分的资料。', 'Continuous prose, papers and long texts with few headings, or material whose topics flow without clear headings.'),
+    caution: t('依赖嵌入模型质量；阈值越高越容易切碎（默认 0.86），首次切片或更换嵌入模型会额外调用嵌入；公式和短片段已保护，但语义边界仍需结合实际语料调整。', 'Depends on the embedding model; a higher threshold splits more aggressively (default 0.86), and first-time slicing or changing the embed model adds embedding calls. Formulas and short pieces are protected, but tune the threshold on real material.'),
+  },
+  {
+    value: '智能',
+    icon: 'fa-magic',
+    name: t('智能', 'Smart'),
+    logic: t(
+      '按一级标题（章节、第X条、一、/1.、【】等）切分；没有识别到一级标题时回退到标识符策略；之后统一应用大小上限与相邻重叠。',
+      'Splits by top-level headings (chapters, numbered articles, 一、, 1., 【】 etc.); falls back to the Identifier strategy when none are found, then applies the size limit and overlap.',
+    ),
+    fit: t('章节边界明确、通常只有一级标题的长文档，例如固定模板的规范、规程和书籍。', 'Long documents with explicit chapter boundaries and usually a single heading level, such as standards, regulations and books.'),
+    caution: t('只看一级标题；多级标题文档可能先得到很大的整章，再按字符上限拆开；识别不到标题时效果等同于标识符。', 'Only top-level headings are considered; multi-level documents may become oversized chapters and then be split by the character limit. Without recognizable headings it behaves like Identifier.'),
+  },
+  {
+    value: '标识符',
+    icon: 'fa-align-left',
+    name: t('标识符', 'Identifier'),
+    logic: t(
+      '按多个连续空行切分为段落；超长段再按公式/代码保护下的结构块或句子拆分；之后应用大小上限与相邻重叠。',
+      'Splits into paragraphs at runs of blank lines; oversized paragraphs are split by structure blocks or sentences while protecting formulas/code, then the size limit and overlap are applied.',
+    ),
+    fit: t('格式稳定、用多个空行显式分段的数据或导出文本，也可作为其他策略无法使用时的兜底。', 'Stable data or exported text explicitly separated by runs of blank lines; also a fallback when other strategies are unavailable.'),
+    caution: t('对 Markdown 的单空行分节不敏感；段落长短不一，检索粒度可能不稳定。', 'Ignores single blank lines in Markdown; paragraph lengths vary, so retrieval granularity can be uneven.'),
+  },
+])
+const semanticMinChunkChars = computed(() => {
+  const max = Math.max(1, Number(props.model?.sliceMaxChars) || 4000)
+  return Math.min(max, Math.max(80, Math.min(600, Math.floor(max * 0.12))))
+})
+
+
+// Agentic 的候选池/重排权重在「策略」里按智能路由策略单独配置；这里不再重复展示全局默认值。
+// 设置页只保留三个分类：嵌入/题库/保存合并，本体/关系/知识类型合并。
+const configCategoryOrder = ['embedding', 'slicing', 'ontology']
+const configCategoryByKey: Record<string, string> = {
+  embed: 'embedding', autoVectorDb: 'embedding', vectorQuant: 'embedding',
+  sliceStrategy: 'slicing', sliceMaxChars: 'slicing', sliceOverlapChars: 'slicing', semanticSplitThreshold: 'slicing',
+  questionChoiceOptions: 'embedding', maxTestCases: 'embedding', questionDedupEnabled: 'embedding', questionDedupThreshold: 'embedding', questionMergeEnabled: 'embedding',
+  ontologyBatchSize: 'ontology', ontologyRelationTypes: 'ontology', entityDescriptionPrompt: 'ontology', entityLinkLlm: 'ontology',
+  saveTestResults: 'embedding',
+}
+const configSections = computed(() => {
+  const meta = configCategoryMeta.value
+  return configCategoryOrder.map((key) => ({
+    key,
+    ...meta[key],
+    items: currentConfigItems.value.filter((item) => item.key !== 'ontologyEntityTypes' && item.key !== 'ontologyRelationTypes' && configCategoryByKey[item.key] === key),
+  })).filter((section) => section.items.length > 0)
+})
+const schemaManagerEntities = computed<any[]>(() => Array.isArray(props.entities) ? props.entities : [])
+/** 设置页内部按配置类型切换单面板标签（三类：嵌入/题库/保存、切片、本体/关系/类型）。 */
+const activeConfigCategory = ref<string>('embedding')
+const activeConfigSection = computed(() => configSections.value.find((section) => section.key === activeConfigCategory.value) || configSections.value[0] || null)
+const configScrollRef = ref<HTMLElement | null>(null)
+const selectConfigCategory = (key: string) => {
+  activeConfigCategory.value = key
+  if (configScrollRef.value) configScrollRef.value.scrollTop = 0
+}
 
 // ==================== 嵌入模型（处理配置；联动父级重新向量化） ====================
 /** 判断模型名是否属于嵌入模型（与 knowRAG.autoSetEmbedModel 一致） */
@@ -1530,13 +1627,72 @@ const handleStrategiesChanged = () => {
           <!-- 其他配置组 -->
           <!-- 其他配置组（参照设置界面的表单行布局） -->
           <div v-else class="config-section">
-            <div class="config-scroll scoll">
-              <div v-if="currentConfigItems.length > 0" class="config-items">
-                <div v-for="item in currentConfigItems" :key="item.key" class="config-item">
-                  <div class="config-item-label" :title="t(item.description, item.descriptionEn)">
-                    {{ t(item.label, item.labelEn) }}
+            <div class="config-scroll scoll" ref="configScrollRef">
+              <!-- 按配置用途切换：一次只展示一个分类，避免长表单 -->
+              <div v-if="currentConfigItems.length > 0" class="config-category-tabs scoll" role="tablist">
+                <button v-for="section in configSections" :key="section.key" type="button" role="tab" class="config-cat-tab" :class="['cat-' + section.color, { active: activeConfigCategory === section.key }]" :aria-selected="activeConfigCategory === section.key" @click="selectConfigCategory(section.key)">
+                  <i :class="section.icon"></i><span>{{ section.title }}</span><em>{{ section.items.length }}</em>
+                </button>
+              </div>
+              <div v-if="currentConfigItems.length > 0" class="config-category-panels">
+                <section v-if="activeConfigSection" class="config-category" :class="'cat-' + activeConfigSection.color">
+                  <div class="config-category-head">
+                    <span class="config-cat-icon"><i :class="activeConfigSection.icon"></i></span>
+                    <div class="config-cat-text">
+                      <div class="config-cat-title">{{ activeConfigSection.title }} <span class="config-cat-count">{{ activeConfigSection.items.length }}</span></div>
+                      <div class="config-cat-desc">{{ activeConfigSection.description }}</div>
+                    </div>
                   </div>
-                  <div class="config-item-field">
+                  <!-- 知识类型 Schema：合并进本体分类 -->
+                  <div v-if="activeConfigSection.key === 'ontology'" class="schema-manager-wrap">
+                    <KnowledgeSchemaManager :store="store" :model="model" :entities="schemaManagerEntities" />
+                  </div>
+                  <!-- 关系类型列表管理（替代原来的 textarea；数据仍同步回 ontologyRelationTypes） -->
+                  <div v-if="activeConfigSection.key === 'ontology'" class="relation-manager-wrap">
+                    <RelationSchemaManager :store="store" :model="model" :relations="relations" />
+                  </div>
+                  <!-- 切片策略说明：逻辑、适用性与参数影响直接放在配置项上方 -->
+                  <div v-if="activeConfigSection.key === 'slicing'" class="slice-guide">
+                    <div class="slice-guide-head">
+                      <i class="fa fa-info-circle"></i>
+                      <span>{{ t('切片策略怎么选', 'How to choose a slice strategy') }}</span>
+                      <span class="slice-guide-current">{{ t('当前', 'Current') }}：{{ model.sliceStrategy }}</span>
+                      <span class="slice-guide-click-hint">{{ t('点击卡片切换策略', 'Click a card to switch') }}</span>
+                    </div>
+                    <div class="slice-strategy-grid">
+                      <button
+                        v-for="guide in slicingStrategyGuides"
+                        :key="guide.value"
+                        type="button"
+                        class="slice-strategy-card"
+                        :class="{ active: model.sliceStrategy === guide.value }"
+                        @click="model.sliceStrategy = guide.value"
+                      >
+                        <div class="slice-strategy-name">
+                          <i class="fa" :class="guide.icon"></i>
+                          <b>{{ guide.name }}</b>
+                          <span v-if="model.sliceStrategy === guide.value" class="slice-strategy-on">{{ t('当前', 'Current') }}</span>
+                        </div>
+                        <div class="slice-guide-line"><span class="slice-guide-key">{{ t('逻辑', 'Logic') }}</span><p>{{ guide.logic }}</p></div>
+                        <div class="slice-guide-line fit"><span class="slice-guide-key">{{ t('适用', 'Use for') }}</span><p>{{ guide.fit }}</p></div>
+                        <div class="slice-guide-line caution"><span class="slice-guide-key">{{ t('注意', 'Watch out') }}</span><p>{{ guide.caution }}</p></div>
+                      </button>
+                    </div>
+                    <div class="slice-guide-params">
+                      <span><b>{{ t('切片上限', 'Max chars') }}</b> {{ model.sliceMaxChars }} {{ t('字符', 'chars') }}</span>
+                      <span v-if="model.sliceStrategy === '语义'"><b>{{ t('语义阈值', 'Threshold') }}</b> {{ model.semanticSplitThreshold }}（{{ t('越低越粗，越高越碎', 'lower = coarser; higher = finer') }}）</span>
+                      <span v-if="model.sliceStrategy === '语义'"><b>{{ t('最小片段', 'Min chunk') }}</b> {{ t('约', 'about') }} {{ semanticMinChunkChars }} {{ t('字符', 'chars') }}</span>
+                      <span><b>{{ t('向量重叠', 'Overlap') }}</b> {{ model.sliceOverlapChars }} {{ t('字符（仅用于向量化，不改变展示）', 'chars (embedding only; does not change display)') }}</span>
+                      <span class="slice-guide-apply">{{ t('修改策略或参数后，需要重新切片才会生效。', 'Re-slice after changing the strategy or parameters.') }}</span>
+                    </div>
+                  </div>
+                  <div class="config-category-body">
+                    <div class="config-items">
+                      <div v-for="item in activeConfigSection.items" :key="item.key" class="config-item">
+                        <div class="config-item-label" :title="t(item.description, item.descriptionEn)">
+                          {{ t(item.label, item.labelEn) }}
+                        </div>
+                        <div class="config-item-field">
                     <template v-if="item.type === 'embed'">
                       <div class="config-embed-row">
                         <select :value="model.embed" class="config-select" :title="t(item.description, item.descriptionEn)" @change="onEmbedModelChange(($event.target as HTMLSelectElement).value)">
@@ -1592,8 +1748,11 @@ const handleStrategiesChanged = () => {
                     <template v-else-if="item.type === 'display'">
                       <div class="config-display">{{ typeof item.value === 'function' ? item.value() : item.value }}</div>
                     </template>
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                </div>
+                </section>
               </div>
 
               <div v-if="currentConfigItems.length === 0" class="empty-state">
@@ -1977,7 +2136,7 @@ const handleStrategiesChanged = () => {
 .config-range-wrap { display: flex; align-items: center; gap: 10px; width: 100%; }
 .config-range { flex: 1; min-width: 0; width: 100%; margin:0px }
 .config-range-value { font-size: 12px; min-width: 40px; flex-shrink: 0; text-align: right; }
-.config-textarea { width: 100%; max-width: 100%; padding: 5px; border: 1px solid var(--borderColor); border-radius: 4px; font-size: 12px; min-height: 80px; resize: vertical; box-sizing: border-box; background-color: var(--backgroundColor); color: var(--fontColor); }
+.config-textarea { width: 100%; max-width: 100%; padding: 5px; margin: 0; border: 1px solid var(--borderColor); border-radius: 4px; font-size: 12px; line-height: 1.55; min-height: 150px; resize: vertical; box-sizing: border-box; background-color: var(--backgroundColor); color: var(--fontColor); }
 .config-checkbox-label { display: flex; align-items: center; gap: 5px; cursor: pointer; width: 100%; padding: 0px }
 .config-checkbox-input { width: 16px; height: 16px; flex-shrink: 0; }
 .config-checkbox-text { font-size: 12px; }
@@ -2024,4 +2183,69 @@ const handleStrategiesChanged = () => {
 .c-cyan { color: #00BCD4; }
 .c-teal { color: #009688; }
 .c-indigo { color: #3F51B5; }
+/* ====== 设置配置分类：彩色图标 + 标题/说明 + 卡片分组 ====== */
+.config-category-tabs { position: sticky; top: 0; z-index: 4; display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; overflow-x: auto; padding: 4px 0 7px; background: var(--backgroundColor); scrollbar-width: thin; }
+.config-cat-tab { --cat-color: #2196F3; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; height: 27px; margin: 0; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--cat-color) 28%, var(--borderColor)); border-radius: 6px; background: transparent; color: var(--fontColor); font-size: 10px; line-height: 1; cursor: pointer; white-space: nowrap; }
+.config-cat-tab i { color: var(--cat-color); font-size: 11px; }
+.config-cat-tab em { font-style: normal; font-size: 9px; opacity: .58; }
+.config-cat-tab:hover { border-color: var(--cat-color); background: color-mix(in srgb, var(--cat-color) 7%, transparent); }
+.config-cat-tab.active { border-color: var(--cat-color); color: var(--cat-color); background: color-mix(in srgb, var(--cat-color) 12%, transparent); font-weight: 650; }
+.config-category-panels { padding-bottom: 10px; }
+.config-category { --cat-color: #2196F3; border: 1px solid color-mix(in srgb, var(--cat-color) 28%, var(--borderColor)); border-radius: 8px; background: var(--backgroundColor); overflow: hidden; }
+.config-category.cat-blue, .config-cat-tab.cat-blue { --cat-color: #2196F3; }
+.config-category.cat-purple, .config-cat-tab.cat-purple { --cat-color: #9C27B0; }
+.config-category.cat-green, .config-cat-tab.cat-green { --cat-color: #4CAF50; }
+.config-category.cat-orange, .config-cat-tab.cat-orange { --cat-color: #FF9800; }
+.config-category.cat-cyan, .config-cat-tab.cat-cyan { --cat-color: #00A6B8; }
+.config-category.cat-slate, .config-cat-tab.cat-slate { --cat-color: #607D8B; }
+.config-category.cat-schema, .config-cat-tab.cat-schema { --cat-color: #3F51B5; }
+.config-category.cat-schema { border-color: color-mix(in srgb, var(--cat-color) 42%, var(--borderColor)); }
+.config-category-head { display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px; background: color-mix(in srgb, var(--cat-color) 8%, transparent); border-bottom: 1px solid color-mix(in srgb, var(--cat-color) 22%, var(--borderColor)); }
+.config-cat-icon { flex: 0 0 25px; width: 25px; height: 25px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--cat-color); background: color-mix(in srgb, var(--cat-color) 14%, transparent); font-size: 12px; }
+.config-cat-text { flex: 1; min-width: 0; }
+.config-cat-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 650; color: var(--cat-color); }
+.config-cat-count { padding: 0 5px; border-radius: 8px; background: color-mix(in srgb, var(--cat-color) 12%, transparent); font-size: 9px; font-weight: 500; line-height: 16px; white-space: nowrap; }
+.config-cat-desc { margin-top: 2px; font-size: 9.5px; line-height: 1.5; color: var(--fontColor); opacity: .62; }
+.config-category-body { padding: 8px 9px; }
+.config-category-body .config-items { gap: 7px; }
+.schema-category-body { padding: 8px; background: color-mix(in srgb, var(--cat-color) 3%, var(--backgroundColor)); }
+
+/* ===== 切片策略说明 ===== */
+.slice-guide { margin: 8px 9px 0; padding: 7px 8px 8px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 26%, var(--borderColor)); border-radius: 6px; background: color-mix(in srgb, var(--fontActiveColor) 3%, var(--backgroundColor)); }
+.slice-guide-head { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; font-size: 11px; font-weight: 600; color: var(--fontActiveColor); }
+.slice-guide-current { margin-left: auto; font-size: 9px; font-weight: 500; color: var(--fontActiveColor); white-space: nowrap; }
+.slice-guide-click-hint { font-size: 9px; font-weight: 400; opacity: .55; white-space: nowrap; }
+.slice-strategy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 6px; align-items: stretch; }
+.slice-strategy-card { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 7px 8px; border: 1px solid var(--borderColor); border-radius: 5px; background: var(--backgroundColor); color: var(--fontColor); font: inherit; text-align: left; cursor: pointer; outline: none; box-sizing: border-box; }
+.slice-strategy-card:hover { border-color: color-mix(in srgb, var(--fontActiveColor) 55%, var(--borderColor)); }
+.slice-strategy-card.active { border-color: var(--fontActiveColor); background: color-mix(in srgb, var(--fontActiveColor) 6%, var(--backgroundColor)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fontActiveColor) 45%, transparent); }
+.slice-strategy-name { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--fontActiveColor); }
+.slice-strategy-name .fa { width: 14px; text-align: center; font-size: 10px; flex: 0 0 14px; }
+.slice-strategy-on { margin-left: auto; padding: 0 5px; border-radius: 7px; background: color-mix(in srgb, var(--fontActiveColor) 13%, transparent); color: var(--fontActiveColor); font-size: 8.5px; line-height: 16px; font-weight: 500; white-space: nowrap; }
+.slice-guide-line { display: flex; align-items: flex-start; gap: 5px; font-size: 9.5px; line-height: 1.55; }
+.slice-guide-key { flex: 0 0 26px; padding-top: 1px; font-size: 8.5px; font-weight: 600; color: var(--fontColor); opacity: .62; white-space: nowrap; }
+.slice-guide-line p { flex: 1; min-width: 0; margin: 0; color: var(--fontColor); opacity: .84; word-break: break-word; }
+.slice-guide-line.fit p { color: #3fb950; opacity: .92; }
+.slice-guide-line.caution p { color: #d29922; opacity: .95; }
+.slice-guide-params { display: flex; flex-wrap: wrap; gap: 3px 10px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--borderColor); font-size: 9px; line-height: 1.5; color: var(--fontColor); opacity: .78; }
+.slice-guide-params b { font-weight: 600; opacity: .88; }
+.slice-guide-apply { color: var(--fontActiveColor); opacity: .88; }
+
+/* ===== 关系类型描述词写法建议 ===== */
+.relation-guide { margin: 8px 9px 0; padding: 7px 8px 8px; border: 1px solid color-mix(in srgb, #FF9800 30%, var(--borderColor)); border-radius: 6px; background: color-mix(in srgb, #FF9800 3%, var(--backgroundColor)); }
+.relation-guide-head { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; font-size: 11px; font-weight: 600; color: #FF9800; }
+.relation-guide-count { margin-left: auto; padding: 0 5px; border-radius: 7px; background: color-mix(in srgb, #FF9800 12%, transparent); color: #FF9800; font-size: 9px; font-weight: 500; line-height: 16px; white-space: nowrap; }
+.relation-guide-count.empty { color: #F56C6C; background: color-mix(in srgb, #F56C6C 12%, transparent); }
+.relation-guide-grid { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 10px; }
+.relation-guide-block { min-width: 0; font-size: 9.5px; line-height: 1.6; color: var(--fontColor); }
+.relation-guide-block b { display: block; margin-bottom: 3px; font-size: 10px; font-weight: 600; opacity: .85; }
+.relation-guide-block code { display: block; padding: 5px 6px; border: 1px dashed var(--borderColor); border-radius: 4px; background: var(--backgroundColor); color: var(--fontColor); font-size: 9px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.relation-guide-block ul { margin: 0; padding-left: 15px; }
+.relation-guide-block li { margin: 0 0 2px; }
+.relation-guide-foot { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--borderColor); font-size: 9px; line-height: 1.5; color: var(--fontColor); opacity: .75; word-break: break-word; }
+.relation-guide-foot .warn { color: #F56C6C; opacity: 1; }
+.relation-manager-wrap, .schema-manager-wrap { margin: 8px 9px 0; }
+@media (max-width: 720px) {
+  .relation-guide-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

@@ -33,6 +33,11 @@ export interface ChatDockTab {
 }
 
 export interface ChatDockRecallBlock {
+  id?: string
+  blockId?: string
+  filePath?: string
+  blockHash?: string
+  kbPath?: string
   label?: string
   content?: string
   similarity?: number

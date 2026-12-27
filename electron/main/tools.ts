@@ -2053,20 +2053,20 @@ async function runCodeWithExecutionApproval(input: any, ctx: ToolExecutionContex
 }
 
 /** 知识库切片内存缓存（关键词兜底用；按 mtime 失效，最多留 4 个库） */
-const kbBlockCache = new Map<string, { mtime: number; blocks: Array<{ label: string; content: string }> }>()
+const kbBlockCache = new Map<string, { mtime: number; blocks: Array<{ id: string; filePath: string; contentHash: string; label: string; content: string }> }>()
 
 /**
  * 读取 .kb 的切片（仅 label + 正文），供向量检索不可用时做本地关键词兜底。
  * 纯本地计算，不依赖任何模型：嵌入模型未加载 / 服务端不支持 embeddings 时仍能检索。
  */
-function loadKbBlocksForKeyword(kbPath: string): Array<{ label: string; content: string }> {
+function loadKbBlocksForKeyword(kbPath: string): Array<{ id: string; filePath: string; contentHash: string; label: string; content: string }> {
   try {
     const st = fs.statSync(kbPath)
     const hit = kbBlockCache.get(kbPath)
     if (hit && hit.mtime === st.mtimeMs) return hit.blocks
     const data = JSON.parse(fs.readFileSync(kbPath, 'utf8'))
     const blocks = (Array.isArray(data?.blocks) ? data.blocks : [])
-      .map((b: any) => ({ label: String(b?.label || ''), content: String(b?.A || '') }))
+      .map((b: any) => ({ id: String(b?.id || ''), filePath: String(b?.filePath || ''), contentHash: String(b?.contentHash || ''), label: String(b?.label || ''), content: String(b?.A || '') }))
       .filter((b: { content: string }) => b.content.trim())
     if (kbBlockCache.size > 4) kbBlockCache.clear()
     kbBlockCache.set(kbPath, { mtime: st.mtimeMs, blocks })
@@ -2130,7 +2130,7 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
       const kw = keywordSearchBlocks(query, loadKbBlocksForKeyword(kbPath), topK)
       if (!kw.length) return false
       keywordFallbackUsed = true
-      allBlocks.push(...kw)
+      allBlocks.push(...kw.map((h) => ({ ...h, kbPath })))
       ragContext += `【知识库：${kbName}】（${reason}；已退回关键词匹配）\n${kw.map(b => String(b.content)).join('\n')}\n`
       return true
     }
@@ -2145,7 +2145,7 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
       const blocks = (result as any)?.relevantBlocks || []
       if (Array.isArray(blocks) && blocks.length > 0) {
         semanticUsed = true
-        allBlocks.push(...blocks)
+        allBlocks.push(...blocks.map((b: any) => ({ ...b, blockId: b.blockId || b.id || '', kbPath })))
         if ((result as any)?.context) ragContext += `【知识库：${kbName}】\n${(result as any).context}\n`
       } else if (!keywordFallback('向量检索无结果')) {
         ragContext += `【知识库：${kbName}】未匹配到相关内容\n`
@@ -2213,7 +2213,7 @@ async function kbSearchKeyword(input: any, ctx: ToolExecutionContext): Promise<T
     if (!fs.existsSync(kbPath)) continue
     const kw = keywordSearchBlocks(query, loadKbBlocksForKeyword(kbPath), topK)
     if (!kw.length) continue
-    allBlocks.push(...kw)
+    allBlocks.push(...kw.map((h) => ({ ...h, kbPath })))
     ragContext += `【知识库：${kbName}】（关键词检索 · BM25）\n${kw.map(b => String(b.content)).join('\n')}\n`
   }
   if (!allBlocks.length) {

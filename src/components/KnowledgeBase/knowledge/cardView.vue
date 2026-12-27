@@ -1,5 +1,15 @@
 <!-- /cardView.vue - 百科（实体卡片）视图；搜索/推理/描述编辑等逻辑由父壳注入 -->
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import {
+  canVerifyKbItem,
+  checkKbEvidenceRef,
+  kbEvidenceHealthLabel,
+  kbTrustLabel,
+  kbTrustStatus,
+  knowledgeMetaOf,
+} from '@/shared/kbEvidence'
+import type { KbEvidenceRef, KbEvidenceVerification, KbTrustStatus } from '@/shared/kbEvidence'
 defineOptions({ name: 'CardView' })
 
 interface Props {
@@ -12,6 +22,7 @@ interface Props {
   batchReasoningProgressText: string
   showDetail: boolean
   selected: any
+  blocks?: any[]
   entityCardDetailBlocks: any[]
   isReasoningDetail: boolean
   editing: boolean
@@ -27,7 +38,9 @@ interface Props {
   onCloseDetail?: () => void
   onReasonDetail?: () => void
   onToggleEdit?: (on: boolean) => void
-  onSaveDescription?: () => void
+  onSaveDescription?: (text?: string) => void
+  onReviewEntity?: (entityId: string, status: KbEvidenceVerification, note?: string) => void
+  onBackfillEvidence?: (entityId: string) => void
   onViewBlock?: (block: any) => void
   onGetFileIcon?: (ext: string) => string
   onGetBlockFileInfo?: (block: any) => { extension: string; name: string }
@@ -44,6 +57,68 @@ const props = defineProps<Props>()
 
 const fileInfo = (b: any) => (props.onGetBlockFileInfo ? props.onGetBlockFileInfo(b) : { extension: '', name: '' })
 const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b).extension) : 'fa fa-file-o')
+const zh = () => props.store?.locales === 'zh'
+const blocksOf = () => props.blocks || []
+const cardInfo = (entity: any) => kbTrustStatus(entity || {}, blocksOf())
+const cardLabel = (entity: any) => kbTrustLabel(cardInfo(entity).status, zh())
+const statusFilter = ref<'all' | 'pending' | KbTrustStatus>('all')
+const visibleCards = computed(() => {
+  const cards = props.filteredEntityCards || []
+  if (statusFilter.value === 'all') return cards
+  if (statusFilter.value === 'pending') return cards.filter((e: any) => cardInfo(e).status !== 'verified')
+  return cards.filter((e: any) => cardInfo(e).status === statusFilter.value)
+})
+const filterCount = (key: 'all' | 'pending' | KbTrustStatus) => {
+  const cards = props.entityCards || []
+  if (key === 'all') return cards.length
+  if (key === 'pending') return cards.filter((e: any) => cardInfo(e).status !== 'verified').length
+  return cards.filter((e: any) => cardInfo(e).status === key).length
+}
+const filterItems: Array<{ key: 'all' | 'pending' | KbTrustStatus; label: string }> = [
+  { key: 'all', label: '全部' }, { key: 'pending', label: '待处理' }, { key: 'verified', label: '已核对' },
+  { key: 'disputed', label: '有争议' }, { key: 'needs-review', label: '来源需复核' }, { key: 'no-evidence', label: '无依据' },
+]
+const selectedMeta = computed(() => knowledgeMetaOf(props.selected || {}))
+const selectedInfo = computed(() => kbTrustStatus(props.selected || {}, blocksOf()))
+const selectedEvidence = computed(() => selectedMeta.value.evidence)
+const selectedCanVerify = computed(() => canVerifyKbItem(props.selected || {}, blocksOf()))
+const evidenceState = (ref: KbEvidenceRef) => checkKbEvidenceRef(ref, blocksOf())
+const evidenceBlock = (blockId: string) => blocksOf().find((b: any) => b.id === blockId)
+const evidenceAction = (blockId: string) => {
+  const block = evidenceBlock(blockId)
+  if (block && props.onViewBlock) props.onViewBlock(block)
+}
+const fileNameOf = (path: string) => String(path || '').split(/[\\/]/).pop() || path || '—'
+const isTypeCandidate = (entity: any) => !!entity?.typeCandidate || entity?.typeResolution === 'candidate' || entity?.typeResolution === 'out-of-scope'
+const typeTitle = (entity: any) => {
+  const base = String(entity?.type || (zh() ? '未分类' : 'Unclassified'))
+  if (!isTypeCandidate(entity)) return `${zh() ? '语义类型' : 'Semantic type'}：${base}`
+  const raw = String(entity.typeCandidate || '')
+  return zh()
+    ? `语义类型：${base}。原始类型「${raw}」不在当前 Schema 的声明/适用范围内，已作为候选隔离，尚未成为正式类型。`
+    : `Semantic type: ${base}. Raw type "${raw}" is not a declared/applicable type and is kept as a candidate only.`
+}
+const editDraft = ref('')
+watch(() => [props.editing, props.selected?.id] as const, ([editing]) => {
+  if (editing) editDraft.value = String(props.selected?.description || '')
+})
+const historyLabel = (action: string) => {
+  const zhMap: Record<string, string> = {
+    extracted: '从原文抽取', 'ai-description-updated': 'AI 更新描述', 'ai-description-reasoned': 'AI 推理描述',
+    'ai-candidate-skipped': '保留原内容，忽略 AI 候选', 'evidence-added': '新增证据', 'evidence-backfilled': '补查原文片段',
+    'description-edited': '人工编辑描述', verified: '核对通过', disputed: '标记有争议', 'reset-unverified': '恢复待核对',
+    'created-manually': '手动创建', 'manual-link': '手动连线（模型判型）',
+    'schema-type-resolved': '按类型 Schema 解析类型', 'facts-extracted': '按类型规则抽取事实',
+  }
+  const enMap: Record<string, string> = {
+    extracted: 'Extracted from source', 'ai-description-updated': 'AI updated description', 'ai-description-reasoned': 'AI generated description',
+    'ai-candidate-skipped': 'Kept existing content; skipped AI candidate', 'evidence-added': 'Evidence added', 'evidence-backfilled': 'Backfilled source excerpts',
+    'description-edited': 'Human edited description', verified: 'Verified', disputed: 'Marked disputed', 'reset-unverified': 'Reset to unverified',
+    'created-manually': 'Created manually', 'manual-link': 'Manual link (LLM inferred)',
+    'schema-type-resolved': 'Resolved type with schema', 'facts-extracted': 'Extracted facts by type rule',
+  }
+  return (zh() ? zhMap[action] : enMap[action]) || action
+}
 </script>
 
 <template>
@@ -73,9 +148,9 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
         <div class="kt-btn" :title="store.locales == 'zh' ? '开始构建：抽取切片中的实体概念，生成百科条目（实体/关系/描述推理）；进度显示在底部状态栏' : 'Start build: extract entity concepts from slices to build the encyclopedia (entities/relations/descriptions); progress shows in the bottom status bar'" @click="onStartBuild && onStartBuild()"><i class="fa fa-play"></i></div>
       </template>
       <div class="kt-btn" :title="store.locales == 'zh' ? '手动添加实体' : 'Add Entity Manually'" @click="onAddEntity && onAddEntity()"><i class="fa fa-plus"></i></div>
-      <div class="kt-btn" :title="store.locales == 'zh' ? '批量推理所有卡片' : 'Batch reasoning for all cards'" @click="onBatchReason && onBatchReason()"><i class="fa fa-certificate"></i></div>
+      <div class="kt-btn" :title="store.locales == 'zh' ? '批量推理所有百科条目' : 'Batch reasoning for all encyclopedia entries'" @click="onBatchReason && onBatchReason()"><i class="fa fa-certificate"></i></div>
       <div class="kt-btn" v-if="isBatchReasoning" :title="store.locales == 'zh' ? '停止批量推理' : 'Stop batch reasoning'" @click="onStopBatch && onStopBatch()"><i class="fa fa-stop"></i></div>
-      <div class="kt-btn" style="color:#F56C6C;" :title="store.locales == 'zh' ? '清空本体/百科：删除全部实体（即百科卡片）及其实体间关系与派生的社区（无法撤销）' : 'Clear ontology/encyclopedia: remove all entities (the cards), their relations and derived communities (cannot be undone)'" @click="onClearOntology && onClearOntology()"><i class="fa fa-trash"></i></div>
+      <div class="kt-btn" style="color:#F56C6C;" :title="store.locales == 'zh' ? '清空本体/百科：删除全部实体（即百科条目）及其实体间关系与派生的社区（无法撤销）' : 'Clear ontology/encyclopedia: remove all entities, their relations and derived communities (cannot be undone)'" @click="onClearOntology && onClearOntology()"><i class="fa fa-trash"></i></div>
       <span class="kt-spacer"></span>
       <span v-if="filteredEntityCards.length !== entityCards.length" class="kt-label">
         {{ store.locales == 'zh' ? `显示 ${filteredEntityCards.length}/${entityCards.length}` : `Showing ${filteredEntityCards.length}/${entityCards.length}` }}
@@ -87,13 +162,21 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
       </span>
     </div>
 
+    <!-- 核对状态筛选（在关键词搜索结果内再按证据/核对状态收窄） -->
+    <div class="cv-filterbar">
+      <button v-for="f in filterItems" :key="f.key" class="cv-filter" :class="{ active: statusFilter === f.key }" @click="statusFilter = f.key">
+        {{ zh() ? f.label : ({ all: 'All', pending: 'Pending', verified: 'Verified', disputed: 'Disputed', 'needs-review': 'Needs review', 'no-evidence': 'No evidence' } as any)[f.key] }}
+        <b>{{ filterCount(f.key) }}</b>
+      </button>
+    </div>
+
     <!-- 卡片内容区域 -->
     <div style="display: flex; flex: 1; min-height: 0; width: 100%;">
       <!-- 左侧卡片列表 - 可滚动 -->
       <div class="cards-container scoll" @dragover.prevent style="flex: 1; overflow-y: auto; height: 100%;">
         <div class="cards-grid">
           <div
-            v-for="entity in filteredEntityCards"
+            v-for="entity in visibleCards"
             :key="entity.id"
             class="entity-card"
             @click="onSelect && onSelect(entity)"
@@ -101,9 +184,11 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
             <div class="card-header">
               <i class="fa fa-cube"></i>
               <span class="card-title">{{ entity.name }}</span>
-              <span class="card-layer" :class="entity.layer">
-                {{ store.locales == 'zh' ? '数据' : 'Data' }}
-              </span>
+              <span class="card-status" :class="'st-' + cardInfo(entity).status">{{ cardLabel(entity) }}</span>
+            </div>
+            <div class="card-type-row" :title="typeTitle(entity)">
+              <span class="card-type-chip" :class="{ candidate: isTypeCandidate(entity) }"><i class="fa fa-tag"></i> {{ entity.type || (store.locales == 'zh' ? '未分类' : 'Unclassified') }}</span>
+              <span v-if="entity.typeCandidate" class="card-candidate-chip"><i class="fa fa-question-circle"></i> {{ store.locales == 'zh' ? '候选' : 'Candidate' }}：{{ entity.typeCandidate }}</span>
             </div>
             <div class="card-description" :class="{ 'reasoning-pulse': reasoningCardsSet.has(entity.id) }">
               <div v-if="reasoningCardsSet.has(entity.id)" class="reasoning-indicator">
@@ -120,18 +205,18 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
               <span class="card-stat">
                 <i class="fa fa-file-o"></i> {{ entity.associatedFiles?.length || 0 }} {{ store.locales == 'zh' ? "个文件" : "files" }}
               </span>
-              <span v-if="entity.description && entity.description !== '无描述'" class="card-stat" style="color: #4CAF50;">
-                <i class="fa fa-check-circle"></i> {{ store.locales == 'zh' ? '已推理' : 'Reasoned' }}
+              <span v-if="cardInfo(entity).evidenceCount" class="card-stat card-evidence-count">
+                <i class="fa fa-quote-left"></i> {{ cardInfo(entity).validCount }}/{{ cardInfo(entity).evidenceCount }} {{ store.locales == 'zh' ? '条依据有效' : 'excerpts valid' }}
               </span>
             </div>
           </div>
         </div>
 
-        <div v-if="filteredEntityCards.length === 0" class="cards-empty">
+        <div v-if="visibleCards.length === 0" class="cards-empty">
           <i class="fa fa-cubes empty-icon"></i>
           <div>{{ store.locales == 'zh' ? "暂无本体数据" : "No Ontology Data Available" }}</div>
           <div class="empty-hint">{{ store.locales == 'zh' ? "请先点击上方「开始构建」抽取切片中的实体概念来生成百科；或加载已含本体的知识库" : "Click \"Start build\" above to extract entity concepts from slices; or load a KB that already contains an ontology" }}</div>
-          <div v-if="searchKeyword" class="empty-hint">{{ store.locales == 'zh' ? `没有找到包含 "${searchKeyword}" 的卡片` : `No cards found containing "${searchKeyword}"` }}</div>
+        <div v-if="searchKeyword || statusFilter !== 'all'" class="empty-hint">{{ store.locales == 'zh' ? '当前搜索或核对筛选没有匹配的百科条目，可切换为「全部」' : 'No encyclopedia entries match the current search or verification filter' }}</div>
         </div>
       </div>
 
@@ -141,6 +226,7 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
           <div class="cv-head">
             <i class="fa fa-cube"></i>
             <span class="cv-title">{{ selected.name }}</span>
+            <span class="card-status" :class="'st-' + selectedInfo.status">{{ kbTrustLabel(selectedInfo.status, zh()) }}</span>
             <span class="cv-flex"></span>
             <div class="kt-btn" :title="store.locales == 'zh' ? '删除实体' : 'Delete Entity'" @click="onDelete && onDelete(selected)">
               <i class="fa fa-trash-o"></i>
@@ -151,6 +237,24 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
           </div>
 
           <div class="cv-body scoll">
+            <!-- 核对操作：核对通过必须有仍可验证的原文摘录 -->
+            <div class="cv-review-row">
+              <button class="cv-review-btn ok" :disabled="!selectedCanVerify || isReasoningDetail" :title="selectedCanVerify ? (store.locales === 'zh' ? '当前原文摘录验证通过后确认这条描述' : 'Confirm this description when its source excerpts are valid') : (store.locales === 'zh' ? '没有有效的原文摘录，不能核对通过' : 'No valid source excerpts to verify')" @click="onReviewEntity && onReviewEntity(selected.id, 'verified', selectedMeta.reviewNote || '')">
+                <i class="fa fa-check-circle"></i> {{ store.locales === 'zh' ? '核对通过' : 'Verify' }}
+              </button>
+              <button class="cv-review-btn warn" :disabled="isReasoningDetail" @click="onReviewEntity && onReviewEntity(selected.id, 'disputed', selectedMeta.reviewNote || '')">
+                <i class="fa fa-exclamation-circle"></i> {{ store.locales === 'zh' ? '有争议' : 'Disputed' }}
+              </button>
+              <button v-if="selectedMeta.verification !== 'unverified'" class="cv-review-btn" :disabled="isReasoningDetail" @click="onReviewEntity && onReviewEntity(selected.id, 'unverified', '')">
+                <i class="fa fa-undo"></i> {{ store.locales === 'zh' ? '恢复待核对' : 'Reset' }}
+              </button>
+              <button v-if="selectedEvidence.length === 0 && onBackfillEvidence" class="cv-review-btn" :disabled="isReasoningDetail" @click="onBackfillEvidence(selected.id)">
+                <i class="fa fa-search"></i> {{ store.locales === 'zh' ? '补查依据' : 'Find excerpts' }}
+              </button>
+            </div>
+            <div v-if="selectedMeta.descriptionAuthor === 'human'" class="cv-author-note"><i class="fa fa-user"></i> {{ store.locales === 'zh' ? '当前描述由人工编辑；编辑不等于已核对' : 'Current description is human-edited; editing is not verification' }}</div>
+            <div v-if="selectedMeta.reviewNote" class="cv-review-note"><i class="fa fa-comment-o"></i> {{ selectedMeta.reviewNote }}</div>
+
             <div class="detail-section">
               <div class="section-title">
                 <span style="flex:1;">
@@ -159,7 +263,7 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
                 <div style="cursor: pointer;" @click="onReasonDetail && onReasonDetail()" :disabled="isReasoningDetail">
                   <i class="fa fa-bullseye"></i> {{ store.locales == 'zh' ? '重新推理' : 'Re-reason' }}
                 </div>
-                <div style="cursor: pointer;" @click="editing ? (onSaveDescription && onSaveDescription()) : (onToggleEdit && onToggleEdit(true))" :disabled="isReasoningDetail">
+                <div style="cursor: pointer;" @click="editing ? (onSaveDescription && onSaveDescription(String(editDraft))) : (onToggleEdit && onToggleEdit(true))" :disabled="isReasoningDetail">
                   <i class="fa" :class="editing ? 'fa-save' : 'fa-edit'"></i>
                   {{ editing ? (store.locales == 'zh' ? '保存' : 'Save') : (store.locales == 'zh' ? '编辑' : 'Edit') }}
                 </div>
@@ -176,16 +280,49 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
                 <!-- 编辑模式 -->
                 <div v-else class="description-edit">
                   <textarea
-                    v-model="selected.description"
+                    v-model="editDraft"
                     :placeholder="store.locales == 'zh' ? '输入描述...' : 'Enter description...'"
                     style="padding:5px; resize: vertical; overflow: auto; width: calc(100% - 12px); font-size: 11px; border: 1px solid var(--borderColor); border-radius: 4px; background: var(--backgroundColor); color: var(--fontColor);"
                     rows="8"
-                    @blur="onSaveDescription && onSaveDescription()"
+                    @blur="onSaveDescription && onSaveDescription(String(editDraft))"
                   ></textarea>
                 </div>
               </div>
               <div v-if="isReasoningDetail" style="margin-top: 8px; font-size: 10px; color: #FF9800;">
                 <i class="fa fa-spinner fa-spin"></i> {{ store.locales == 'zh' ? '推理中...' : 'Reasoning...' }}
+              </div>
+            </div>
+
+            <div v-if="Array.isArray(selected.facts) && selected.facts.length" class="detail-section">
+              <div class="section-title">
+                <i class="fa fa-list-ul"></i> {{ store.locales === 'zh' ? '按类型抽取的事实' : 'Extracted facts' }} ({{ selected.facts.length }})
+              </div>
+              <div class="cv-facts">
+                <div v-for="(fact, idx) in selected.facts" :key="idx" class="cv-fact">
+                  <span class="cv-fact-key">{{ fact.key }}</span>
+                  <span class="cv-fact-value">{{ fact.value }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="detail-section">
+              <div class="section-title">
+                <span style="flex:1;"><i class="fa fa-quote-left"></i> {{ store.locales === 'zh' ? '证据引用' : 'Evidence' }} ({{ selectedEvidence.length }})</span>
+                <span class="ev-health" :class="'ev-' + selectedInfo.health">{{ kbEvidenceHealthLabel(selectedInfo.health, zh()) }}</span>
+              </div>
+              <div v-if="selectedEvidence.length === 0" class="cv-evidence-empty">
+                <i class="fa fa-exclamation-triangle"></i>
+                {{ store.locales === 'zh' ? '这条内容没有可核验的原文摘录。“关联切片”只表示提及位置，不等于证据。' : 'No verifiable source excerpt. Associated blocks are mentions, not evidence.' }}
+              </div>
+              <div v-for="ref in selectedEvidence" :key="ref.id" class="cv-evidence-item" :class="'ev-' + evidenceState(ref)">
+                <div class="cv-evidence-quote">“{{ ref.quote }}”</div>
+                <div class="cv-evidence-meta">
+                  <span class="ev-state">{{ kbEvidenceHealthLabel(evidenceState(ref), zh()) }}</span>
+                  <span :title="ref.filePath"><i class="fa fa-file-text-o"></i> {{ fileNameOf(ref.filePath) }}</span>
+                  <span>#{{ ref.start }}–{{ ref.end }}</span>
+                  <span class="cv-flex"></span>
+                  <button v-if="evidenceBlock(ref.blockId)" class="cv-evidence-open" @click="evidenceAction(ref.blockId)">{{ store.locales === 'zh' ? '定位原文' : 'Open source' }} <i class="fa fa-external-link"></i></button>
+                </div>
               </div>
             </div>
 
@@ -199,6 +336,10 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
                   <span class="meta-value">{{ store.locales == 'zh' ? "数据" : "Data" }}</span>
                 </div>
                 <div class="meta-item">
+                  <span class="meta-label">{{ store.locales == 'zh' ? "语义类型:" : "Semantic type:" }}</span>
+                  <span class="meta-value">{{ selected.type || '—' }}</span>
+                </div>
+                <div class="meta-item">
                   <span class="meta-label">ID:</span>
                   <span class="meta-value mono">{{ selected.id }}</span>
                 </div>
@@ -210,6 +351,10 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
                   <span class="meta-label">{{ store.locales == 'zh' ? "关联文件:" : "Associated Files:" }}</span>
                   <span class="meta-value">{{ selected.associatedFiles?.length || 0 }} 个</span>
                 </div>
+              </div>
+              <div v-if="selected.typeCandidate" class="cv-type-candidate">
+                <i class="fa fa-question-circle"></i>
+                {{ store.locales == 'zh' ? `候选类型「${selected.typeCandidate}」尚未确认，暂归入「${selected.type}」；可到 设置 → 知识类型 中批准或忽略。` : `Candidate type "${selected.typeCandidate}" is not confirmed; temporarily filed under "${selected.type}". Approve or ignore it in Settings → Knowledge types.` }}
               </div>
             </div>
 
@@ -236,6 +381,15 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
                 </div>
               </div>
             </div>
+
+            <details class="cv-history" v-if="selectedMeta.history.length">
+              <summary><i class="fa fa-history"></i> {{ store.locales === 'zh' ? '变更记录' : 'Change history' }} ({{ selectedMeta.history.length }})</summary>
+              <div v-for="(ev, idx) in selectedMeta.history.slice(-8).reverse()" :key="idx" class="cv-history-row">
+                <span class="cv-history-action">{{ historyLabel(ev.action) }}</span>
+                <span class="cv-history-time">{{ ev.at ? new Date(ev.at).toLocaleString() : '' }}</span>
+                <div v-if="ev.note" class="cv-history-note">{{ ev.note }}</div>
+              </div>
+            </details>
           </div>
 
           <div class="cv-foot">
@@ -327,4 +481,51 @@ const iconOf = (b: any) => (props.onGetFileIcon ? props.onGetFileIcon(fileInfo(b
 .detail-block-card .block-preview { font-size: 9px; color: var(--fontColor); line-height: 1.3; margin-bottom: 6px; overflow: hidden; display: -webkit-box; line-clamp: 4; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
 .detail-block-card .block-footer { display: flex; justify-content: space-between; align-items: center; font-size: 8px; color: var(--borderColor); }
 .view-link { color: #2196F3; }
+
+/* P0：证据、核对状态与变更记录 */
+.cv-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 5px 8px; border-bottom: 1px solid var(--borderColor); flex-shrink: 0; }
+.cv-filter { border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 11px; padding: 1px 8px; font-size: 10px; cursor: pointer; }
+.cv-filter b { margin-left: 3px; font-weight: 600; opacity: .8; }
+.cv-filter.active { color: #2196F3; border-color: #2196F3; background: rgba(33, 150, 243, .1); }
+.card-status { display: inline-flex; align-items: center; font-size: 9px; line-height: 1.5; padding: 1px 6px; border-radius: 8px; border: 1px solid transparent; white-space: nowrap; }
+.st-verified { color: #4CAF50; background: rgba(76, 175, 80, .12); border-color: rgba(76, 175, 80, .45); }
+.st-unverified { color: #2196F3; background: rgba(33, 150, 243, .1); border-color: rgba(33, 150, 243, .4); }
+.st-disputed { color: #F44336; background: rgba(244, 67, 54, .1); border-color: rgba(244, 67, 54, .45); }
+.st-needs-review { color: #FF9800; background: rgba(255, 152, 0, .1); border-color: rgba(255, 152, 0, .5); }
+.st-no-evidence, .st-legacy { color: #9E9E9E; background: rgba(158, 158, 158, .12); border-color: rgba(158, 158, 158, .35); }
+.card-evidence-count { color: #2196F3; margin-left: auto; }
+.cv-review-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.cv-review-btn { border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 4px; padding: 3px 8px; font-size: 10px; cursor: pointer; }
+.cv-review-btn:hover:not(:disabled) { border-color: #2196F3; color: #2196F3; }
+.cv-review-btn.ok:not(:disabled) { color: #4CAF50; border-color: rgba(76, 175, 80, .5); }
+.cv-review-btn.warn:not(:disabled) { color: #FF9800; border-color: rgba(255, 152, 0, .5); }
+.cv-review-btn:disabled { opacity: .4; cursor: not-allowed; }
+.cv-author-note, .cv-review-note { font-size: 10px; color: #FF9800; padding: 3px 6px; background: rgba(255, 152, 0, .08); border-radius: 4px; }
+.cv-evidence-empty { font-size: 10px; color: #FF9800; padding: 6px; border: 1px dashed rgba(255, 152, 0, .5); border-radius: 5px; line-height: 1.5; }
+.cv-evidence-item { padding: 6px 7px; margin-bottom: 5px; border-radius: 5px; background: var(--backgroundColor); border-left: 2px solid #4CAF50; border-top: 1px solid var(--borderColor); border-right: 1px solid var(--borderColor); border-bottom: 1px solid var(--borderColor); }
+.cv-evidence-item.ev-stale, .cv-evidence-item.ev-quote-missing, .cv-evidence-item.ev-missing-block { border-left-color: #FF9800; }
+.cv-evidence-quote { font-size: 11px; line-height: 1.6; color: var(--fontColor); white-space: pre-wrap; word-break: break-word; }
+.cv-evidence-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 9px; color: var(--fontColor); opacity: .8; }
+.cv-evidence-item.ev-valid .ev-state { color: #4CAF50; }
+.cv-evidence-item:not(.ev-valid) .ev-state { color: #FF9800; font-weight: 600; }
+.ev-health { font-size: 9px; font-weight: 400; }
+.ev-valid .ev-health, .ev-health.ev-valid { color: #4CAF50; }
+.ev-health:not(.ev-valid) { color: #FF9800; }
+.cv-evidence-open { border: none; background: transparent; color: #2196F3; font-size: 9px; cursor: pointer; padding: 0; }
+.cv-history { font-size: 10px; border-top: 1px solid var(--borderColor); padding-top: 5px; }
+.cv-history summary { cursor: pointer; color: #2196F3; }
+.cv-history-row { margin-top: 5px; padding: 3px 5px; border-left: 2px solid var(--borderColor); }
+.cv-history-action { color: var(--fontColor); font-weight: 500; }
+.cv-history-time { color: var(--fontColor); opacity: .55; margin-left: 6px; font-size: 9px; }
+.cv-history-note { color: var(--fontColor); opacity: .75; font-size: 9px; margin-top: 2px; }
+/* 语义类型：正式类型与待确认候选分开显示 */
+.card-type-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: -1px 0 4px; }
+.card-type-chip { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 5px; border-radius: 4px; font-size: 9px; line-height: 16px; color: var(--fontActiveColor); background: rgba(33, 150, 243, .1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-type-chip.candidate { color: #FF9800; background: rgba(255, 152, 0, .12); }
+.card-candidate-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 4px; border-radius: 4px; font-size: 9px; line-height: 16px; color: #FF9800; border: 1px dashed rgba(255, 152, 0, .5); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cv-type-candidate { margin-top: 6px; padding: 5px 6px; border-radius: 4px; font-size: 10px; line-height: 1.5; color: #FF9800; background: rgba(255, 152, 0, .08); }
+.cv-facts { display: flex; flex-direction: column; gap: 4px; }
+.cv-fact { display: flex; align-items: baseline; gap: 8px; padding: 4px 6px; border-radius: 4px; background: rgba(127, 127, 127, .07); font-size: 10px; }
+.cv-fact-key { flex: 0 0 auto; max-width: 40%; color: var(--fontActiveColor); font-weight: 600; word-break: break-word; }
+.cv-fact-value { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
 </style>

@@ -18,6 +18,11 @@ export type ChatMode = 'normal' | 'retrieval' | 'workflow' | 'skill' | 'agent' |
 
 /** 知识库相关片段（检索结果展示） */
 export interface RelevantBlock {
+  id?: string
+  blockId?: string
+  filePath?: string
+  blockHash?: string
+  kbPath?: string
   label: string
   content: string
   similarity: number

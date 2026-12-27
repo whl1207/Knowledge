@@ -762,7 +762,12 @@ async function toolKbSearch(input: any, ctx: RendererToolContext): Promise<Rende
         embedFallbackModel: ret.embedFallbackModel,
         missingModelStrategy: 'fallback',
       })
-      for (const b of result?.relevantBlocks || []) blocks.push(b)
+      for (const b of result?.relevantBlocks || []) blocks.push({
+        ...b,
+        blockId: b?.blockId || b?.id || '',
+        id: b?.id || b?.blockId || '',
+        kbPath,
+      })
       if (!result?.context && !(result?.relevantBlocks || []).length) failed.push(`${nameOf(kbPath)}（无命中）`)
     } catch (e: any) {
       failed.push(`${nameOf(kbPath)}：${e?.message || String(e)}`)
@@ -774,7 +779,15 @@ async function toolKbSearch(input: any, ctx: RendererToolContext): Promise<Rende
     value: {
       query,
       count: blocks.length,
+      kbPaths: paths,
       blocks: blocks.slice(0, topK * Math.max(1, paths.length)).map((b: any) => ({
+        blockId: String(b?.blockId || b?.id || ''),
+        id: String(b?.id || b?.blockId || ''),
+        filePath: String(b?.filePath || ''),
+        label: String(b?.label || ''),
+        blockHash: String(b?.blockHash || ''),
+        kbPath: String(b?.kbPath || ''),
+        similarity: typeof b?.similarity === 'number' ? b.similarity : 0,
         source: b?.source || b?.file || '',
         content: String(b?.content ?? b?.text ?? '').slice(0, 4000),
       })),
@@ -797,11 +810,11 @@ async function toolKbSearchKeyword(input: any, ctx: RendererToolContext): Promis
     try {
       const data = JSON.parse(await getPlatform().fs.readText(kbPath))
       const blocks = (Array.isArray(data?.blocks) ? data.blocks : [])
-        .map((b: any) => ({ label: String(b?.label || ''), content: String(b?.A || '') }))
+        .map((b: any) => ({ id: String(b?.id || ''), filePath: String(b?.filePath || ''), contentHash: String(b?.contentHash || ''), label: String(b?.label || ''), content: String(b?.A || '') }))
         .filter((b: any) => b.content.trim())
       const kw = keywordSearchBlocks(query, blocks, topK)
       if (!kw.length) continue
-      allBlocks.push(...kw)
+      allBlocks.push(...kw.map((h: any) => ({ ...h, kbPath })))
       context += `【知识库：${nameOf(kbPath)}】（关键词检索 · BM25）\n${kw.map((b: any) => String(b.content)).join('\n')}\n`
     } catch { /* 单个库不可读不影响其它库 */ }
   }

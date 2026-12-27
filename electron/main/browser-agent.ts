@@ -2421,7 +2421,7 @@ class BrowserAgentService {
             }
           }
           case 'browser_wait': {
-            const ms = Math.max(0, Math.min(30_000, Number(args?.ms) || 1000))
+            const ms = Math.max(0, Math.min(3_600_000, Number(args?.ms) || 1000))
             assertNotAborted(signal)
             await sleep(ms)
             assertNotAborted(signal)
@@ -2936,11 +2936,11 @@ class BrowserAgentService {
       },
       {
         name: 'browser_wait',
-        description: '固定等待指定毫秒数（最多 30 秒）。仅在页面有无法观测的延迟时使用；能等到具体条件时优先重试 extract_text / 检查页面状态，而不是盲等。',
+        description: '固定等待指定毫秒数（最多 1 小时）。仅在页面有无法观测的延迟时使用；能等到具体条件时优先重试 extract_text / 检查页面状态，而不是盲等。',
         inputSchema: {
           type: 'object',
           properties: {
-            ms: { type: 'number', description: '等待毫秒数（默认 1000，上限 30000）' },
+            ms: { type: 'number', description: '等待毫秒数（默认 1000，上限 3600000，即 1 小时）' },
           },
         },
       },
@@ -3225,7 +3225,7 @@ class BrowserAgentService {
             kind: { type: 'string', enum: ['selector', 'text', 'url', 'loadState', 'function', 'networkIdle'], description: '等待类型' },
             value: { type: 'string', description: 'selector/text/url/loadState/function 的值' },
             state: { type: 'string', enum: ['attached', 'visible', 'hidden'], description: 'selector 的状态，默认 visible' },
-            timeoutMs: { type: 'number', description: '超时毫秒（默认 10000，上限 30000）' },
+            timeoutMs: { type: 'number', description: '超时毫秒（默认 10000，上限 3600000，即 1 小时）' },
             tabId,
           },
           required: ['kind'],

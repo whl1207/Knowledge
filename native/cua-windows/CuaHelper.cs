@@ -23,6 +23,15 @@ class CuaHelper
         public string Code;
         public CuaFailure(string code, string message) : base(message) { Code = code; }
     }
+    class HeldInput
+    {
+        public string Kind, Key, Button, Owner, WindowId;
+        public int Code;
+        public bool System;
+        public IntPtr Target, LParam;
+    }
+    static readonly List<HeldInput> Held = new List<HeldInput>();
+    static uint _lastInjectedTick;
 
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
     delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
@@ -40,6 +49,11 @@ class CuaHelper
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref POINT p);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -56,6 +70,7 @@ class CuaHelper
 
     struct RECT { public int Left, Top, Right, Bottom; }
     struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
     [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO
     {
         public int cbSize; public uint flags;
@@ -220,13 +235,38 @@ class CuaHelper
     static Dictionary<string, object> Activate(Dictionary<string, object> req)
     {
         IntPtr h = Hwnd(req);
+        if (!WaitForQuiet(1000, 4000)) throw new CuaFailure("USER_ACTIVE", "Recent keyboard or mouse input from the user. The target was not activated; continue with background work or wait before retrying.");
         if (IsIconic(h)) ShowWindow(h, 9);
-        bool ok = SetForegroundWindow(h);
+        SetForegroundWindow(h);
+        if (!IsForegroundTarget(h))
+        {
+            // The helper is a separate process and can hit Windows' foreground lock.
+            // Attach to the current foreground thread, raise/focus, then detach and wait.
+            IntPtr fg = GetForegroundWindow();
+            uint pid; uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid);
+            uint cur = GetCurrentThreadId();
+            bool attached = false;
+            try
+            {
+                if (fgThread != 0 && fgThread != cur) attached = AttachThreadInput(cur, fgThread, true);
+                BringWindowToTop(h); SetForegroundWindow(h); try { SetFocus(h); } catch { }
+            }
+            finally { if (attached) try { AttachThreadInput(cur, fgThread, false); } catch { } }
+        }
+        bool ok = IsForegroundTarget(h);
+        for (int i = 0; !ok && i < 24; i++)
+        {
+            Thread.Sleep(25);
+            if (i == 3 || i == 8) { SetForegroundWindow(h); BringWindowToTop(h); }
+            ok = IsForegroundTarget(h);
+        }
         return new Dictionary<string, object> { {"dispatched", true}, {"foregroundChanged", ok}, {"windowId", h.ToInt64().ToString()} };
     }
     static Dictionary<string, object> ShowWin(Dictionary<string, object> req)
     {
-        IntPtr h = Hwnd(req); ShowWindow(h, 9);
+        IntPtr h = Hwnd(req);
+        // SW_SHOWNOACTIVATE: restore without taking foreground focus (DSH level 3).
+        ShowWindow(h, IsIconic(h) ? 4 : 8);
         return new Dictionary<string, object> { {"dispatched", true}, {"windowId", h.ToInt64().ToString()}, {"foregroundChanged", null} };
     }
     static string DescribeElement(AutomationElement el, string id, int depth)
@@ -421,10 +461,39 @@ class CuaHelper
         if (k.Length >= 2 && (k[0] == 'f' || k[0] == 'F')) { int n; if (int.TryParse(k.Substring(1), out n) && n >= 1 && n <= 24) return 0x70 + n - 1; }
         throw new CuaFailure("INVALID_ARGUMENT", "Unknown key name: " + key);
     }
+    static void MarkInjected()
+    {
+        _lastInjectedTick = unchecked((uint)Environment.TickCount);
+    }
+    /** Ignore input injected by this helper; wait for a real user quiet interval like DSH. */
+    static bool WaitForQuiet(int quietMs, int maxWaitMs)
+    {
+        uint start = unchecked((uint)Environment.TickCount);
+        while (true)
+        {
+            LASTINPUTINFO li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref li)) return true;
+            uint now = unchecked((uint)Environment.TickCount);
+            uint last = li.dwTime;
+            bool ownLast = _lastInjectedTick != 0 && unchecked((int)(last - _lastInjectedTick)) <= 0;
+            uint idle = unchecked(now - last);
+            if (ownLast || idle >= (uint)quietMs) return true;
+            uint waited = unchecked(now - start);
+            if (waited >= (uint)maxWaitMs) return false;
+            long left = (long)quietMs - (long)idle;
+            int sleep = (int)Math.Min(50L, Math.Max(10L, left));
+            Thread.Sleep(sleep);
+        }
+    }
+    static bool IsForegroundTarget(IntPtr h)
+    {
+        IntPtr fg = GetForegroundWindow(); if (fg == IntPtr.Zero) return false;
+        return fg == h || GetAncestor(fg, 2) == h || GetAncestor(fg, 2) == GetAncestor(h, 2);
+    }
     static void EnsureForeground(IntPtr h)
     {
-        IntPtr fg = GetForegroundWindow(); if (fg == IntPtr.Zero) throw new CuaFailure("TARGET_NOT_FOREGROUND", "No foreground window");
-        if (fg != h && GetAncestor(fg, 2) != h && GetAncestor(fg, 2) != GetAncestor(h, 2)) throw new CuaFailure("TARGET_NOT_FOREGROUND", "The target window must be in the foreground for system input");
+        if (!WaitForQuiet(500, 1000)) throw new CuaFailure("USER_ACTIVE", "Recent keyboard or mouse input from the user. No input was sent; use background work or wait before retrying.");
+        if (!IsForegroundTarget(h)) throw new CuaFailure("TARGET_NOT_FOREGROUND", "The target window must be in the foreground for system input; call win.activate() and check foregroundChanged before retrying");
     }
     static int AbsX(IntPtr h, int x) { RECT r; GetWindowRect(h, out r); return r.Left + x; }
     static int AbsY(IntPtr h, int y) { RECT r; GetWindowRect(h, out r); return r.Top + y; }
@@ -514,17 +583,153 @@ class CuaHelper
         EnsureForeground(h); SetCursorPos(AbsX(h, x), AbsY(h, y)); if (dy != 0) mouse_event(0x0800u, 0, 0, dy * 120, UIntPtr.Zero); if (dx != 0) mouse_event(0x1000u, 0, 0, dx * 120, UIntPtr.Zero);
         return new Dictionary<string, object> { {"dispatched", true}, {"hoverRoute", "system-pointer"} };
     }
+    static bool IsExtendedVk(int vk)
+    {
+        switch (vk)
+        {
+            case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+            case 0x2D: case 0x2E: case 0x6F: case 0x90: case 0xA3: case 0xA5: case 0x5C: case 0x5D:
+                return true;
+            default: return false;
+        }
+    }
+    static void SysKeyEvent(int vk, bool down)
+    {
+        byte scan = (byte)MapVirtualKey((uint)vk, 0);
+        uint flags = (IsExtendedVk(vk) ? 1u : 0u) | (down ? 0u : 2u);
+        keybd_event((byte)vk, scan, flags, UIntPtr.Zero);
+    }
+    static string NormButton(string button)
+    {
+        string b = (button ?? "left").Trim().ToLowerInvariant();
+        if (b == "right" || b == "middle" || b == "left") return b;
+        throw new CuaFailure("INVALID_ARGUMENT", "Mouse button must be left, right or middle");
+    }
+    static uint MouseFlag(string button, bool down)
+    {
+        if (button == "right") return down ? 0x0008u : 0x0010u;
+        if (button == "middle") return down ? 0x0020u : 0x0040u;
+        return down ? 0x0002u : 0x0004u;
+    }
+    static uint MouseMessage(string button, bool down)
+    {
+        if (button == "right") return down ? 0x0204u : 0x0205u;
+        if (button == "middle") return down ? 0x0207u : 0x0208u;
+        return down ? 0x0201u : 0x0202u;
+    }
+    static IntPtr MouseWParam(string button, bool down)
+    {
+        if (!down) return IntPtr.Zero;
+        return new IntPtr(button == "right" ? 2 : button == "middle" ? 0x10 : 1);
+    }
+    static HeldInput FindHeldKey(string owner, int vk, bool system, string windowId)
+    {
+        for (int i = Held.Count - 1; i >= 0; i--)
+        {
+            HeldInput r = Held[i];
+            if (r.Kind == "key" && r.Code == vk && r.System == system && r.Owner == owner && r.WindowId == windowId) return r;
+        }
+        return null;
+    }
+    static HeldInput FindHeldMouse(string owner, string button, bool system, string windowId)
+    {
+        for (int i = Held.Count - 1; i >= 0; i--)
+        {
+            HeldInput r = Held[i];
+            if (r.Kind == "mouse" && r.Button == button && r.System == system && r.Owner == owner && r.WindowId == windowId) return r;
+        }
+        return null;
+    }
+    static bool ReleaseHeldRecord(HeldInput r)
+    {
+        try
+        {
+            if (r.Kind == "key")
+            {
+                if (r.System) { SysKeyEvent(r.Code, false); return true; }
+                return PostMessage(r.Target, 0x0101, new IntPtr(r.Code), new IntPtr(0xC0000001));
+            }
+            if (r.System) { mouse_event(MouseFlag(r.Button, false), 0, 0, 0, UIntPtr.Zero); return true; }
+            return PostMessage(r.Target, MouseMessage(r.Button, false), IntPtr.Zero, r.LParam);
+        }
+        catch { return false; }
+    }
+    static Dictionary<string, object> SendKeyEvent(Dictionary<string, object> req)
+    {
+        IntPtr h = Hwnd(req); string dir = Str(req, "direction", "down").ToLowerInvariant();
+        if (dir != "down" && dir != "up") throw new CuaFailure("INVALID_ARGUMENT", "direction must be down or up");
+        int vk = Vk(Str(req, "key")); bool system = Bool(req, "useSystemInput", false); string owner = Str(req, "owner", "");
+        if (dir == "down")
+        {
+            if (system) { EnsureForeground(h); SysKeyEvent(vk, true); }
+            else { IntPtr target = BackgroundInputTarget(req, h); PostMessage(target, 0x0100, new IntPtr(vk), new IntPtr(1)); }
+            HeldInput r = new HeldInput(); r.Kind = "key"; r.Key = Str(req, "key"); r.Owner = owner; r.WindowId = Str(req, "windowId"); r.Code = vk; r.System = system; r.Target = h; Held.Add(r);
+            return new Dictionary<string, object> { {"dispatched", true}, {"held", true}, {"mode", system ? "system" : "window"} };
+        }
+        HeldInput found = FindHeldKey(owner, vk, system, Str(req, "windowId"));
+        if (found == null) return new Dictionary<string, object> { {"dispatched", false}, {"reason", "NOT_HELD"}, {"message", "No matching held key was owned by this session/window/input route"} };
+        bool ok = ReleaseHeldRecord(found);
+        if (ok) Held.Remove(found);
+        return new Dictionary<string, object> { {"dispatched", ok}, {"held", false}, {"mode", found.System ? "system" : "window"} };
+    }
+    static Dictionary<string, object> ToggleMouse(Dictionary<string, object> req)
+    {
+        IntPtr h = Hwnd(req); string dir = Str(req, "direction", "down").ToLowerInvariant();
+        if (dir != "down" && dir != "up") throw new CuaFailure("INVALID_ARGUMENT", "direction must be down or up");
+        string button = NormButton(Str(req, "button", "left")); bool system = Bool(req, "useSystemInput", false); string owner = Str(req, "owner", "");
+        if (dir == "down")
+        {
+            HeldInput r = new HeldInput(); r.Kind = "mouse"; r.Button = button; r.Owner = owner; r.WindowId = Str(req, "windowId"); r.System = system; r.Target = h; r.LParam = IntPtr.Zero;
+            if (system) { EnsureForeground(h); mouse_event(MouseFlag(button, true), 0, 0, 0, UIntPtr.Zero); }
+            else
+            {
+                IntPtr target = BackgroundInputTarget(req, h); POINT p; GetCursorPos(out p); RECT wr; GetWindowRect(h, out wr);
+                int cx, cy; ClientPoint(h, p.X - wr.Left, p.Y - wr.Top, out cx, out cy); IntPtr lp = LP(cx, cy);
+                PostMessage(target, MouseMessage(button, true), MouseWParam(button, true), lp); r.Target = target; r.LParam = lp;
+            }
+            Held.Add(r);
+            return new Dictionary<string, object> { {"dispatched", true}, {"held", true}, {"mode", system ? "system-pointer" : "window-message"} };
+        }
+        HeldInput found = FindHeldMouse(owner, button, system, Str(req, "windowId"));
+        if (found == null) return new Dictionary<string, object> { {"dispatched", false}, {"reason", "NOT_HELD"}, {"message", "No matching held mouse button was owned by this session/window/input route"} };
+        bool ok = ReleaseHeldRecord(found);
+        if (ok) Held.Remove(found);
+        return new Dictionary<string, object> { {"dispatched", ok}, {"held", false}, {"mode", found.System ? "system-pointer" : "window-message"} };
+    }
+    static Dictionary<string, object> GetHeldInputs(Dictionary<string, object> req)
+    {
+        string owner = Str(req, "owner", ""); List<Dictionary<string, object>> rows = new List<Dictionary<string, object>>();
+        foreach (HeldInput r in Held)
+        {
+            if (owner.Length > 0 && r.Owner != owner) continue;
+            Dictionary<string, object> o = new Dictionary<string, object> { {"kind", r.Kind}, {"mode", r.System ? "system" : "window"}, {"owner", r.Owner}, {"windowId", r.WindowId} };
+            if (r.Kind == "key") o["key"] = r.Key; else o["button"] = r.Button; rows.Add(o);
+        }
+        return new Dictionary<string, object> { {"held", rows} };
+    }
+    static Dictionary<string, object> ReleaseHeldInputs(Dictionary<string, object> req)
+    {
+        string owner = Str(req, "owner", ""); int released = 0;
+        for (int i = Held.Count - 1; i >= 0; i--)
+        {
+            HeldInput r = Held[i];
+            if (owner.Length > 0 && r.Owner != owner) continue;
+            if (ReleaseHeldRecord(r)) { Held.RemoveAt(i); released++; }
+        }
+        return new Dictionary<string, object> { {"dispatched", true}, {"released", released}, {"remaining", Held.Count} };
+    }
     static Dictionary<string, object> PressKey(Dictionary<string, object> req)
     {
         IntPtr h = Hwnd(req); int vk = Vk(Str(req, "key")); bool system = Bool(req, "useSystemInput", false); byte[] mods = Mods(req);
+        int holdMs = Math.Max(0, Math.Min(5000, Int(req, "holdMs", 0)));
         if (system)
         {
-            EnsureForeground(h); ModsDown(mods); byte scan = (byte)MapVirtualKey((uint)vk, 0); keybd_event((byte)vk, scan, 0, UIntPtr.Zero); keybd_event((byte)vk, scan, 2, UIntPtr.Zero); ModsUp(mods);
+            EnsureForeground(h); ModsDown(mods); SysKeyEvent(vk, true); if (holdMs > 0) Thread.Sleep(holdMs); SysKeyEvent(vk, false); ModsUp(mods);
             return new Dictionary<string, object> { {"dispatched", true}, {"foregroundChanged", null} };
         }
         IntPtr target = BackgroundInputTarget(req, h);
         foreach (byte m in mods) PostMessage(target, 0x0100, new IntPtr(m), new IntPtr(1));
-        PostMessage(target, 0x0100, new IntPtr(vk), new IntPtr(1)); PostMessage(target, 0x0101, new IntPtr(vk), new IntPtr(0xC0000001));
+        PostMessage(target, 0x0100, new IntPtr(vk), new IntPtr(1)); if (holdMs > 0) Thread.Sleep(holdMs); PostMessage(target, 0x0101, new IntPtr(vk), new IntPtr(0xC0000001));
         for (int i = mods.Length - 1; i >= 0; i--) PostMessage(target, 0x0101, new IntPtr(mods[i]), new IntPtr(0xC0000001));
         return new Dictionary<string, object> { {"dispatched", true}, {"foregroundChanged", null} };
     }
@@ -563,7 +768,7 @@ class CuaHelper
     {
         switch (method)
         {
-            case "capabilities": return new Dictionary<string, object> { {"platform", "windows"}, {"methods", new string[] {"listApps","findApps","getWindows","getAccessibilityTree","getScreenshot","invoke","setValue","click","drag","scroll","pressKey","typeText","mouseMove","activate","show","launch"}}, {"keyboard", new string[] {"window","system"}}, {"appAccessibility", false}, {"systemInput", true} };
+            case "capabilities": return new Dictionary<string, object> { {"platform", "windows"}, {"methods", new string[] {"listApps","findApps","getWindows","getAccessibilityTree","getScreenshot","invoke","setValue","click","drag","scroll","pressKey","sendKeyEvent","toggleMouse","getHeldInputs","releaseHeldInputs","typeText","mouseMove","activate","show","launch"}}, {"keyboard", new string[] {"window","system"}}, {"appAccessibility", false}, {"systemInput", true} };
             case "listApps": return ListApps(req);
             case "findApps": return FindApps(req);
             case "getWindows": return GetWindows(req);
@@ -580,10 +785,21 @@ class CuaHelper
             case "drag": return Drag(req);
             case "scroll": return Scroll(req);
             case "pressKey": return PressKey(req);
+            case "sendKeyEvent": return SendKeyEvent(req);
+            case "toggleMouse": return ToggleMouse(req);
+            case "getHeldInputs": return GetHeldInputs(req);
+            case "releaseHeldInputs": return ReleaseHeldInputs(req);
             case "typeText": return TypeText(req);
             case "mouseMove": return MouseMove(req);
             default: throw new CuaFailure("NOT_SUPPORTED", "Unknown helper method: " + method);
         }
+    }
+    static bool MarksInjected(string method, Dictionary<string, object> req)
+    {
+        if (method == "releaseHeldInputs") return true;
+        if (method == "click" || method == "clickElement" || method == "drag" || method == "scroll" || method == "pressKey" || method == "typeText" || method == "mouseMove" || method == "sendKeyEvent" || method == "toggleMouse")
+            return Bool(req, "useSystemInput", method == "scroll");
+        return false;
     }
     static void Respond(Dictionary<string, object> res)
     {
@@ -603,11 +819,13 @@ class CuaHelper
                 Dictionary<string, object> req = Json.Deserialize<Dictionary<string, object>>(line);
                 id = Str(req, "id"); string method = Str(req, "method");
                 Dictionary<string, object> data = Dispatch(method, req);
+                if (MarksInjected(method, req)) MarkInjected();
                 data["ok"] = true; data["id"] = id; Respond(data);
             }
             catch (CuaFailure f) { Respond(new Dictionary<string, object> { {"id", id}, {"ok", false}, {"code", f.Code}, {"error", f.Message} }); }
             catch (Exception e) { Respond(new Dictionary<string, object> { {"id", id}, {"ok", false}, {"code", "NATIVE_ERROR"}, {"error", e.Message} }); }
         }
+        try { ReleaseHeldInputs(new Dictionary<string, object>()); } catch { }
         return 0;
     }
 }

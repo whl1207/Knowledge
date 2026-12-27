@@ -27,16 +27,20 @@ ${relationTypes}
 2. 为每个实体提供准确、完整的描述
 3. 识别实体之间明确的关系
 4. 为每个关系评估强度（1-10分）
+5. 用户消息里的每段原文前面有 [blockId: xxx]，这是唯一可引用的来源编号
+6. 为每个实体和关系提供 evidence 数组：每项 {"blockId":"xxx","quote":"原文中逐字连续出现的短句"}；quote 必须来自该 blockId 的原文，不能改写或编造。找不到明确原文时 evidence 用空数组 []
+7. type 优先从下面实体类型中选 name 或别名；都不合适时才提出一个简短的新类型名作为候选。类型标为“事实抽取：允许”时，可增加 facts 数组（每项 {"key":"属性名","value":"原文明确支持的取值"}），只写有原文依据的事实；“禁止”时 facts 必须为 [] 或省略。关系不得违反两端类型的“允许的关系”
+8. 关系的 type 必须原样使用“关系类型说明”中加粗的关系 code，不要输出中文名称、别名或自造 code；source → target 必须符合定义中的方向。优先选择最具体的关系，只有确实无法归入时才使用兜底关系（如 related_to）；若没有合适的关系，宁可不输出
 
 ## 输出格式
 必须返回严格的JSON格式，不要包含任何其他内容：
 
 {
   "entities": [
-    {"name": "实体名称", "type": "实体类型", "description": "实体描述"}
+    {"name": "实体名称", "type": "实体类型", "description": "实体描述", "evidence": [{"blockId": "xxx", "quote": "原文摘录"}], "facts": [{"key": "属性名", "value": "明确取值"}]}
   ],
   "relations": [
-    {"source": "源实体", "target": "目标实体", "type": "关系类型", "description": "关系描述", "strength": 8}
+    {"source": "源实体", "target": "目标实体", "type": "关系code（必须是上方定义中的加粗 code）", "description": "关系描述", "strength": 8, "evidence": [{"blockId": "xxx", "quote": "明确陈述该关系的原文"}]}
   ]
 }
 
@@ -45,8 +49,9 @@ ${relationTypes}
 2. 实体描述应是基于文本内容的客观概括
 3. 关系强度1-10，10为最强关联
 4. 如果文本中没有合适的实体或关系，返回空数组
-5. 只返回JSON，不要有任何其他内容
-6. 确保JSON格式正确，可以被直接解析
+5. 没有原文明确支持时 evidence 必须为空数组，禁止为了填满字段而猜测
+6. 只返回JSON，不要有任何其他内容
+7. 确保JSON格式正确，可以被直接解析
 ${contextPrompt || ''}`
 
     : `You are a knowledge graph construction expert. Extract all entities and their relationships from the text.
@@ -62,16 +67,20 @@ ${relationTypes}
 2. Provide accurate, complete descriptions for each entity
 3. Identify clear relationships between entities
 4. Rate relationship strength (1-10)
+5. Each source block in the user message starts with [blockId: xxx]; use only those ids as evidence sources
+6. For every entity and relation add an evidence array of {"blockId":"xxx","quote":"a short verbatim contiguous excerpt from that block"}; never paraphrase a quote or invent one. Use [] when no explicit source sentence exists
+7. Prefer type names or aliases from the entity-type list below; if none fits, propose a short new type name as a candidate. Add facts [{"key":"attribute","value":"value explicitly supported by the source"}] only when the type says fact extraction is allowed; use [] or omit it when forbidden. Relations must respect the allowed relations of both endpoint types
+8. For relations, output the exact bold relation code from "Relation Types" above; do not output a display label, alias or invented code, and make source → target follow the stated direction. Prefer the most specific relation and use a fallback such as related_to only when nothing more specific fits; omit the relation if none is appropriate
 
 ## Output Format
 Return strict JSON format only:
 
 {
   "entities": [
-    {"name": "Entity Name", "type": "entity_type", "description": "Entity description"}
+    {"name": "Entity Name", "type": "entity_type", "description": "Entity description", "evidence": [{"blockId": "xxx", "quote": "verbatim excerpt"}], "facts": [{"key": "attribute", "value": "explicit value"}]}
   ],
   "relations": [
-    {"source": "Source Entity", "target": "Target Entity", "type": "relation_type", "description": "Relation description", "strength": 8}
+    {"source": "Source Entity", "target": "Target Entity", "type": "relation code (must match a bold code above)", "description": "Relation description", "strength": 8, "evidence": [{"blockId": "xxx", "quote": "the sentence that states this relation"}]}
   ]
 }
 
@@ -80,7 +89,8 @@ Return strict JSON format only:
 2. Descriptions should be objective summaries based on text
 3. Relationship strength: 1-10, 10 being strongest
 4. Return empty arrays if no suitable entities or relations found
-5. Return JSON only, no other content
+5. Use [] when evidence is not stated explicitly; never invent a quote
+6. Return JSON only, no other content
 ${contextPrompt || ''}`
 
   return prompt

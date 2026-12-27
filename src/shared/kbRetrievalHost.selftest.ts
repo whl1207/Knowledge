@@ -99,6 +99,7 @@ export async function runKbRetrievalHostSelfTest(): Promise<KbRetrievalHostCase[
     })
     add('默认来源无嵌入模型时切到兜底模型', res.usedEmbedModel === 'fb-embed', JSON.stringify({ used: res.usedEmbedModel, calls }))
     add('兜底后仍完成向量检索', res.relevantBlocks.length === 1 && res.relevantBlocks[0].label === 'A', JSON.stringify(res.relevantBlocks))
+    add('检索结果保留原切片 id/filePath 供回答引用回跳', res.relevantBlocks[0].id === 'a' && res.relevantBlocks[0].filePath === 'a.md' && !!res.relevantBlocks[0].blockHash, JSON.stringify(res.relevantBlocks[0]))
     add('切换兜底模型时旧向量失效并按兜底模型重算', calls.filter(u => u.endsWith('/api/embed')).length >= 2, JSON.stringify(calls))
 
     primaryHasModel = true

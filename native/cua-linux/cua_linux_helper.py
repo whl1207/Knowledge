@@ -54,9 +54,11 @@ except Exception as _exc:  # optional: screenshot/X11 still work without AT-SPI
 
 METHODS = [
     "listApps", "findApps", "getWindows", "getAccessibilityTree", "getScreenshot",
-    "invoke", "setValue", "click", "clickElement", "drag", "scroll", "pressKey",
+    "invoke", "setValue", "click", "clickElement", "drag", "scroll", "pressKey", "sendKeyEvent", "toggleMouse",
+    "getHeldInputs", "releaseHeldInputs",
     "typeText", "mouseMove", "activate", "show", "launch", "getRect",
 ]
+HELD_INPUTS = []
 
 
 class XWindowAttributes(Structure):
@@ -535,10 +537,14 @@ class X11:
         mods = _modifier_keycodes(self, req.get("modifiers"))
         key = str(req.get("key", ""))
         keycode, auto_shift = _keycode(self, key)
+        hold_ms = max(0, min(5000, int(req.get("holdMs") or 0)))
         if auto_shift:
             mods.append(int(self.x.XKeysymToKeycode(self.dpy, int(self.x.XStringToKeysym(b"Shift_L")))))
         _send_mods(self, mods, True)
         self.xt.XTestFakeKeyEvent(self.dpy, keycode, 1, 0)
+        if hold_ms > 0:
+            self.x.XFlush(self.dpy)
+            time.sleep(hold_ms / 1000.0)
         self.xt.XTestFakeKeyEvent(self.dpy, keycode, 0, 0)
         _send_mods(self, mods, False)
         self.flush()
@@ -593,6 +599,106 @@ class X11:
             self.xt.XTestFakeMotionEvent(self.dpy, -1, wx + x, wy + y, 0)
         self.flush()
         return {"dispatched": True, "systemPointerMoved": True}
+
+
+def _find_held(owner, kind, code, window_id):
+    for i in range(len(HELD_INPUTS) - 1, -1, -1):
+        r = HELD_INPUTS[i]
+        if r["owner"] == owner and r["kind"] == kind and r["code"] == code and r["windowId"] == window_id:
+            return i
+    return -1
+
+
+def _release_record(rec):
+    try:
+        if rec["kind"] == "key":
+            X.xt.XTestFakeKeyEvent(X.dpy, rec["code"], 0, 0)
+        else:
+            X.xt.XTestFakeButtonEvent(X.dpy, rec["code"], 0, 0)
+        X.x.XFlush(X.dpy)
+        return True
+    except Exception:
+        return False
+
+
+def send_key_event(req):
+    direction = str(req.get("direction", "down")).lower()
+    if direction not in ("down", "up"):
+        fail("INVALID_ARGUMENT", "direction must be down or up")
+    key = str(req.get("key", ""))
+    code, _auto_shift = _keycode(X, key)
+    owner = str(req.get("owner", ""))
+    window_id = str(req.get("windowId", ""))
+    if direction == "down":
+        win = X.hwnd(req)
+        X.ensure_input()
+        X.ensure_foreground(win)
+        X.xt.XTestFakeKeyEvent(X.dpy, code, 1, 0)
+        X.flush()
+        HELD_INPUTS.append({"owner": owner, "kind": "key", "code": code, "key": key, "windowId": window_id})
+        return {"dispatched": True, "held": True, "mode": "system"}
+    idx = _find_held(owner, "key", code, window_id)
+    if idx < 0:
+        return {"dispatched": False, "reason": "NOT_HELD", "message": "No matching held key was owned by this session/window"}
+    rec = HELD_INPUTS.pop(idx)
+    ok = _release_record(rec)
+    X.flush()
+    return {"dispatched": ok, "held": False, "mode": "system"}
+
+
+def toggle_mouse(req):
+    direction = str(req.get("direction", "down")).lower()
+    if direction not in ("down", "up"):
+        fail("INVALID_ARGUMENT", "direction must be down or up")
+    button = str(req.get("button", "left")).lower()
+    if button not in ("left", "right", "middle"):
+        fail("INVALID_ARGUMENT", "button must be left, right or middle")
+    code = {"left": 1, "middle": 2, "right": 3}[button]
+    owner = str(req.get("owner", ""))
+    window_id = str(req.get("windowId", ""))
+    if direction == "down":
+        win = X.hwnd(req)
+        X.ensure_input()
+        X.ensure_foreground(win)
+        X.xt.XTestFakeButtonEvent(X.dpy, code, 1, 0)
+        X.flush()
+        HELD_INPUTS.append({"owner": owner, "kind": "mouse", "code": code, "button": button, "windowId": window_id})
+        return {"dispatched": True, "held": True, "mode": "system-pointer"}
+    idx = _find_held(owner, "mouse", code, window_id)
+    if idx < 0:
+        return {"dispatched": False, "reason": "NOT_HELD", "message": "No matching held mouse button was owned by this session/window"}
+    rec = HELD_INPUTS.pop(idx)
+    ok = _release_record(rec)
+    X.flush()
+    return {"dispatched": ok, "held": False, "mode": "system-pointer"}
+
+
+def get_held_inputs(req):
+    owner = str(req.get("owner", ""))
+    rows = []
+    for r in HELD_INPUTS:
+        if owner and r["owner"] != owner:
+            continue
+        row = {"kind": r["kind"], "mode": "system" if r["kind"] == "key" else "system-pointer", "owner": r["owner"], "windowId": r["windowId"]}
+        if r["kind"] == "key":
+            row["key"] = r["key"]
+        else:
+            row["button"] = r["button"]
+        rows.append(row)
+    return {"held": rows}
+
+
+def release_held_inputs(req):
+    owner = str(req.get("owner", ""))
+    released = 0
+    for i in range(len(HELD_INPUTS) - 1, -1, -1):
+        rec = HELD_INPUTS[i]
+        if owner and rec["owner"] != owner:
+            continue
+        if _release_record(rec):
+            HELD_INPUTS.pop(i)
+            released += 1
+    return {"dispatched": True, "released": released, "remaining": len(HELD_INPUTS)}
 
 
 def _modifier_keycodes(x, modifiers):
@@ -1238,6 +1344,10 @@ HANDLERS = {
     "drag": drag,
     "scroll": scroll,
     "pressKey": press_key,
+    "sendKeyEvent": send_key_event,
+    "toggleMouse": toggle_mouse,
+    "getHeldInputs": get_held_inputs,
+    "releaseHeldInputs": release_held_inputs,
     "typeText": type_text,
     "mouseMove": mouse_move,
     "activate": activate,
@@ -1286,6 +1396,12 @@ def main():
             respond({"id": req_id, "ok": False, "code": e.code, "error": str(e)})
         except Exception as e:
             respond({"id": req_id, "ok": False, "code": "NATIVE_ERROR", "error": "%s: %s" % (type(e).__name__, e)})
+    try:
+        for rec in list(reversed(HELD_INPUTS)):
+            _release_record(rec)
+        HELD_INPUTS[:] = []
+    except Exception:
+        pass
     return 0
 
 

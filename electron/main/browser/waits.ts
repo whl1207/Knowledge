@@ -39,7 +39,7 @@ export async function waitFor(
   spec: WaitSpec,
   signal?: AbortSignal,
 ): Promise<WaitOutcome> {
-  const timeoutMs = clamp(spec.timeoutMs, 500, 30_000, 10_000)
+  const timeoutMs = clamp(spec.timeoutMs, 500, 3_600_000, 10_000)
   const startedAt = Date.now()
   const deadline = startedAt + timeoutMs
   const kind = spec.kind

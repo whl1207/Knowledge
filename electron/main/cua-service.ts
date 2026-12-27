@@ -36,22 +36,33 @@ export interface CuaRecentOp {
   ok: boolean
   detail?: string
 }
+export interface CuaHeldInput {
+  kind: 'key' | 'mouse'
+  key?: string
+  button?: string
+  appId: string
+  windowId: string
+  useSystemInput: boolean
+  at: number
+}
 
 interface GrantRecord { decision: 'allow' | 'deny'; appName?: string; at: number }
 interface GrantStore {
-  version: 2
+  version: 3
   always: Record<string, GrantRecord>
   session: Record<string, Record<string, GrantRecord>>
   /** DSH-style preference: whether the model may REQUEST system input. Actual input still needs per-session consent. */
   systemInputAllowed: boolean
+  /** Strict AI-KM hardening: allow only background/UIA/AT-SPI actions; no real input, activate() or launch(). */
+  backgroundOnly: boolean
 }
 
 interface Pending { resolve: (v: any) => void; reject: (e: any) => void; timer: ReturnType<typeof setTimeout> }
 
-const METHODS = ['listApps', 'findApps', 'getWindows', 'getAccessibilityTree', 'getScreenshot', 'invoke', 'setValue', 'click', 'drag', 'scroll', 'pressKey', 'typeText', 'mouseMove', 'activate', 'show', 'launch']
+const METHODS = ['listApps', 'findApps', 'getWindows', 'getAccessibilityTree', 'getScreenshot', 'invoke', 'setValue', 'click', 'drag', 'scroll', 'pressKey', 'sendKeyEvent', 'toggleMouse', 'typeText', 'mouseMove', 'activate', 'show', 'launch']
 /** Linux 没有可靠的窗口消息输入通道：指针/键盘统一走 XTest，因此需要会话级系统键鼠授权。 */
 // clickElement on Linux performs an AT-SPI action (no XTest); coordinate click/drag/etc do.
-const LINUX_SYSTEM_INPUT_METHODS = new Set(['click', 'drag', 'scroll', 'pressKey', 'typeText', 'mouseMove'])
+const LINUX_SYSTEM_INPUT_METHODS = new Set(['click', 'drag', 'scroll', 'pressKey', 'typeText', 'mouseMove', 'sendKeyEvent', 'toggleMouse'])
 
 function rootOf(ctx: CuaContext): string {
   return String(ctx?.rootId || ctx?.agentId || ctx?.sessionId || 'root')
@@ -75,8 +86,11 @@ class CuaService {
   private windowDetails = new Map<string, { appId: string; info: any }>()
   private recent: CuaRecentOp[] = []
   private auditLoaded = false
+  /** Explicit held inputs owned by each live session root (DSH sendKeyEvent/toggleMouse semantics). */
+  private heldInputs = new Map<string, CuaHeldInput[]>()
+  private heldCleanupFailures = new Set<string>()
   private appNames = new Map<string, string>()
-  private store: GrantStore = { version: 2, always: {}, session: {}, systemInputAllowed: true }
+  private store: GrantStore = { version: 3, always: {}, session: {}, systemInputAllowed: true, backgroundOnly: false }
   private loaded = false
   private broadcastFn: ((channel: string, payload?: any) => void) | null = null
   private helperOverride: string | null = null
@@ -231,13 +245,14 @@ class CuaService {
           }
           const legacyPreference = Number(raw.version) < 2
           const normalized: GrantStore = {
-            version: 2,
+            version: 3,
             always: this.normalizeGrantMap(raw.always),
             session,
             // v1 defaulted this switch to false and used it as a direct permission gate.
             // v2 follows DSH: it only allows REQUESTS (on by default); real input always
             // requires a separate per-session approval in ensureSystemInputApproval().
             systemInputAllowed: legacyPreference ? true : raw.systemInputAllowed === true,
+            backgroundOnly: Number(raw.version) >= 3 ? raw.backgroundOnly === true : false,
           }
           this.store = normalized
           if (JSON.stringify(normalized) !== JSON.stringify(raw)) this.saveStore()
@@ -382,11 +397,24 @@ class CuaService {
     if (!granted) throw new CuaError('SYSTEM_INPUT_DENIED', '用户已拒绝当前会话的系统键鼠授权，未发送输入。')
     return true
   }
+  private assertForegroundAllowed(): void {
+    this.loadStore()
+    if (this.store.backgroundOnly) {
+      throw new CuaError('FOREGROUND_DISABLED', '右侧「电脑操作」已开启「仅后台（不抢前台）」：禁止 activate/launch 和真实系统键鼠；仍可使用 UIA/AT-SPI/后台窗口操作。')
+    }
+    if (!this.store.systemInputAllowed) {
+      throw new CuaError('FOREGROUND_DISABLED', '用户已关闭「允许键鼠请求」：activate/launch 也已禁止，避免抢占前台；仍可使用 UIA/AT-SPI/后台窗口操作。')
+    }
+  }
 
   /** 所有窗口操作统一入口：暂停检查 + 应用授权 + 原生调用 + 最近操作审计。 */
   private async rpc(ctx: CuaContext, method: string, payload: Record<string, any>, opts: { appId?: string; windowId?: string; timeoutMs?: number; detail?: string } = {}): Promise<any> {
     const appId = this.canonicalAppId(String(opts.appId || ''))
     const { rootId, appName } = this.entry(ctx, method, appId, opts.windowId)
+    if (this.heldCleanupFailures.has(rootId)) {
+      throw new CuaError('INPUT_CLEANUP_UNCONFIRMED', '上一次按键/鼠标释放未能确认，电脑操作已暂停以防止按键卡住；请先在桌面确认已松开，再调用 cua_reset 恢复。')
+    }
+    if (method === 'activate' || method === 'launch') this.assertForegroundAllowed()
     if (appId) this.requireAllowed(rootId, appId)
     let system = payload.useSystemInput === true
     if (process.platform === 'linux' && LINUX_SYSTEM_INPUT_METHODS.has(method)) {
@@ -395,6 +423,7 @@ class CuaService {
     }
     if (system) {
       this.loadStore()
+      if (this.store.backgroundOnly) throw new CuaError('FOREGROUND_DISABLED', '当前为「仅后台（不抢前台）」模式：真实系统键鼠已禁用，请改用 invoke/setValue/后台窗口操作，或由用户在右侧面板关闭仅后台模式。')
       if (!this.store.systemInputAllowed) throw new CuaError('SYSTEM_INPUT_DISABLED', '用户已在右侧「电脑操作」面板关闭「允许键鼠请求」，不能使用真实系统键鼠；请不要重试该系统输入。')
       const newlyApproved = await this.ensureSystemInputApproval(ctx)
       // The user may have paused, disabled requests or revoked the application while the
@@ -407,7 +436,7 @@ class CuaService {
       // dispatching that first operation. Later calls rely on the model/recent foreground.
       if (newlyApproved && appId && opts.windowId && method !== 'activate' && method !== 'show') {
         try {
-          const activated = await this.call('activate', { appId, windowId: String(opts.windowId) }, 5_000)
+          const activated = await this.call('activate', { appId, windowId: String(opts.windowId) }, 9_000)
           if (activated?.foregroundChanged === false) throw new Error('foregroundChanged=false')
         } catch (e: any) {
           throw new CuaError('SYSTEM_INPUT_APPROVED', `用户已允许当前会话使用系统键鼠，但自动激活目标窗口失败，本次未发送输入（${e?.message || e}）。请检查窗口状态，可调用 win.activate() 后再重试。`)
@@ -479,6 +508,7 @@ class CuaService {
     if (!app) throw new CuaError('APP_NOT_FOUND', `未找到正在运行的应用「${q}」；可传绝对 exe 路径，或先让用户打开应用`)
     await this.authorize(app, ctx)
     if (!app.isRunning && app.exePath) {
+      this.assertForegroundAllowed()
       await this.call('launch', { exePath: app.exePath })
       app.isRunning = true
       for (let i = 0; i < 20; i++) {
@@ -618,7 +648,72 @@ class CuaService {
   }
   async pressKey(ctx: CuaContext, appId: string, windowId: string, key: string, modifiers: string[] = [], opts: any = {}): Promise<any> {
     const mods = Array.isArray(modifiers) ? modifiers.map(String) : []
-    return await this.rpc(ctx, 'pressKey', { key: String(key || ''), modifiers: mods, useSystemInput: opts?.useSystemInput === true }, { appId, windowId, detail: `${mods.join('+')}+${key}` })
+    const holdMs = Math.max(0, Math.min(5000, Number(opts?.holdMs) || 0))
+    // DSH's pressKey is a complete press/release. holdMs is an additive compatibility
+    // convenience for models that ask for a sustained key within one call.
+    return await this.rpc(ctx, 'pressKey', { key: String(key || ''), modifiers: mods, holdMs, useSystemInput: opts?.useSystemInput === true }, { appId, windowId, detail: `${mods.join('+')}+${key}${holdMs ? ` hold ${holdMs}ms` : ''}` })
+  }
+  private heldFor(rootId: string): CuaHeldInput[] {
+    let list = this.heldInputs.get(rootId)
+    if (!list) { list = []; this.heldInputs.set(rootId, list) }
+    return list
+  }
+  getHeldInputs(rootId: string): CuaHeldInput[] {
+    return (this.heldInputs.get(String(rootId || 'root')) || []).map((x) => ({ ...x }))
+  }
+  /**
+   * Explicit key-down / key-up. With useSystemInput:true this is how long movement is
+   * expressed on Windows games (down → wait/yield → up), matching DSH sendKeyEvent.
+   */
+  async sendKeyEvent(ctx: CuaContext, appId: string, windowId: string, key: string, direction: string, opts: any = {}): Promise<any> {
+    const dir = String(direction || '').toLowerCase()
+    if (dir !== 'down' && dir !== 'up') throw new CuaError('INVALID_ARGUMENT', 'direction 必须是 down 或 up')
+    const owner = rootOf(ctx)
+    const keyName = String(key || '')
+    const system = opts?.useSystemInput === true
+    const r = await this.rpc(ctx, 'sendKeyEvent', { key: keyName, direction: dir, useSystemInput: system, owner }, { appId, windowId, timeoutMs: 15_000, detail: `${dir} ${keyName}${system ? ' (system)' : ' (window)'}` })
+    if (r?.dispatched !== false) {
+      const list = this.heldFor(owner)
+      const wid = String(windowId)
+      const idx = dir === 'up' ? list.map((x) => x.kind === 'key' && x.key?.toLowerCase() === keyName.toLowerCase() && x.windowId === wid && x.useSystemInput === system).lastIndexOf(true) : -1
+      if (dir === 'down') list.push({ kind: 'key', key: keyName, appId: this.canonicalAppId(appId), windowId: wid, useSystemInput: system, at: Date.now() })
+      else if (idx >= 0) list.splice(idx, 1)
+    }
+    return r
+  }
+  /** Explicit mouse-button down/up at the current pointer (DSH toggleMouse). */
+  async toggleMouse(ctx: CuaContext, appId: string, windowId: string, button: string, direction: string, opts: any = {}): Promise<any> {
+    const dir = String(direction || '').toLowerCase()
+    if (dir !== 'down' && dir !== 'up') throw new CuaError('INVALID_ARGUMENT', 'direction 必须是 down 或 up')
+    const b = String(button || 'left').toLowerCase()
+    if (!['left', 'right', 'middle'].includes(b)) throw new CuaError('INVALID_ARGUMENT', 'button 必须是 left、right 或 middle')
+    const owner = rootOf(ctx)
+    const system = opts?.useSystemInput === true
+    const r = await this.rpc(ctx, 'toggleMouse', { button: b, direction: dir, useSystemInput: system, owner }, { appId, windowId, timeoutMs: 15_000, detail: `${dir} mouse ${b}${system ? ' (system)' : ' (window)'}` })
+    if (r?.dispatched !== false) {
+      const list = this.heldFor(owner)
+      const wid = String(windowId)
+      const idx = dir === 'up' ? list.map((x) => x.kind === 'mouse' && x.button === b && x.windowId === wid && x.useSystemInput === system).lastIndexOf(true) : -1
+      if (dir === 'down') list.push({ kind: 'mouse', button: b, appId: this.canonicalAppId(appId), windowId: wid, useSystemInput: system, at: Date.now() })
+      else if (idx >= 0) list.splice(idx, 1)
+    }
+    return r
+  }
+  /** Release all held keys/buttons owned by one session root in reverse order. */
+  async releaseHeldInputs(rootId: string): Promise<CuaHeldInput[]> {
+    const r = String(rootId || 'root')
+    const held = this.heldInputs.get(r) || []
+    if (!held.length) return []
+    try {
+      const res = await this.call('releaseHeldInputs', { owner: r }, 5_000)
+      if (Number(res?.released) < held.length) throw new Error(`helper 只确认释放了 ${Number(res?.released) || 0}/${held.length} 个输入`)
+      this.heldInputs.delete(r)
+      this.heldCleanupFailures.delete(r)
+      return held.map((x) => ({ ...x }))
+    } catch (e: any) {
+      this.heldCleanupFailures.add(r)
+      throw new CuaError('INPUT_CLEANUP_UNCONFIRMED', `按键/鼠标释放未能确认：${e?.message || e}。请先在桌面确认已松开；电脑操作已暂停，可检查后调用 cua_reset。`)
+    }
   }
   async typeText(ctx: CuaContext, appId: string, windowId: string, text: string, opts: any = {}): Promise<any> {
     // DSH on Windows: typeText/paste always use system keyboard input. Window messages are
@@ -672,6 +767,7 @@ class CuaService {
     return {
       available: this.isAvailable(), rootId, capabilities, error,
       paused: this.paused.has(rootId), systemInputAllowed: this.store.systemInputAllowed,
+      backgroundOnly: this.store.backgroundOnly,
       systemInputApproved: this.store.systemInputAllowed && this.systemInputDecisions.get(rootId) === 'allow',
       grants, activeApps: Array.from(active.values()), recent,
     }
@@ -682,14 +778,33 @@ class CuaService {
     delete this.store.always[a]
     this.saveStore(); this.changed(r); return this.getState(r)
   }
-  setSystemInputAllowed(allowed: boolean): any {
+  async setSystemInputAllowed(allowed: boolean): Promise<any> {
+    if (!allowed) {
+      for (const rootId of Array.from(this.heldInputs.keys())) {
+        try { await this.releaseHeldInputs(rootId) } catch (e) { console.warn('[cua] release held inputs while disabling system input failed', e) }
+      }
+    }
     this.loadStore(); this.store.systemInputAllowed = allowed === true; this.saveStore(); this.changed(); return { systemInputAllowed: this.store.systemInputAllowed }
   }
-  setPaused(rootId: string, paused: boolean): void {
-    const r = String(rootId || ''); if (paused) this.paused.add(r); else this.paused.delete(r); this.changed(r)
+  async setBackgroundOnly(enabled: boolean): Promise<any> {
+    if (enabled) {
+      for (const rootId of Array.from(this.heldInputs.keys())) {
+        try { await this.releaseHeldInputs(rootId) } catch (e) { console.warn('[cua] release held inputs while enabling background-only failed', e) }
+      }
+    }
+    this.loadStore(); this.store.backgroundOnly = enabled === true; this.saveStore(); this.changed(); return { backgroundOnly: this.store.backgroundOnly }
   }
-  reset(rootId: string): void {
+  async setPaused(rootId: string, paused: boolean): Promise<void> {
     const r = String(rootId || '')
+    if (paused) {
+      try { await this.releaseHeldInputs(r) } catch (e) { console.warn('[cua] release held inputs while pausing failed', e) }
+      this.paused.add(r)
+    } else this.paused.delete(r)
+    this.changed(r)
+  }
+  async reset(rootId: string): Promise<void> {
+    const r = String(rootId || '')
+    await this.releaseHeldInputs(r)
     for (const key of Array.from(this.latestSnapshot.keys())) if (key.startsWith(r + ':')) this.latestSnapshot.delete(key)
     for (const key of Array.from(this.lastShot.keys())) if (key.startsWith(r + ':')) this.lastShot.delete(key)
     this.stopHelper(); this.changed(r)

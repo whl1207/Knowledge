@@ -11,7 +11,7 @@ import type { ToolExecutionContext, ToolResult, ToolImage } from '@/types/tool'
 import { cuaService, type CuaContext } from './cua-service'
 
 export const CUA_TOOL_DESCRIPTION =
-  '操作本机桌面应用（Windows；Linux X11/XWayland，Wayland 原生窗口受限）：在受限 TypeScript 程序中通过 cua 对象选择已授权应用、读取窗口 UI 无障碍树/截图，并执行点击、输入、滚动等操作。先用 cua.listApps()/findApps() 找到应用，再用 await cua.getApp(id或exe路径) 获取应用（首次会请求用户授权）；getWindows() 后按 title/className 选择稳定主窗口，不要假设 windows[0] 是主窗口或盲用 isOwned=true 的临时弹窗。优先用 getAccessibilityTree()+invoke(elementId) 的默认动作（不抢焦点），遵守树中 [invoke]/[setValue] 能力标记；dispatched:true 只表示已投递，必须重新截图/读树验证实际效果。Windows 的 typeText/paste 与所有平台的 scroll 一律走系统输入；首次系统键鼠请求会在对话中弹出会话级授权（右侧「允许键鼠请求」默认开启，但不会静默授予），用户同意后主进程会自动激活目标窗口并执行该次请求，后续仍建议先 win.activate() 确认前台；Word 等富编辑器会忽略后台 PostMessage，坐标点击/按键/拖动无效时改用 win.activate()+useSystemInput:true。每个 cua_run_code 是独立作用域：application/window ID 可在后续调用重新 getApp/getWindow 使用（动作时仍验证存活与归属），但元素 ID 必须在本程序内重新 getAccessibilityTree，不要把上一个程序的 elementId 当持久句柄。用 inspect(...) 输出文本/截图，未 inspect 的中间值不会进入上下文。子代理不能申请新应用授权。'
+  '操作本机桌面应用（Windows；Linux X11/XWayland，Wayland 原生窗口受限）：在受限 TypeScript 程序中通过 cua 对象选择已授权应用、读取窗口 UI 无障碍树/截图，并执行点击、输入、滚动等操作。先用 cua.listApps()/findApps() 找到应用，再用 await cua.getApp(id或exe路径) 获取应用（首次会请求用户授权）；getWindows() 后按 title/className 选择稳定主窗口，不要假设 windows[0] 是主窗口或盲用 isOwned=true 的临时弹窗。优先用 getAccessibilityTree()+invoke(elementId) 的默认动作（不抢焦点），遵守树中 [invoke]/[setValue] 能力标记；dispatched:true 只表示已投递，必须重新截图/读树验证实际效果。尽量不抢前台：先试无障碍动作和后台窗口消息，不要每次操作都 activate；只有目标不接收后台输入时才显式 win.activate()，并检查 foregroundChanged。Windows 的 typeText/paste 与所有平台的 scroll 一律走系统输入；首次系统键鼠请求会在对话中弹出会话级授权（右侧「允许键鼠请求」默认开启，但不会静默授予），用户同意后主进程会自动激活目标窗口并执行该次请求，之后目标若仍在前台无需反复激活。右侧若开启「仅后台 · 不抢前台」，activate/launch 与真实系统键鼠会返回 FOREGROUND_DISABLED，只保留 UIA/AT-SPI/后台消息；关闭「允许键鼠请求」也会阻止 activate/launch。Word 等富编辑器会忽略后台 PostMessage，坐标点击/按键/拖动无效时改用 win.activate()+useSystemInput:true。普通 pressKey 会立即按下并松开，不能持续移动角色；需要长按/持续移动时使用 sendKeyEvent(key,"down",{useSystemInput:true}) → await 等待一段时间 → sendKeyEvent(key,"up",{useSystemInput:true})，或 pressKey(key,[],{useSystemInput:true,holdMs}) 的便捷写法；程序失败/取消会释放按键，成功结束仍保持按下时结果会提醒并需显式松开。每个 cua_run_code 是独立作用域：application/window ID 可在后续调用重新 getApp/getWindow 使用（动作时仍验证存活与归属），但元素 ID 必须在本程序内重新 getAccessibilityTree，不要把上一个程序的 elementId 当持久句柄。用 inspect(...) 输出文本/截图，未 inspect 的中间值不会进入上下文。子代理不能申请新应用授权。'
 
 export const CUA_API_REFERENCE = [
   'AI-KM Computer Use API（Windows / Linux 桌面版，全部方法异步）',
@@ -31,7 +31,9 @@ export const CUA_API_REFERENCE = [
   'await win.click(elementId | [x,y], {button?,clickCount?,holdMs?,modifiers?,normalized?,useSystemInput?})',
   'await win.drag([x1,y1], [x2,y2], {button?,normalized?,useSystemInput?})',
   'await win.scroll({at?:[x,y],deltaLinesY?,deltaLinesX?,normalized?})   // 固定走系统指针：首次请求需会话级键鼠授权，目标须在前台',
-  'await win.pressKey("Enter", ["ctrl","shift"]?, {useSystemInput?})',
+  'await win.pressKey("Enter", ["ctrl","shift"]?, {useSystemInput?, holdMs?})   // 普通 pressKey 按下后立即松开；holdMs 是保持时长（最长5000ms）的便捷参数，不会跨调用遗留按键',
+  'await win.sendKeyEvent("Down", "down"|"up", {useSystemInput?})   // 显式按住/松开；长按流程：down → await sleep → up',
+  'await win.toggleMouse("left"|"right"|"middle", "down"|"up", {useSystemInput?})   // 在当前指针位置按住/松开鼠标键',
   'await win.typeText("...") / await win.paste("...")   // Windows/Linux 均强制系统键盘：需开关、前台和焦点；paste 目前是 typeText 的别名',
   'await win.mouseMove([x,y] | {moveBy:true}, {useSystemInput?})',
   'const shot = await win.getScreenshot({maxEdge?,maxBytes?})',
@@ -40,12 +42,13 @@ export const CUA_API_REFERENCE = [
   '规则：',
   '1. 每次 cua_run_code 都是新作用域：窗口 ID 可跨调用复用，但元素 ID 只属于本程序最近一次 getAccessibilityTree 生成的 snapshotId，不要跨调用复用 e7/e28。快照会保持到下一次 getAccessibilityTree（新读取或失败读取会替换/作废它），但动作后 UI 可能已变化，应主动重新读取验证。invoke/setValue 返回 dispatched:false 时元素没有适用动作，先 inspect(result) 再改用截图坐标/键盘，不要原样重试。',
   '2. 坐标相对明确窗口的截图（原始像素）；{normalized:true} 时为 0..999 整数，需要先 getScreenshot。窗口移动/缩放用新截图。',
-  '3. 系统输入与前后台：Windows 的 typeText/paste 与所有平台的 scroll 固定走系统键鼠；Windows 的 click/drag/pressKey/mouseMove 默认是后台 PostMessage（可能被 Word/UWP/WPF 等忽略），useSystemInput:true 才是真实前台键鼠。Linux 的坐标 click/drag/scroll、pressKey、typeText、mouseMove 一律走 XTest；Linux 的 win.click(elementId)、invoke、setValue 走 AT-SPI，不需要系统键鼠。首次真实键鼠请求会弹出会话级授权；用户同意后主进程会自动激活该窗口并执行当次调用（DSH 语义），授权仅当前会话有效，拒绝后本会话不要再请求；子代理与无人值守不可请求。右侧「允许键鼠请求」关闭时模型不能请求真实键鼠。后续调用仍建议显式 win.activate()；未在前台时返回 TARGET_NOT_FOREGROUND/foregroundChanged:false，不要继续盲试。',
+  '3. 系统输入与前后台：Windows 的 typeText/paste 与所有平台的 scroll 固定走系统键鼠；Windows 的 click/drag/pressKey/sendKeyEvent/toggleMouse/mouseMove 默认是后台消息（可能被 Word/UWP/WPF/游戏等忽略），useSystemInput:true 才是真实前台键鼠。Linux 的坐标 click/drag/scroll、pressKey/sendKeyEvent/toggleMouse/typeText/mouseMove 一律走 XTest；Linux 的 win.click(elementId)、invoke、setValue 走 AT-SPI，不需要系统键鼠。先用最不打扰的方式：无障碍 invoke/setValue、后台消息、show（不激活）；只有确实需要前台时才调用一次 win.activate() 并检查 foregroundChanged，目标已在前台就不要反复 activate。Windows 激活前会有用户安静间隔：如果用户正在操作键鼠，会等待约 1 秒安静（最多约 4 秒）然后返回 USER_ACTIVE，本次不抢前台；系统输入前也有约 0.5 秒安静检查。首次真实键鼠请求会弹出会话级授权；用户同意后主进程会自动激活该窗口并执行当次调用（DSH 语义），授权仅当前会话有效，拒绝后本会话不要再请求；子代理与无人值守不可请求。右侧「仅后台 · 不抢前台」开启或「允许键鼠请求」关闭时，activate/launch 与真实系统键鼠返回 FOREGROUND_DISABLED。未在前台时返回 TARGET_NOT_FOREGROUND/foregroundChanged:false，不要继续盲试。',
   '4. app 授权按根会话/始终允许保存；同一根树的子代继承；子代理不能发起新的应用授权。拒绝/撤销后所有操作返回 APP_ACCESS_DENIED。',
   '5. 只用 inspect(...) 输出你需要的截图或值；不要把大段截图 base64 直接 JSON.stringify。',
-  '6. 错误码：APP_ACCESS_DENIED / APP_APPROVAL_UNAVAILABLE / STALE_SNAPSHOT / WINDOW_NOT_FOUND / WINDOW_CHANGED / WINDOW_MINIMIZED / TARGET_NOT_FOREGROUND / SYSTEM_INPUT_DISABLED / SYSTEM_INPUT_UNAVAILABLE / SYSTEM_INPUT_PENDING / SYSTEM_INPUT_DENIED / SYSTEM_INPUT_APPROVAL_UNAVAILABLE / SYSTEM_INPUT_APPROVAL_CANCELLED / SYSTEM_INPUT_APPROVED / CUA_PAUSED / NATIVE_TIMEOUT / CUA_UNAVAILABLE。',
-  '7. 限制：listApps/findApps 只列运行中的可见应用；Windows 后台窗口定向点击/按键/鼠标对部分框架（Word/Office、WinForms/WPF/WinUI/UWP）可能无效，返回 dispatched:true 只代表消息已投递、不代表文字已输入或按钮已生效，必须截图/读树确认；无效时请求会话级系统键鼠授权，在授权后使用 useSystemInput:true 坐标操作与 typeText。暂无按住/释放等低层接口。Linux 需要 DISPLAY（X11 会话或 Wayland 下的 XWayland），原生 Wayland 窗口无法按窗口枚举/控制；AT-SPI 需 python3-gi 与 gir1.2-atspi-2.0（缺失时截图与坐标输入仍可用）；非 ASCII 的 typeText 需要 xdotool（X11/XWayland）或 wtype（Wayland）。',
+  '6. 错误码：APP_ACCESS_DENIED / APP_APPROVAL_UNAVAILABLE / STALE_SNAPSHOT / WINDOW_NOT_FOUND / WINDOW_CHANGED / WINDOW_MINIMIZED / TARGET_NOT_FOREGROUND / USER_ACTIVE / FOREGROUND_DISABLED / SYSTEM_INPUT_DISABLED / SYSTEM_INPUT_UNAVAILABLE / SYSTEM_INPUT_PENDING / SYSTEM_INPUT_DENIED / SYSTEM_INPUT_APPROVAL_UNAVAILABLE / SYSTEM_INPUT_APPROVAL_CANCELLED / SYSTEM_INPUT_APPROVED / INPUT_CLEANUP_UNCONFIRMED / CUA_PAUSED / NATIVE_TIMEOUT / CUA_UNAVAILABLE。',
+  '7. 限制：listApps/findApps 只列运行中的可见应用；Windows 后台窗口定向点击/按键/鼠标对部分框架（Word/Office、WinForms/WPF/WinUI/UWP、游戏）可能无效，返回 dispatched:true 只代表消息已投递、不代表文字已输入或按钮已生效，必须截图/读树确认；无效时请求会话级系统键鼠授权，在授权后使用 useSystemInput:true 坐标操作与 typeText。Linux 需要 DISPLAY（X11 会话或 Wayland 下的 XWayland），原生 Wayland 窗口无法按窗口枚举/控制；AT-SPI 需 python3-gi 与 gir1.2-atspi-2.0（缺失时截图与坐标输入仍可用）；非 ASCII 的 typeText 需要 xdotool（X11/XWayland）或 wtype（Wayland）。',
   '8. 选窗口与 Word：用 title/className 找主窗口（例如 Word 的 "文档1 - Word" / OpusApp），避免空标题的 Net UI Tool Window、菜单、工具提示等 isOwned 临时窗口；它们可能被一次 Escape 关闭，不要在已关闭的 windowId 上继续操作。invoke 只适用于有 [invoke]（或 Toggle/Select/Expand）的元素；setValue 只适用于有 [setValue] 的控件；Word 文档正文通常两者都不支持。编辑 Word 的可靠流程：重新读树/截图 → win.activate() 并确认 foregroundChanged/前台 → 用可见页面中心的截图坐标 win.click([x,y], {useSystemInput:true})（首次会请求会话授权，同意后自动激活并点击）→ win.typeText("...") → 截图确认；不要点 [offscreen] 的 Edit/页面元素，它们没有可点击边界。',
+  '9. 游戏/画布：普通 pressKey 的按下和松开紧接着发生，游戏一帧内可能根本看不到按键，不能通过反复 pressKey 代替按住；用 sendKeyEvent(key,"down",{useSystemInput:true}) → await 足够时间（例如 600–1200ms，分多次观察/调整）→ sendKeyEvent(key,"up",{useSystemInput:true})，或 win.pressKey(key,[],{useSystemInput:true,holdMs:800})。先 win.activate() 确认 foregroundChanged:true；若点击后仍 TARGET_NOT_FOREGROUND，等激活完成或把窗口切前台。发送前先核对游戏/应用的实际键位（设置文件、选项菜单或文档），不要默认方向键、字母键或某个预设键位可用，以程序当前设置为准。按住后比较前后截图的角色位置与朝向：同一绑定键试 1–2 次完全无位移或朝向变化，且鼠标点击有响应时，优先怀疑键位不对或输入未被该程序采纳，换正确绑定的键或检查焦点，不要重复按同一键或直接判成撞墙。后台消息按住对游戏通常无效，需 useSystemInput:true；若正确绑定的键系统长按后仍完全无效，可能需要游戏专用 mod/接口或实际键鼠设备。成功程序结束时仍按住的键/鼠标会列在结果的 heldInputs，必须显式 up；程序异常/取消会自动释放，释放失败会返回 INPUT_CLEANUP_UNCONFIRMED 并阻止继续输入。',
 ].join('\n')
 
 function toCuaContext(ctx: ToolExecutionContext): CuaContext {
@@ -126,6 +129,8 @@ class CuaWindow {
   }
   async typeText(text: string, opts: any = {}) { return await this.#svc.typeText(this.c, this.appId, this.windowId, text, opts || {}) }
   async type(text: string, opts: any = {}) { return await this.typeText(text, opts || {}) }
+  async sendKeyEvent(key: string, direction: 'down' | 'up', opts: any = {}) { return await this.#svc.sendKeyEvent(this.c, this.appId, this.windowId, String(key || ''), String(direction || ''), opts || {}) }
+  async toggleMouse(button: string, direction: 'down' | 'up', opts: any = {}) { return await this.#svc.toggleMouse(this.c, this.appId, this.windowId, String(button || 'left'), String(direction || ''), opts || {}) }
   async paste(text: string, opts: any = {}) { return await this.#svc.typeText(this.c, this.appId, this.windowId, text, opts || {}) }
   async mouseMove(target: any, opts: any = {}, maybeOpts: any = {}) {
     if (typeof target === 'number' && typeof opts === 'number') { target = [target, opts]; opts = maybeOpts || {} }
@@ -212,6 +217,7 @@ function sanitizeResult(v: unknown): unknown {
 /** 执行 cua_run_code。返回 ToolResult，inspect 到的截图进入 ToolResult.images。 */
 export async function cuaRunCodeHandler(input: any, execCtx: ToolExecutionContext): Promise<ToolResult> {
   const codeText = String(input?.code ?? '')
+  const rootId = String((execCtx as any).subagentRootId || execCtx.agentId || execCtx.sessionId || 'root')
   if (!codeText.trim()) return { ok: false, error: 'code 参数必填' }
   if (!cuaService.isAvailable()) {
     try { await cuaService.capabilities() } catch (e: any) { return { ok: false, code: 'CUA_UNAVAILABLE', error: e?.message || String(e) } }
@@ -289,6 +295,10 @@ export async function cuaRunCodeHandler(input: any, execCtx: ToolExecutionContex
     const result = await Promise.race(abortPromise ? [runPromise, timeoutPromise, abortPromise] : [runPromise, timeoutPromise])
     if (timerErrors.length) throw timerErrors[0]
     const inspectedText = inspected.join('\n')
+    const heldAfter = cuaService.getHeldInputs(rootId)
+    const notes: string[] = []
+    if (images.length) notes.push('inspected screenshots are attached as images; use them to choose next coordinates/elements')
+    if (heldAfter.length) notes.push('Held inputs remain pressed across programs and turns: ' + heldAfter.map((h) => `${h.kind} ${h.key || h.button} on window ${h.windowId} (${h.useSystemInput ? 'system' : 'window'})`).join(', ') + '. Release with sendKeyEvent/toggleMouse direction "up" on the same window and input route.')
     return {
       ok: true,
       value: {
@@ -296,17 +306,22 @@ export async function cuaRunCodeHandler(input: any, execCtx: ToolExecutionContex
         logs: consoleLines.slice(-200),
         inspected: inspectedText.slice(0, 20000),
         images: images.map((i) => ({ mime: i.mime, width: i.width, height: i.height })),
-        ...(images.length ? { note: 'inspected screenshots are attached as images; use them to choose next coordinates/elements' } : {}),
+        ...(notes.length ? { note: notes.join(' ') } : {}),
+        ...(heldAfter.length ? { heldInputs: heldAfter.map((h) => ({ kind: h.kind, ...(h.key ? { key: h.key } : {}), ...(h.button ? { button: h.button } : {}), windowId: h.windowId, mode: h.useSystemInput ? 'system' : 'window' })) } : {}),
       },
       ...(images.length ? { images } : {}),
     }
   } catch (e: any) {
     state.cancelled = true
     state.reason = e?.message || String(e)
+    let cleanupError = ''
+    try { await cuaService.releaseHeldInputs(rootId) } catch (ce: any) { cleanupError = ce?.message || String(ce) }
     return {
       ok: false,
-      ...(e?.code ? { code: String(e.code) } : {}),
-      error: `cua_run_code 执行失败: ${e?.message || String(e)}`,
+      ...(cleanupError ? { code: 'INPUT_CLEANUP_UNCONFIRMED' } : e?.code ? { code: String(e.code) } : {}),
+      error: cleanupError
+        ? `cua_run_code 执行失败: ${e?.message || String(e)}；且 ${cleanupError}`
+        : `cua_run_code 执行失败: ${e?.message || String(e)}`,
       value: { logs: consoleLines.slice(-100), inspected: inspected.join('\n').slice(0, 20000) },
     }
   } finally {
@@ -323,7 +338,11 @@ export function cuaGetApiReferenceHandler(): ToolResult {
   return { ok: true, value: { reference: CUA_API_REFERENCE } }
 }
 
-export function cuaResetHandler(_input: any, ctx: ToolExecutionContext): ToolResult {
-  cuaService.reset(String((ctx as any).subagentRootId || ctx.agentId || ctx.sessionId || 'root'))
-  return { ok: true, value: { reset: true, note: '电脑操作程序作用域/无障碍快照/窗口坐标已清空；应用授权保留。' } }
+export async function cuaResetHandler(_input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  try {
+    await cuaService.reset(String((ctx as any).subagentRootId || ctx.agentId || ctx.sessionId || 'root'))
+    return { ok: true, value: { reset: true, note: '电脑操作程序作用域/无障碍快照/窗口坐标与已按住输入已清空；应用授权保留。' } }
+  } catch (e: any) {
+    return { ok: false, code: String(e?.code || 'INPUT_CLEANUP_UNCONFIRMED'), error: String(e?.message || e) }
+  }
 }

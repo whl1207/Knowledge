@@ -11,6 +11,9 @@
  * - 只返回得分 > 0 的切片，最多 topK 条
  */
 export interface KeywordHit {
+  id?: string
+  filePath?: string
+  blockHash?: string
   label: string
   content: string
   similarity: number
@@ -40,7 +43,7 @@ export function tokenizeForSearch(text: string): string[] {
  */
 export function keywordSearchBlocks(
   query: string,
-  blocks: Array<{ label?: string; content: string }>,
+  blocks: Array<{ id?: string; filePath?: string; contentHash?: string; label?: string; content: string }>,
   topK = 5
 ): KeywordHit[] {
   const qTokens = [...new Set(tokenizeForSearch(query))]
@@ -78,7 +81,12 @@ export function keywordSearchBlocks(
   const hits: KeywordHit[] = []
   for (let i = 0; i < N; i++) {
     if (scores[i] <= 0) continue
-    hits.push({ label: String(blocks[i]?.label || ''), content: docs[i], similarity: scores[i] / max })
+    hits.push({
+      label: String(blocks[i]?.label || ''), content: docs[i], similarity: scores[i] / max,
+      ...(blocks[i]?.id ? { id: String(blocks[i].id) } : {}),
+      ...(blocks[i]?.filePath ? { filePath: String(blocks[i].filePath) } : {}),
+      ...(blocks[i]?.contentHash ? { blockHash: String(blocks[i].contentHash) } : {}),
+    })
   }
   hits.sort((x, y) => y.similarity - x.similarity)
   return hits.slice(0, Math.max(1, topK))

@@ -8,7 +8,7 @@
  * 用法：`node scripts/run-selftests.mjs projection`
  */
 
-import { projectStepsToUnits, projectUsage } from './projection'
+import { projectKbInfo, projectStepsToUnits, projectUsage } from './projection'
 
 export interface ProjectionCase { name: string; ok: boolean; detail?: string }
 
@@ -149,6 +149,22 @@ export function runProjectionSelfTest(): ProjectionCase[] {
     })
     add('来源不报缓存 → 不写缓存字段', msg.tokenStats?.cacheReported === undefined && msg.tokenStats?.cachedTokens === undefined)
     add('普通 usage 仍投影总量', msg.tokenStats?.totalTokens === 100, `total=${msg.tokenStats?.totalTokens}`)
+  }
+
+  // 8) P0：知识召回不能把切片身份裁掉；旧存档无新字段时仍兼容
+  {
+    const msg: any = {}
+    const processed = new Set<string>()
+    projectKbInfo(msg, { steps: [{ toolCalls: [{ callId: 'kb1', name: 'kb_search', status: 'success', result: { value: { kbPaths: ['/kb/a.kb'], blocks: [
+      { blockId: 'block-a', filePath: '/notes/a.md', label: 'A', content: 'alpha', similarity: 0.9, blockHash: 'h1', kbPath: '/kb/a.kb' },
+      { blockId: 'block-b', filePath: '/notes/b.md', label: 'B', content: 'beta', similarity: 0.8, kbPath: '/kb/b.kb' },
+      { label: 'legacy', content: 'old', similarity: 0.4 },
+    ] } } }] }] }, processed)
+    const rb = msg.kbInfo?.relevantBlocks || []
+    add('kb_search 召回保留 blockId/filePath/blockHash/kbPath', rb[0]?.blockId === 'block-a' && rb[0]?.filePath === '/notes/a.md' && rb[0]?.blockHash === 'h1' && rb[0]?.kbPath === '/kb/a.kb', JSON.stringify(rb[0]))
+    add('多知识库块各自保留 kbPath，旧块无身份仍兼容', rb[1]?.kbPath === '/kb/b.kb' && rb[2]?.blockId === '' && rb[2]?.label === 'legacy', JSON.stringify(rb.slice(1)))
+    projectKbInfo(msg, { steps: [{ toolCalls: [{ callId: 'kb1', name: 'kb_search', status: 'success', result: { value: { blocks: [{ blockId: 'dup', content: 'dup' }] } } }] }] }, processed)
+    add('同一 callId 不重复追加召回块', msg.kbInfo.relevantBlocks.length === 3, `len=${msg.kbInfo.relevantBlocks.length}`)
   }
 
   return cases

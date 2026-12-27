@@ -1890,6 +1890,7 @@
           :active-key="activeRecallKey"
           :zh="store.locales == 'zh'"
           @select="selectRecallEntry"
+          @open-block="openRecallBlock"
         />
       </template>
       <template #subagents>
@@ -3880,6 +3881,10 @@ const recallEntries = computed<ChatDockRecallEntry[]>(() => {
       question,
       kbPath,
       blocks: blocks.map((b: any) => ({
+        blockId: String(b?.blockId || b?.id || ''),
+        filePath: String(b?.filePath || ''),
+        blockHash: String(b?.blockHash || ''),
+        kbPath: String(b?.kbPath || (kbPath && kbPath !== 'agent-kb' ? kbPath : '') || ''),
         label: String(b?.label || ''),
         content: String(b?.content || ''),
         similarity: typeof b?.similarity === 'number' ? b.similarity : undefined,
@@ -3902,6 +3907,12 @@ watch(recallEntries, (list, previous) => {
 
 const selectRecallEntry = (key: string) => {
   if (key) activeRecallKey.value = key
+}
+const openRecallBlock = (block: any) => {
+  const kbPath = String(block?.kbPath || '')
+  const blockId = String(block?.blockId || block?.id || '')
+  if (!kbPath || !blockId) return
+  store.openKbCitation({ kbPath, blockId, filePath: String(block?.filePath || '') })
 }
 
 /** 输入区「召回数量」：夹在 3–20，写回当前聊天配置 */

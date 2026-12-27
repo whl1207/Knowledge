@@ -41,6 +41,12 @@
               {{ (block.similarity * 100).toFixed(0) }}%
             </span>
           </div>
+          <button v-if="block.filePath || block.blockId" class="recall-source" :disabled="!block.kbPath || !(block.blockId || block.id)" :title="block.kbPath && (block.blockId || block.id) ? (zh ? '打开知识库并定位原切片' : 'Open the source slice in the knowledge base') : (zh ? '旧记录没有可定位的知识库路径' : 'No locatable knowledge-base path in this legacy record')" @click="$emit('open-block', block)">
+            <i class="fa fa-link"></i>
+            <span class="recall-source-file">{{ block.filePath || block.label }}</span>
+            <span v-if="block.blockId" class="recall-source-id">#{{ block.blockId }}</span>
+            <i class="fa fa-crosshairs recall-open-icon"></i>
+          </button>
           <div class="recall-content scoll">
             <block_md :content="String(block.content || '')" :fontSize="'11px'" />
           </div>
@@ -62,6 +68,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   (e: 'select', key: string): void
+  (e: 'open-block', block: any): void
 }>()
 
 const activeEntry = computed(() => props.entries.find((e) => e.key === props.activeKey) || props.entries[props.entries.length - 1] || null)
@@ -169,6 +176,12 @@ const onSelect = (e: Event) => emit('select', String((e.target as HTMLSelectElem
   overflow: hidden;
 }
 .recall-item:last-child { margin-bottom: 0; }
+.recall-source { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; border: none; background: transparent; color: inherit; cursor: pointer; padding: 2px 7px 4px 25px; font-size: 9px; opacity: .6; text-align: left; }
+.recall-source:hover { opacity: 1; color: #2196F3; }
+.recall-source:disabled { cursor: not-allowed; opacity: .45; }
+.recall-source-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recall-source-id { font-family: monospace; white-space: nowrap; opacity: .7; }
+.recall-open-icon { margin-left: auto; opacity: .8; }
 .recall-item-head {
   display: flex;
   align-items: center;
