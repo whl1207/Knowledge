@@ -191,7 +191,7 @@ const showMoreFooter = computed(() => {
     <!-- 工具栏（与本体等统一 kt-*；单行图标按钮 + title） -->
     <div class="kt-toolbar">
       <!-- 切片内容搜索：跨全库切片检索（label/正文/问题/文件路径），命中后显示在卡片区；空词恢复按文档浏览 -->
-      <div class="kt-search" style="width:180px;flex:0 1 180px;min-width:110px;">
+      <div class="kt-search" style="flex:1 1 180px;min-width:110px;max-width:320px;">
         <i class="fa fa-search"></i>
         <input :value="localKw" class="kt-search-input"
           :placeholder="store.locales=='zh' ? '搜索切片内容...' : 'Search slice content...'"
@@ -199,7 +199,7 @@ const showMoreFooter = computed(() => {
         <i v-if="isSearching" class="fa fa-times-circle" style="cursor:pointer;color:var(--borderColor);flex-shrink:0;"
            :title="store.locales=='zh' ? '清除搜索' : 'Clear search'" @click="clearSearch"></i>
       </div>
-      <select :value="documentName" class="kt-select" style="flex:0 1 220px;min-width:120px;" title="选择文档切片"
+      <select :value="documentName" class="kt-select" style="flex:1 1 220px;min-width:120px;max-width:320px;" title="选择文档切片"
         @change="emit('changeDocument', ($event.target as any).value)">
         <option v-for="(option, index) in documents" :key="index" :value="option.name">
           {{ option.name }}
@@ -297,12 +297,6 @@ const showMoreFooter = computed(() => {
 </template>
 
 <style scoped>
-/* 工具栏换行而不是横向滚动：窄屏/条目多时所有按钮都能点到 */
-.kt-toolbar {
-  overflow-x: hidden;
-  flex-wrap: wrap;
-  row-gap: 4px;
-}
 /* 由 knowRAG 迁出的切片卡片样式（原为父组件 scoped，抽壳后随视图迁移） */
 .blocks {
   width: 100%;

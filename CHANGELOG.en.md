@@ -7,6 +7,35 @@
 
 ---
 
+## 2026-12-29
+
+### Added
+
+- **Knowledge base sharing**: Versions & sharing now lets each saved version have independent member grants (read-only or contributor), expiry and per-member access links.
+- **Everyone can read**: each version can be opened read-only to anyone who can reach the terminal address without a member share link; other versions still require member identity.
+- **Share badges in the version list**: each version now shows its sharing state at a glance: a globe for public versions and a member count beside the members icon for member-shared versions.
+- **Contribution review**: contributors now get a Contribute button in the guest composer after selecting a shared version; the host approves or rejects submissions, and approved content is written to a Shared Contributions folder in the workspace for the next incremental update.
+
+### Changed
+
+- **LAN sharing is now per knowledge base version**: only public versions or versions granted to a member are visible; the old way of exposing every `.kb` in a guest files folder is removed.
+- **Unified knowledge view toolbars**: the Files, Slices and Encyclopedia toolbars are now single-row and adapt to width; the Files toolbar loses its outer box to match Graph and other views.
+- **Wheel-scrolling knowledge toolbars**: horizontal scrollbars are hidden in the knowledge view toolbars; rolling the mouse wheel over a toolbar pans it sideways, and page scrolling resumes at either end.
+- **Simplified guest web**: web guests no longer get a `.kb` upload entry and use host-shared versions instead; legacy uploaded `.kb` files can still be cleared from old chats.
+- **Narrower LAN guest surface**: guest pages now only expose Home and Knowledge Management; other built-in modules, the Browser Agent entry and plugins are no longer provided, and old settings are narrowed automatically.
+- **Unified knowledge base member management**: granted members and the member directory are merged into one list with permission, role, expiry and link controls per row; existing-member and new-member controls share one row on wide screens.
+- **Uniform knowledge base file cards**: .kb, .kbdb and side files now share one grid with equal, more compact card widths and heights; the embedding model gets its own line, test results, learning records and exam papers show summaries such as result counts and accuracy, while long labels and actions use icons with hover titles.
+- **Knowledge base description entry**: the Add/Edit description button now lives in the detail toolbar, and the description panel appears only when a description exists or is being edited.
+
+### Security
+
+- **Knowledge base data isolation**: guest file APIs, shared folders and guest agent file tools can no longer read, download or modify `.kb` / `.kbdb` files; knowledge base access is controlled by public settings, member grants and audit logging.
+- **Immediate revocation**: disabling, expiring or deleting a member immediately removes knowledge base access and ends their running guest agent sessions, with access and grant changes written to the audit log.
+
+### Fixed
+
+- **Skill hot reload**: Home and other agent entry points now reload the skill library when `SKILL.md` files in the skill folder change, so the next assembled prompt uses the latest names, descriptions and bodies without restarting the app.
+
 ## 2026-12-28
 
 ### Added
@@ -26,6 +55,9 @@
 - **Relation type list manager**: relation descriptors are now edited as an expandable list with add/delete, direction/scope, aliases and examples; renaming a relation code migrates relation instances and entity-type constraints while keeping the legacy text format compatible.
 - **Longer browser waits**: fixed and condition waits in the built-in browser now allow up to one hour instead of 30 seconds.
 - **Settings categories consolidated**: the five settings categories are now three tabs: embedding/questions/saving; slicing and segmentation; ontology/relations/knowledge types.
+- **MCP timeout policy and stall fix**: the default MCP call timeout is now 180 seconds instead of 60; MCP timeout/cancellation releases the browser session queue immediately, wait tools raise the per-call timeout to the requested duration, and timed-out PostgreSQL calls cancel active or queued SQL and free the connection.
+- **Missing steps after deleting messages**: deleting messages in an agent chat now ends and rebuilds its persistent agent session, so an old turn cannot keep running and leave later messages waiting for a new turn with no steps.
+- **Browser wait argument compatibility**: `browser_wait` now accepts aliases such as `time` and `timeout_ms` instead of silently falling back to one second, and the MCP call timeout is raised to the actual requested duration.
 
 ## 2026-12-27
 

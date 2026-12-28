@@ -26,6 +26,7 @@ import { deepSeekConfig, deepSeekStyleOf, migrateDeepSeekMerge, normalizeLlmType
 import { DEFAULT_MAX_TOKENS } from '@/shared/outputTokens'
 // 局域网访客（网页端）能力白名单：默认只读策略 + 旧存档归一化见 src/shared/lanGuest.ts
 import { defaultLanGuestPolicy, normalizeLanGuestPolicy } from '@/shared/lanGuest'
+import { defaultLanSharingConfig, normalizeLanSharingConfig } from '@/shared/lanSharing'
 import { ElMessage } from 'element-plus'
 // 主面板 key 顺序（设置页「功能开关」据此隐藏/显示；当前面板被隐藏时自动跳到第一个可见面板）
 // 来源改为 panel.main 槽位注册表：内置面板 + 插件贡献同一份数据。
@@ -633,7 +634,7 @@ export const usestore = defineStore('data', {
          * 与 hiddenNavs 叠加：主机允许 ∩ 访客本地未隐藏。
          */
         lanGuestVisibleNavs: null as string[] | null,
-        /** 局域网访客可见的插件 id；null = 未收到策略（不额外限制），[] = 不共享插件 */
+        /** 局域网访客的插件白名单：插件不再允许共享，访客页始终为 [] */
         lanGuestVisiblePlugins: null as string[] | null,
         kbPathToOpen: null as string | null, // 待加载的知识库(.kb)文件路径（从知识库打开时跳转到知识处理模块）
         /** P0：一次性“打开知识库并定位切片”请求（回答引用回跳；nonce 允许重复点击同一条） */
@@ -667,7 +668,10 @@ export const usestore = defineStore('data', {
         },
         // 局域网共享：知识库目录 + 访客（网页端）能力白名单（主机，设置页「协作→共享 / 权限」配置）
         lan: {
-            kbDir: '', // 供局域网网页端列出/读取 .kb 的共享目录
+            // 历史字段名 kbDir：现在只是访客文件工作区，不再用于知识库访问授权
+            kbDir: '',
+            // 按知识库 / 按成员的共享授权（主进程执行，见 src/shared/lanSharing.ts）
+            sharing: defaultLanSharingConfig(),
             // 访客权限（默认全只读，等价于「只能普通对话 + 知识库检索」）——
             // 详见 src/shared/lanGuest.ts；后续主进程 /api/agent/* 直接消费本策略
             guest: defaultLanGuestPolicy(),
@@ -2685,6 +2689,7 @@ export const usestore = defineStore('data', {
                         if (Number(raw.guestVersion || 0) < 2) guest.requireToken = false
                         this.lan = {
                             kbDir: typeof raw.kbDir === 'string' ? raw.kbDir : '',
+                            sharing: normalizeLanSharingConfig(raw.sharing),
                             // 旧存档无 guest：归一化为默认只读策略（不回退为「放开」）
                             guest,
                             guestVersion: 2,
@@ -3428,17 +3433,8 @@ export const usestore = defineStore('data', {
             if (Array.isArray(info.navs)) {
                 this.lanGuestVisibleNavs = info.navs.filter((x): x is string => typeof x === 'string')
             }
-            if (Array.isArray(info.plugins)) {
-                const next = info.plugins.filter((x): x is string => typeof x === 'string')
-                const changed = (this.lanGuestVisiblePlugins || []).join('\u0000') !== next.join('\u0000')
-                this.lanGuestVisiblePlugins = next
-                // 主机刚分享 / 取消插件：让渲染层插件运行时重新拉取清单并装载 / 卸载界面半边
-                if (changed && this.lanGuestVisiblePlugins) {
-                    void import('@/lib/plugin/runtime')
-                        .then((m) => m.syncClientPlugins())
-                        .catch(() => { /* 插件运行时不可用时忽略 */ })
-                }
-            }
+            // 插件不再允许局域网共享：忽略主机下发的任何插件白名单
+            this.lanGuestVisiblePlugins = []
         },
 
         /** 非主面板入口 key 的去重与清洗（只留字符串） */

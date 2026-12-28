@@ -1,10 +1,10 @@
 // src/platform/lanKb.ts — 局域网共享知识库
-// 主机在「设置 → 协作 → 局域网共享」配置知识库目录后，LAN HTTP 服务暴露：
-//   GET /api/kb/list   列出共享目录中的 .kb
-//   GET /api/kb/read   读取某个 .kb 的完整 JSON
-//   GET /api/kb/search 对某个 .kb 检索（主机侧向量化/词法匹配）
-// 远端网页端（无 ipcRenderer）在 home 知识库模式通过这些接口「选择终端设定的文件夹中现有的
-// 知识库」来使用；也可继续上传自己的文件作为知识库。主机端负责把知识库目录 + 嵌入配置同步给主进程。
+// 主机按「成员 × 知识库」共享后，LAN HTTP 服务暴露：
+//   GET /api/kb/list   列出当前成员被授权的 .kb
+//   GET /api/kb/read   读取某个已授权 .kb 的完整 JSON
+//   GET /api/kb/search 对某个已授权 .kb 检索（主机侧向量化/词法匹配）
+// 远端网页端（无 ipcRenderer）在 home 知识库模式通过这些接口使用共享知识库；
+// 也可继续上传自己的文件作为知识库。成员身份来自共享链接里的个人令牌（Cookie）。
 import * as kbAi from '@/shared/kbAiClient'
 import { LLM_SOURCE_KEYS, normalizeLlmType, normalizeLlmTypeList, resolveLlmSource } from '@/shared/llmSources'
 import { resolveLimitFor } from '@/lib/contextUsage'
@@ -29,15 +29,24 @@ function inferLlmType(llm: any): string {
 }
 
 export interface SharedKbFile {
+  /** 知识库授权 ID（优先用它访问，避免同名库串权） */
+  id: string
   name: string
   size: number
   mtime: number
+  permission?: string
+  /** 所有人可访问的版本（无需成员令牌，只读） */
+  public?: boolean
 }
 
 export interface SharedKbListResult {
   enabled: boolean
   dir: string
   files: SharedKbFile[]
+  member?: { id: string; name: string }
+  anonymous?: boolean
+  code?: string
+  error?: string
 }
 
 export interface SharedKbSearchResult {
@@ -56,26 +65,47 @@ export async function listSharedKbs(): Promise<SharedKbListResult> {
     return { enabled: false, dir: '', files: [] }
   }
   try {
-    const resp = await fetch(`${window.location.origin}/api/kb/list`)
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-    const data: any = await resp.json()
+    const resp = await fetch(`${window.location.origin}/api/kb/list`, { cache: 'no-store' })
+    const data: any = await resp.json().catch(() => ({}))
+    if (!resp.ok) {
+      return {
+        enabled: false,
+        dir: '',
+        files: [],
+        code: data?.code || `HTTP_${resp.status}`,
+        error: data?.error || `HTTP ${resp.status}`,
+      }
+    }
     return {
       enabled: !!data.enabled,
       dir: data.dir || '',
       files: Array.isArray(data.files) ? data.files : [],
+      ...(data.member ? { member: data.member } : {}),
+      anonymous: data.anonymous === true,
     }
   } catch (e) {
     console.warn('获取共享知识库列表失败:', e)
-    return { enabled: false, dir: '', files: [] }
+    return { enabled: false, dir: '', files: [], code: 'NETWORK_ERROR', error: e instanceof Error ? e.message : String(e) }
   }
 }
 
-/** 远端浏览器：检索主机共享目录中的某个 .kb（主机完成向量化或词法匹配后返回 topK） */
-export async function searchSharedKb(name: string, query: string, topK = 5): Promise<SharedKbSearchResult> {
+/** 远端浏览器：检索某个已授权的 .kb（主机完成向量化或词法匹配后返回 topK） */
+export async function searchSharedKb(
+  kb: string | { id?: string; name?: string },
+  query: string,
+  topK = 5,
+): Promise<SharedKbSearchResult> {
   if (typeof window === 'undefined' || !window.location?.origin) {
     throw new Error('当前环境不支持局域网共享知识库')
   }
-  const url = `${window.location.origin}/api/kb/search?name=${encodeURIComponent(name)}&topK=${topK}&query=${encodeURIComponent(query)}`
+  const id = typeof kb === 'string' ? '' : String(kb.id || '')
+  const name = typeof kb === 'string' ? kb : String(kb.name || '')
+  const qs = new URLSearchParams()
+  if (id) qs.set('id', id)
+  if (name) qs.set('name', name)
+  qs.set('topK', String(topK))
+  qs.set('query', query)
+  const url = `${window.location.origin}/api/kb/search?${qs.toString()}`
   const resp = await fetch(url)
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`
@@ -86,6 +116,32 @@ export async function searchSharedKb(name: string, query: string, topK = 5): Pro
     throw new Error(msg)
   }
   return resp.json()
+}
+
+/** 远端浏览器：向主机提交一条待审核贡献（只有被授予「可贡献」的成员可调用） */
+export async function contributeSharedKb(
+  kb: { id?: string; name?: string },
+  title: string,
+  content: string,
+): Promise<{ ok: boolean; contribution?: { id: string; status: string }; error?: string }> {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    throw new Error('当前环境不支持局域网共享知识库')
+  }
+  const resp = await fetch(`${window.location.origin}/api/kb/contribute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(kb.id ? { id: kb.id } : {}),
+      ...(kb.name ? { kbName: kb.name } : {}),
+      title,
+      content,
+    }),
+  })
+  const data: any = await resp.json().catch(() => ({}))
+  if (!resp.ok || data?.ok === false) {
+    throw new Error(data?.error || `HTTP ${resp.status}`)
+  }
+  return data
 }
 
 /** 主机（Electron）：由当前 AI 配置构建「主机嵌入配置」，随局域网共享同步给主进程，

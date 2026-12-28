@@ -13,7 +13,9 @@
         <i class="fa fa-cloud-upload"></i>
         <span>{{ store.locales == 'zh' ? '松开即可添加文件 / 图片' : 'Drop to attach files / images' }}</span>
         <span class="drop-files-hint-sub">{{ currentChat.mode === 'retrieval'
-          ? (store.locales == 'zh' ? '知识库模式：.kb 将作为知识库关联' : 'KB mode: .kb files become the knowledge base')
+          ? (isBrowser
+            ? (store.locales == 'zh' ? '网页端请使用主机共享的知识库' : 'Web guests use the knowledge bases shared by the host')
+            : (store.locales == 'zh' ? '知识库模式：.kb 将作为知识库关联' : 'KB mode: .kb files become the knowledge base'))
           : (store.locales == 'zh' ? '支持图片与 md / docx / pdf / txt / xlsx 等文档' : 'Images and md / docx / pdf / txt / xlsx documents') }}</span>
       </div>
     </div>
@@ -1380,6 +1382,15 @@
                 <i class="fa fa-book"></i>
                 <span class="mode-linked-name composer-chip-label">{{ getKbLinkedLabel() }}</span>
               </span>
+              <span
+                v-if="isBrowser && currentChat.mode === 'retrieval' && currentChat.config.sharedKb?.permission === 'contribute'"
+                class="mode-linked-chip composer-chip"
+                title="向当前共享知识库提交贡献，需主机审核"
+                @click.stop="openContributeDialog(currentChat.config.sharedKb)"
+              >
+                <i class="fa fa-pencil"></i>
+                <span class="mode-linked-name composer-chip-label">{{ store.locales == 'zh' ? '贡献' : 'Contribute' }}</span>
+              </span>
               <!-- 检索策略：自研面板，与其它输入区面板样式统一 -->
               <div
                 v-if="currentChat.mode === 'retrieval'"
@@ -1569,48 +1580,60 @@
                 </div>
               </div>
 
-              <!-- 浏览器模式：共享知识库（主机目录）/ 上传自己的文件 选择浮层 -->
+<!-- 浏览器模式：共享给我的知识库 / 上传自己的文件 选择浮层 -->
               <div v-if="showSharedKbPicker" class="shared-kb-picker composer-panel scoll" @click.stop>
-                <div class="preset-picker-item composer-panel-item" @click="openKbFilePicker(); showSharedKbPicker = false">
-                  <i class="fa fa-upload"></i>
-                  <span>{{ store.locales=='zh' ? '上传 .kb 知识库文件' : 'Upload .kb KB file' }}</span>
-                </div>
-                <div class="shared-kb-divider"></div>
-                <div class="shared-kb-title">{{ store.locales=='zh' ? '共享知识库（主机目录）' : 'Shared KB (host folder)' }}</div>
+                <div class="shared-kb-title">{{ store.locales=='zh'
+                  ? (sharedKbAnonymous ? '所有人可访问的知识库' : '共享给我的知识库')
+                  : (sharedKbAnonymous ? 'Open to everyone' : 'Shared with me') }}</div>
+                <div v-if="sharedKbAnonymous" class="shared-kb-note">{{ store.locales=='zh' ? '当前显示所有访客可访问的版本；其他知识库需要成员共享链接。' : 'Showing versions open to all visitors; other knowledge bases require a member share link.' }}</div>
                 <div v-if="sharedKbLoading" class="preset-picker-empty"><i class="fa fa-spinner fa-spin"></i> {{ store.locales=='zh' ? '加载中...' : 'Loading...' }}</div>
-                <div v-else-if="!sharedKbList.length" class="preset-picker-empty">{{ store.locales=='zh' ? '主机未配置知识库共享目录，或目录中没有 .kb' : 'No shared KB from the host folder' }}</div>
+                <div v-else-if="!sharedKbList.length" class="preset-picker-empty">{{ sharedKbNotice || (store.locales=='zh' ? '还没有共享给你的知识库' : 'No knowledge base has been shared with you yet') }}</div>
                 <template v-else>
                   <div
                     v-for="f in sharedKbList"
-                    :key="f.name"
+                    :key="f.id || f.name"
                     class="preset-picker-item composer-panel-item"
-                    :class="{ active: currentChat.config.sharedKb?.name === f.name }"
-                    @click="pickSharedKb(f.name, f.size)"
+                    :class="{ active: currentChat.config.sharedKb?.id === f.id || (!currentChat.config.sharedKb?.id && currentChat.config.sharedKb?.name === f.name) }"
+                    @click="pickSharedKb(f)"
                   >
                     <i class="fa fa-file-text-o"></i>
                     <span class="shared-kb-name">{{ f.name }}</span>
+                    <span v-if="f.public" class="shared-kb-kind">{{ store.locales=='zh' ? '公开' : 'Public' }}</span>
+                  </div>
+                </template>
+                <template v-if="contributableSharedKbs.length">
+                  <div class="shared-kb-divider"></div>
+                  <div class="shared-kb-title">{{ store.locales=='zh' ? '可以贡献内容' : 'Open for contributions' }}</div>
+                  <div
+                    v-for="f in contributableSharedKbs"
+                    :key="'contrib-' + (f.id || f.name)"
+                    class="preset-picker-item composer-panel-item"
+                    @click="openContributeDialog(f)"
+                  >
+                    <i class="fa fa-pencil"></i>
+                    <span class="shared-kb-name">{{ f.name }}</span>
+                    <span class="shared-kb-kind">{{ store.locales=='zh' ? '贡献' : 'Contribute' }}</span>
+                  </div>
+                </template>
+                <template v-if="(currentChat.config.kbFiles || []).length">
+                  <div class="shared-kb-divider"></div>
+                  <div class="shared-kb-title">{{ store.locales=='zh' ? '旧版上传的 .kb（网页端不再支持新增）' : 'Legacy uploaded .kb (uploading is no longer supported)' }}</div>
+                  <div class="preset-picker-item composer-panel-item" @click="clearKbFiles(); showSharedKbPicker = false">
+                    <i class="fa fa-times-circle"></i>
+                    <span class="shared-kb-name">{{ store.locales=='zh' ? '清除已上传的 .kb' : 'Clear uploaded .kb' }}</span>
                   </div>
                 </template>
               </div>
             </div>
-            <!-- 文件/图片上传按钮（浏览器模式下知识库模式退化为上传文件）
+            <!-- 文件/图片上传按钮（普通模式附件；访客知识库模式只使用主机共享版本）
                  生成 / 执行中也可以继续添加附件（随下一条消息发送，与前一轮互不影响） -->
-            <div class="button composer-icon-btn" v-if="currentChat.mode === 'normal' || (isBrowser && currentChat.mode === 'retrieval')" @click="onUploadClick" :title="getUploadButtonTitle()">
+            <div class="button composer-icon-btn" v-if="currentChat.mode === 'normal'" @click="onUploadClick" :title="getUploadButtonTitle()">
               <i class="fa fa-paperclip"></i>
               <input 
                 type="file" 
                 ref="fileInput"
                 @change="handleFileUpload"
                 accept="image/*,.md,.docx,.doc,.pdf,.txt,.html,.htm,.json,.csv,.js,.py,.xlsx,.xls"
-                multiple
-                style="display: none;"
-              />
-              <input
-                v-if="isBrowser"
-                type="file"
-                ref="kbFileInput"
-                @change="handleKbFileUpload"
-                accept=".kb"
                 multiple
                 style="display: none;"
               />
@@ -1932,6 +1955,11 @@
 
     <!-- 导出为 Word：另存为对话框（导出样式 + 保存位置；聊天无源目录时默认落系统下载目录） -->
     <WordExportDialog v-model="wordExportVisible" :markdown="wordExportMarkdown" :title="wordExportTitle" />
+    <KbContributeDialog
+      v-model="showContributeDialog"
+      :kb-id="contributeTarget?.id"
+      :kb-name="contributeTarget?.name || ''"
+    />
 
     <!-- 外部会话（微信等）：只读导入为聊天记录；导入后是一条普通聊天，发送时带上历史作为种子 -->
     <Teleport to="body">
@@ -2041,6 +2069,7 @@ import type { DslDocument } from '@/features/workflow/dsl/types'
 import { hashContent, renderMermaidSvgLenient, getCachedSvgLenient, clearMermaidCache, ensureMermaidInit } from '@/lib/markdown/mermaid'
 import MermaidViewer from '@/components/MermaidViewer.vue'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
+import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
 import { chatFollowsGlobalLlm, deepSeekConfig, deepSeekStyleOf, normalizeLlmType, presetFollowsDefaultLlm, resolveLlmSource } from '@/shared/llmSources'
 import { BUILTIN_AGENT_PRESET_IDS, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
@@ -3482,11 +3511,17 @@ const showKbDetails = ref<Record<number, boolean>>({})
 const currentUploads = ref<UploadItem[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
 // 浏览器模式知识库退化为上传文件的隐藏文件输入
-const kbFileInput = ref<HTMLInputElement | null>(null)
 // 浏览器模式：共享知识库（主机目录）选择浮层
 const showSharedKbPicker = ref(false)
-const sharedKbList = ref<{ name: string; size: number; mtime: number }[]>([])
+const sharedKbList = ref<{ id?: string; name: string; size: number; mtime: number; permission?: string; public?: boolean }[]>([])
 const sharedKbLoading = ref(false)
+const sharedKbNotice = ref('')
+const sharedKbAnonymous = ref(false)
+const showContributeDialog = ref(false)
+const contributeTarget = ref<{ id?: string; name: string } | null>(null)
+const contributableSharedKbs = computed(() =>
+  sharedKbList.value.filter((f) => f.permission === 'contribute'),
+)
 const showImagePreview = ref(false)
 const previewImageSrc = ref<string>('')
 const previewImageData = ref<string | Uint8Array | ArrayBuffer>('')
@@ -6659,7 +6694,9 @@ const routeDroppedFiles = async (files: File[]) => {
     const others = files.filter((f) => !isKb(f))
     if (kbs.length) {
       if (isBrowser) {
-        await addKbFiles(kbs)
+        ElMessage.warning(store.locales == 'zh'
+          ? '网页端不再支持上传 .kb，请使用主机共享的知识库'
+          : 'Uploading .kb is no longer supported in the web guest; use the knowledge bases shared by the host')
       } else {
         const p = droppedFilePath(kbs[0])
         if (p) {
@@ -7441,16 +7478,24 @@ const selectKnowledgeBase = async () => {
 
 // ==================== 浏览器模式：知识库退化为上传文件 ====================
 
-// 加载主机共享目录中的 .kb（浏览器模式；由局域网 HTTP 服务提供）
+// 加载当前成员被授权的知识库（浏览器模式；由主机按成员 ACL 返回）
 const loadSharedKbs = async () => {
   sharedKbLoading.value = true
   try {
     const res = await listSharedKbs()
     sharedKbList.value = res.files || []
+    sharedKbAnonymous.value = res.anonymous === true
+    sharedKbNotice.value = res.code === 'MEMBER_TOKEN_REQUIRED'
+      ? (store.locales == 'zh'
+        ? '需要主机发给你的共享链接。请让主机在知识库的「共享」里复制访问链接。'
+        : 'Open the per-member share link from the host. Ask the host to copy your access link from the knowledge base Share panel.')
+      : (res.error || '')
     return res.enabled
   } catch (e) {
     console.warn('获取共享知识库失败:', e)
     sharedKbList.value = []
+    sharedKbAnonymous.value = false
+    sharedKbNotice.value = store.locales == 'zh' ? '读取共享知识库失败' : 'Failed to load shared knowledge bases'
     return false
   } finally {
     sharedKbLoading.value = false
@@ -7465,11 +7510,12 @@ const toggleSharedKbPicker = async () => {
   if (showSharedKbPicker.value) await loadSharedKbs()
 }
 
-// 选用主机共享目录中的某个 .kb 作为本聊天知识库（与「上传文件」互斥）
-const pickSharedKb = async (name: string, size?: number) => {
+// 选用某个已授权 .kb 作为本聊天知识库（与「上传文件」互斥）
+const pickSharedKb = async (file: { id?: string; name: string; size?: number; permission?: string }) => {
+  const name = file.name
   const chat = currentChat.value
   chat.mode = 'retrieval'
-  chat.config.sharedKb = { name, size }
+  chat.config.sharedKb = { ...(file.id ? { id: file.id } : {}), name, ...(file.size ? { size: file.size } : {}), ...(file.permission ? { permission: file.permission } : {}) }
   chat.config.kbFiles = []
   chat.config.kbPath = undefined
   chat.config.workflowPath = undefined
@@ -7480,34 +7526,10 @@ const pickSharedKb = async (name: string, size?: number) => {
   ElMessage.success(store.locales == 'zh' ? `已使用共享知识库：${name}` : `Using shared KB: ${name}`)
 }
 
-// 打开浏览器知识库文件选择器（无文件直接上传，有文件询问上传更多或清除）
-const openKbFilePicker = async () => {
-  // 走「上传自己的文件」入口：清除已关联的共享 .kb（二者互斥）
-  currentChat.value.config.sharedKb = undefined
-  const files = currentChat.value.config.kbFiles || []
-  if (files.length > 0) {
-    try {
-      await ElMessageBox.confirm(
-        store.locales == 'zh' ? '已有上传的 .kb 知识库，是否继续上传更多 .kb 文件？' : '.kb knowledge base already uploaded, upload more .kb files?',
-        store.locales == 'zh' ? '知识库管理' : 'Knowledge Base',
-        {
-          confirmButtonText: store.locales == 'zh' ? '上传更多' : 'Upload More',
-          cancelButtonText: store.locales == 'zh' ? '清除全部' : 'Clear All',
-          distinguishCancelAndClose: true,
-          type: 'info'
-        }
-      )
-      // 确认 → 上传更多
-      kbFileInput.value?.click()
-    } catch (action: any) {
-      // 取消（清除全部按钮）→ 清除；关闭弹窗 → 不处理
-      if (action === 'cancel') {
-        clearKbFiles()
-      }
-    }
-    return
-  }
-  kbFileInput.value?.click()
+const openContributeDialog = (file: { id?: string; name: string }) => {
+  contributeTarget.value = { ...(file.id ? { id: file.id } : {}), name: file.name }
+  showSharedKbPicker.value = false
+  showContributeDialog.value = true
 }
 
 // 清除浏览器模式的知识库（共享 .kb 与上传文件都清掉）
@@ -7518,79 +7540,9 @@ const clearKbFiles = () => {
   ElMessage.info(store.locales == 'zh' ? '已清除知识库' : 'Knowledge base cleared')
 }
 
-// 浏览器模式知识库文件上传处理：读取文件内容持久化到当前聊天的 kbFiles
-const handleKbFileUpload = async (event: Event) => {
-  const target = event.target as HTMLInputElement
-  const files = target.files
-  if (!files || files.length === 0) return
-  await addKbFiles(Array.from(files))
-  target.value = ''
-}
-
-/** 把 .kb 加入当前聊天的知识库（上传按钮与「拖入窗口」共用） */
-const addKbFiles = async (files: File[]) => {
-  if (!files.length) return
-  try {
-    const chat = currentChat.value
-    // 确保处于检索模式
-    if (chat.mode !== 'retrieval') {
-      chat.mode = 'retrieval'
-      chat.config.workflowPath = undefined
-      chat.config.workflowData = undefined
-      chat.config.presetId = undefined
-    }
-    if (!chat.config.kbFiles) chat.config.kbFiles = []
-    // 选择了上传自己的文件 → 清除主机共享 .kb（二者互斥）
-    chat.config.sharedKb = undefined
-    const MAX_KB_FILE = 50 * 1024 * 1024
-    for (const file of files) {
-      // 知识库模式仅允许 .kb；其他类型文件请切到「普通」模式作为附件上传
-      if (!file.name.toLowerCase().endsWith('.kb')) {
-        ElMessage.warning(store.locales == 'zh'
-          ? `知识库模式仅支持 .kb 知识库文件（已跳过: ${file.name}）。其他类型文件请切换到「普通」模式作为附件上传。`
-          : `KB mode only accepts .kb files (skipped: ${file.name}). Upload other files as attachments in Normal mode.`)
-        continue
-      }
-      if (file.size > MAX_KB_FILE) {
-        ElMessage.warning(`文件 ${file.name} 大小超过50MB限制`)
-        continue
-      }
-      try {
-        const text = await file.text()
-        if (!text || text.length === 0) {
-          ElMessage.warning(store.locales == 'zh' ? `文件 ${file.name} 内容为空` : `File ${file.name} is empty`)
-          continue
-        }
-        // 校验为有效的 .kb（JSON 且含 blocks）
-        let parsed: any = null
-        try { parsed = JSON.parse(text) } catch { parsed = null }
-        if (!parsed || !Array.isArray(parsed.blocks) || parsed.blocks.length === 0) {
-          ElMessage.warning(store.locales == 'zh' ? `文件 ${file.name} 不是有效的 .kb 知识库` : `${file.name} is not a valid .kb file`)
-          continue
-        }
-        chat.config.kbFiles.push({ name: file.name, content: text, charCount: text.length })
-      } catch (e) {
-        console.error(`读取文件 ${file.name} 失败:`, e)
-        ElMessage.error(store.locales == 'zh' ? `文件 ${file.name} 读取失败` : `Failed to read ${file.name}`)
-      }
-    }
-    if (chat.config.kbFiles.length > 0) {
-      ElMessage.success(store.locales == 'zh' ? `已添加 ${chat.config.kbFiles.length} 个 .kb 知识库文件` : `${chat.config.kbFiles.length} .kb file(s) added as knowledge base`)
-    }
-    saveChats()
-  } catch (e) {
-    console.error('知识库文件上传失败:', e)
-    ElMessage.error(store.locales == 'zh' ? '知识库文件上传失败' : 'Knowledge base file upload failed')
-  }
-}
-
-// 上传按钮点击：普通模式上传附件；浏览器知识库模式上传知识库文件
+// 上传按钮点击：普通模式上传附件
 const onUploadClick = () => {
-  if (isBrowser && currentChat.value.mode === 'retrieval') {
-    kbFileInput.value?.click()
-  } else {
-    triggerFileUpload()
-  }
+  triggerFileUpload()
 }
 
 // 浏览器知识库模式已关联标签显示文本
@@ -7599,9 +7551,9 @@ const getKbLinkedLabel = (): string => {
     const shared = currentChat.value.config.sharedKb
     if (shared?.name) return shared.name
     const files = currentChat.value.config.kbFiles || []
-    if (files.length === 0) return store.locales == 'zh' ? '选择共享知识库或上传 .kb...' : 'Shared KB or upload .kb...'
+    if (files.length === 0) return store.locales == 'zh' ? '选择共享知识库...' : 'Select a shared KB...'
     if (files.length === 1) return files[0].name
-    return store.locales == 'zh' ? `已上传 ${files.length} 个文件` : `${files.length} files`
+    return store.locales == 'zh' ? `旧版上传 ${files.length} 个文件（点击管理）` : `${files.length} legacy files (click to manage)`
   }
   const kbPath = currentChat.value.config.kbPath
   return kbPath ? getLinkedFileName(kbPath) : (store.locales == 'zh' ? '选择知识库...' : 'Select KB...')
@@ -7615,11 +7567,8 @@ const getKbLinkedEmpty = (): boolean => {
   return !currentChat.value.config.kbPath
 }
 
-// 上传按钮标题（浏览器知识库模式提示上传文件作为知识库）
+// 上传按钮标题（仅普通模式附件）
 const getUploadButtonTitle = (): string => {
-  if (isBrowser && currentChat.value.mode === 'retrieval') {
-    return store.locales == 'zh' ? '上传 .kb 知识库文件（web 知识库仅支持 .kb）' : 'Upload .kb KB file (web KB mode only accepts .kb)'
-  }
   return store.locales == 'zh' ? '上传文件或图片（普通模式附件）' : 'Upload File or Image (attachments in Normal mode)'
 }
 
@@ -11384,12 +11333,13 @@ const sendChatMessageCore = async (message: string) => {
       setStep(store.locales=='zh' ? '检索失败，继续思考...' : 'Retrieval failed, continuing thinking...', 'fa fa-exclamation-triangle', 'step-error')
     }
   } else if (isBrowser && currentChatData.mode === 'retrieval' && !kbPath && currentChatData.config.sharedKb?.name) {
-    // 浏览器模式：使用主机「局域网共享→知识库目录」中的现有 .kb（由主进程局域网服务完成检索）
-    const sharedName = currentChatData.config.sharedKb.name
+    // 浏览器模式：使用主机共享给当前成员的 .kb（由主进程按成员 ACL 完成检索）
+    const shared = currentChatData.config.sharedKb
+    const sharedName = shared.name
     setStep(store.locales=='zh' ? `正在检索共享知识库：${sharedName}...` : `Searching shared KB: ${sharedName}...`, 'fa fa-search fa-spin', 'step-retrieving')
     try {
       const topK = currentChatData.config.kbTopK || 5
-      const res = await searchSharedKb(sharedName, message, topK)
+      const res = await searchSharedKb(shared, message, topK)
       retrievedContext = (res && res.context) ? res.context : message
       relevantBlocks = (res?.blocks || []).map((b: any) => ({ label: b.label, content: b.content, similarity: b.similarity }))
       tempKbInfo = {
@@ -12602,6 +12552,17 @@ const deleteMessage = async (index: number) => {
   )
   if (restoredIndex < 0) return
   delete showKbDetails.value[message.timestamp]
+  // 删除消息会改变聊天上下文，必须同时结束/重建该聊天的持久智能体会话：
+  // 1) 若这轮仍在执行，旧 turn 会继续在后台跑并把步骤继续写到 turn 4；
+  // 2) 新消息复用旧 session 时 startTurn 仍是旧 turn，投影会一直等 turn+1，表现为新消息没有步骤；
+  // 3) 旧 session 的日志还保留已删除消息，会让后续推理继续使用被删内容。
+  // MCP 来源的会话由主进程单独管理，不在这里动它的执行。
+  const hasAgentSession = !chat.mcpOrigin && (
+    !!chat.agentSessionId ||
+    (chat.messages || []).some((m: any) =>
+      m?.role === 'assistant' && m?.executionType === 'skill' && (m?.agentViewId || m?.isExecuting))
+  )
+  if (hasAgentSession) resetAgentChatSession(chat)
   chat.messages.splice(restoredIndex, 1)
   saveChats()
 }
@@ -14987,10 +14948,27 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   color: var(--borderColor);
   white-space: nowrap;
 }
+.shared-kb-note {
+  padding: 2px 8px 5px;
+  font-size: 10px;
+  line-height: 1.45;
+  opacity: .55;
+  white-space: normal;
+}
 .shared-kb-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.shared-kb-kind {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--borderColor);
+  border-radius: 8px;
+  font-size: 9px;
+  line-height: 15px;
+  opacity: .65;
 }
 
 /* 对话模式下拉框 */

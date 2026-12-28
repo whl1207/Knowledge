@@ -104,9 +104,10 @@ import {
   handleLanAgentApi,
   lanGuestDenied,
   lanGuestInfo,
-  lanGuestToken,
+  lanGuestTokenAccepted,
   lanGuestTokenRequired,
   lanUnlockPageHtml,
+  readLanGuestToken,
   setLanGuestAgents,
   setLanGuestLlm,
   setLanGuestPolicy,
@@ -121,6 +122,17 @@ import {
 } from './lan-guest'
 import { LAN_GUEST_COOKIE } from '@/shared/lanGuest'
 import { LAN_FS_PREFIX, handleLanFsRequest, lanFsCapability } from './lan-fs-api'
+import {
+  listLanContributions,
+  lanSharedKbFileForMember,
+  listLanVisibleKbs,
+  readLanAudit,
+  recordLanAudit,
+  reviewLanContribution,
+  resolveLanMemberByToken,
+  setLanSharing,
+  submitLanContribution,
+} from './lan-sharing'
 import { registerTtsIpc, disposeTtsService } from './tts-service'
 import { registerPythonAppIpc, disposePythonApps } from './python-app-service'
 import { registerCollabIpc, stopCollab } from './collab-service'
@@ -5510,44 +5522,47 @@ function parseLanQuery(rawUrl: string): Record<string, string> {
   return out
 }
 
-/** 只允许裸文件名且必须以 .kb 结尾（拦截路径穿越） */
-function safeLanKbName(name: string): string | null {
-  const n = String(name || '').replace(/\\/g, '/').split('/').pop() || ''
-  if (!n || !n.toLowerCase().endsWith('.kb')) return null
-  if (n.includes('\0')) return null
-  return n
+/** 读取 /api/kb/contribute 的 JSON 请求体（限长，避免访客把贡献箱当大文件上传通道） */
+function readLanKbJsonBody(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    let done = false
+    const fail = (err: Error) => {
+      if (done) return
+      done = true
+      reject(err)
+    }
+    req.on('data', (chunk: Buffer) => {
+      if (done) return
+      size += chunk.length
+      if (size > maxBytes) {
+        fail(new Error('请求体过大'))
+        try { req.destroy() } catch { /* ignore */ }
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (done) return
+      done = true
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        resolve(raw ? JSON.parse(raw) : {})
+      } catch {
+        reject(new Error('请求体不是合法 JSON'))
+      }
+    })
+    req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
+  })
 }
 
-/** 列出共享目录下的 .kb 文件 */
-function listLanKbFiles() {
-  if (!lanKbDir) return { enabled: false, dir: '', files: [] }
+function lanKbFileContent(file: string): any | null {
   try {
-    if (!fs.existsSync(lanKbDir)) return { enabled: true, dir: lanKbDir, files: [] }
-    const files = fs.readdirSync(lanKbDir)
-      .filter(n => n.toLowerCase().endsWith('.kb'))
-      .map(n => {
-        try {
-          const st = fs.statSync(join(lanKbDir, n))
-          return { name: n, size: st.size, mtime: st.mtimeMs }
-        } catch { return { name: n, size: 0, mtime: 0 } }
-      })
-      .sort((a, b) => b.mtime - a.mtime)
-    return { enabled: true, dir: lanKbDir, files }
-  } catch (e: any) {
-    return { enabled: true, dir: lanKbDir, files: [], error: e?.message || String(e) }
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return null
   }
-}
-
-/** 读取共享目录下 .kb 的 JSON（不存在/越权返回 null） */
-function readLanKbFile(name: string): any | null {
-  const n = safeLanKbName(name)
-  if (!n) return null
-  try {
-    const p = join(lanKbDir, n)
-    if (!lanKbDir || !path.resolve(p).startsWith(path.resolve(lanKbDir))) return null
-    const raw = fs.readFileSync(p, 'utf8')
-    return JSON.parse(raw)
-  } catch { return null }
 }
 
 /** 用主机嵌入配置把文本向量化（ollama / openai 兼容）；不可用返回 null */
@@ -5652,38 +5667,125 @@ async function handleLanKbApi(req: http.IncomingMessage, res: http.ServerRespons
   const send = (code: number, obj: any) => {
     res.statusCode = code
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-store')
     res.end(JSON.stringify(obj))
   }
-  if (!lanKbDir) { send(503, { ok: false, enabled: false, error: '未配置知识库共享目录' }); return }
-
   // urlPath 可能带查询串（/api/kb/search?name=…）：路由匹配需去掉查询部分
   const pathOnly = urlPath.includes('?') ? urlPath.substring(0, urlPath.indexOf('?')) : urlPath
+  // 身份可以为空：公开版本对「能访问终端地址」的访客只读开放；
+  // 其他版本仍需要解析出具体成员。全局访问令牌门禁在更外层单独执行。
+  const member = resolveLanMemberByToken(readLanGuestToken(req))
+
+  if (pathOnly === '/api/kb/contribute') {
+    if (!member) {
+      send(401, {
+        ok: false,
+        enabled: false,
+        code: 'MEMBER_TOKEN_REQUIRED',
+        error: '提交贡献需要成员身份：请使用主机发给你的成员共享链接',
+        errorEn: 'Contributing requires member identity. Open the member share link sent by the host.',
+      })
+      return
+    }
+    if (req.method !== 'POST') { send(405, { ok: false, error: '仅支持 POST' }); return }
+    let body: any
+    try {
+      body = await readLanKbJsonBody(req)
+    } catch (e: any) {
+      send(400, { ok: false, error: e?.message || '请求体不合法' })
+      return
+    }
+    const id = String(body?.id || body?.kbId || '').trim()
+    const name = String(body?.kbName || '').trim()
+    const hit = lanSharedKbFileForMember(member.id, id, name)
+    if (!hit) { send(404, { ok: false, error: 'Knowledge base not found or not shared with you' }); return }
+    if (hit.permission !== 'contribute') {
+      send(403, { ok: false, error: '该成员对这份知识库没有贡献权限' })
+      return
+    }
+    try {
+      const item = submitLanContribution({
+        member,
+        kb: hit.kb,
+        title: String(body?.title || ''),
+        content: String(body?.content || ''),
+      })
+      send(200, { ok: true, contribution: { id: item.id, status: item.status } })
+    } catch (e: any) {
+      send(400, { ok: false, error: e?.message || '提交贡献失败' })
+    }
+    return
+  }
 
   if (pathOnly === '/api/kb/list') {
-    send(200, listLanKbFiles())
+    try {
+      const files = listLanVisibleKbs(member?.id)
+        .map(({ kb, file, permission }) => {
+          try {
+            const st = fs.statSync(file)
+            return { id: kb.id, name: kb.name, size: st.size, mtime: st.mtimeMs, permission, public: kb.public }
+          } catch { return null }
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0))
+      if (!member && files.length === 0) {
+        send(401, {
+          ok: false,
+          enabled: false,
+          code: 'MEMBER_TOKEN_REQUIRED',
+          error: '需要成员访问令牌：请使用主机发给你的共享链接，或让主机把版本设为所有人可访问',
+          errorEn: 'A member token is required. Use the share link from the host, or ask the host to make the version public.',
+        })
+        return
+      }
+      send(200, {
+        ok: true,
+        enabled: true,
+        dir: '',
+        files,
+        anonymous: !member,
+        ...(member ? { member: { id: member.id, name: member.name } } : {}),
+      })
+    } catch (e: any) {
+      send(200, { ok: true, enabled: true, dir: '', files: [], error: e?.message || String(e) })
+    }
     return
   }
 
   const query = parseLanQuery(req.url || '')
   if (pathOnly === '/api/kb/read') {
-    const n = safeLanKbName(query.name || '')
-    if (!n) { send(400, { ok: false, error: 'Invalid name' }); return }
-    const data = readLanKbFile(n)
+    const hit = lanSharedKbFileForMember(member?.id, query.id || '', query.name || '')
+    if (!hit) { send(404, { ok: false, error: 'Knowledge base not found or not shared with you' }); return }
+    const data = lanKbFileContent(hit.file)
     if (!data) { send(404, { ok: false, error: 'KB not found' }); return }
+    recordLanAudit({
+      action: 'kb-read',
+      ...(hit.member ? { memberId: hit.member.id, memberName: hit.member.name } : {}),
+      kbId: hit.kb.id,
+      kbName: hit.kb.name,
+      detail: `permission=${hit.permission}${hit.member ? '' : ' anonymous'}`,
+    })
     send(200, data)
     return
   }
 
   if (pathOnly === '/api/kb/search') {
-    const n = safeLanKbName(query.name || '')
-    if (!n) { send(400, { ok: false, error: 'Invalid name' }); return }
     const q = String(query.query || '').trim()
     if (!q) { send(400, { ok: false, error: 'Missing query' }); return }
     const topK = Math.min(20, Math.max(1, parseInt(query.topK || '5', 10) || 5))
-    const data = readLanKbFile(n)
+    const hit = lanSharedKbFileForMember(member?.id, query.id || '', query.name || '')
+    if (!hit) { send(404, { ok: false, error: 'Knowledge base not found or not shared with you' }); return }
+    const data = lanKbFileContent(hit.file)
     if (!data || !Array.isArray(data.blocks)) { send(404, { ok: false, error: 'KB not found or empty' }); return }
     const blocks = (data.blocks as any[]).filter(b => b && typeof b.A === 'string' && b.A.trim())
     if (!blocks.length) { send(200, { ok: true, method: 'none', blocks: [], context: q }); return }
+    recordLanAudit({
+      action: 'kb-search',
+      ...(hit.member ? { memberId: hit.member.id, memberName: hit.member.name } : {}),
+      kbId: hit.kb.id,
+      kbName: hit.kb.name,
+      detail: `permission=${hit.permission} topK=${topK}${hit.member ? '' : ' anonymous'}`,
+    })
 
     // 并发闸门（P3）：向量检索与聊天共用同一额度（保护主机 GPU / 模型）；拿不到额度直接 429
     try {
@@ -5702,7 +5804,7 @@ async function handleLanKbApi(req: http.IncomingMessage, res: http.ServerRespons
     const embedBase = lanKbEmbedConfig?.base?.trim()
     const embedOk = !!(embedBase && kbModel)
     if (embedOk) {
-      const prefix = `${n}\u0000${kbModel}\u0000`
+      const prefix = `${hit.kb.id}\u0000${kbModel}\u0000`
       const need: { b: any; key: string; text: string }[] = []
       for (const b of blocks) {
         if (Array.isArray(b.A_vector) && b.A_vector.length > 0) continue
@@ -5859,7 +5961,8 @@ function withHostRuntime(html: Buffer | string): Buffer | string {  const isBuf 
     rootName: cap.root,
     // 导航可见性随入口页一起下发：网页端首帧就按主机策略收好导航，避免先闪出全部模块
     navs: guestPolicy?.navs,
-    plugins: guestPolicy?.plugins,
+    // 插件不允许通过局域网共享
+    plugins: [],
   })};</script>`
   const out = /<\/head>/i.test(text) ? text.replace(/<\/head>/i, `${boot}</head>`) : boot + text
   return isBuf ? Buffer.from(out, 'utf8') : out
@@ -5896,25 +5999,26 @@ async function startLanServer(port: number): Promise<{ success: boolean; error?:
 
       let urlPath = req.url || '/'
 
-      // ===== 访问令牌（P3）：主机开启「访问令牌」后，接口与静态站都需要令牌 =====
+      // ===== 访问令牌（P3）=====
       // 接口：Authorization: Bearer / X-AIKM-Token / ?token= / Cookie 任一即可；
       // 静态站：首次带 ?token= 访问时换成 Cookie 并跳回干净地址（静态资源无法带自定义头）。
+      // 成员令牌即使主机没有开启全局令牌门禁，也要在首次打开时换取 Cookie，
+      // 否则成员只能靠 URL 里的 token 调接口，刷新静态页就丢失知识库身份。
+      const isApiRequest = urlPath.startsWith('/api/') || urlPath.startsWith('/__proxy')
+      const qToken = parseLanQuery(req.url || '').token || ''
+      if (!isApiRequest && qToken && lanGuestTokenAccepted(qToken)) {
+        const cleanUrl = (req.url || '/').replace(/([?&])token=[^&]*/, '$1').replace(/[?&]$/, '') || '/'
+        res.statusCode = 302
+        res.setHeader('Set-Cookie', `${LAN_GUEST_COOKIE}=${encodeURIComponent(qToken)}; Path=/; Max-Age=2592000; SameSite=Lax`)
+        res.setHeader('Location', cleanUrl)
+        res.end()
+        return
+      }
       if (lanGuestTokenRequired()) {
         const denied = lanGuestDenied(req)
         if (denied) {
-          const isApi = urlPath.startsWith('/api/') || urlPath.startsWith('/__proxy')
-          const qToken = parseLanQuery(req.url || '').token || ''
-          if (!isApi && qToken && qToken === lanGuestToken()) {
-            // 令牌有效（denied 为空时不会走到这里）→ 换 Cookie + 跳到去掉 token 的地址
-            const cleanUrl = (req.url || '/').replace(/([?&])token=[^&]*/, '$1').replace(/[?&]$/, '') || '/'
-            res.statusCode = 302
-            res.setHeader('Set-Cookie', `${LAN_GUEST_COOKIE}=${encodeURIComponent(qToken)}; Path=/; Max-Age=2592000; SameSite=Lax`)
-            res.setHeader('Location', cleanUrl)
-            res.end()
-            return
-          }
           res.statusCode = denied.status
-          if (isApi) {
+          if (isApiRequest) {
             res.setHeader('Content-Type', 'application/json; charset=utf-8')
             res.end(JSON.stringify(denied.body))
           } else {
@@ -5952,12 +6056,9 @@ async function startLanServer(port: number): Promise<{ success: boolean; error?:
         return
       }
 
-      // ===== 共享插件（网页端导航里的插件面板）=====
-      // 仅返回主机在「协作 → 共享 → 局域网共享」里勾选的插件；bundle 也只允许这些 id。
-      // 插件界面半边在访客浏览器里执行，但工具调用仍走访客白名单，不会获得额外主机权限。
+      // ===== 插件（网页端已停用）=====
+      // 插件不允许通过局域网共享：清单始终为空，bundle 一律拒绝。
       if (urlPath.startsWith('/api/plugins')) {
-        const guestPolicy = getLanGuestPolicy()
-        const allowed = new Set(Array.isArray(guestPolicy?.plugins) ? guestPolicy.plugins : [])
         const route = urlPath.split('?')[0]
         const sendJson = (code: number, body: unknown) => {
           res.statusCode = code
@@ -5970,46 +6071,11 @@ async function startLanServer(port: number): Promise<{ success: boolean; error?:
           return
         }
         if (route === '/api/plugins/list') {
-          const plugins = pluginHost.list()
-            .filter((p) => allowed.has(p.id) && p.status === 'active' && p.hasClient)
-            .map((p) => ({
-              id: p.id,
-              name: p.name,
-              version: p.version,
-              apiVersion: p.apiVersion,
-              description: p.description,
-              dir: '',
-              relDir: '',
-              folder: '',
-              status: 'active',
-              enabled: true,
-              permissions: [],
-              inject: [],
-              tools: [],
-              services: [],
-              hasMain: false,
-              hasClient: true,
-              clientEntry: p.clientEntry,
-              config: {},
-              declaredSlots: [],
-              error: null,
-              loadedAt: p.loadedAt,
-            }))
-          sendJson(200, { plugins, rootDir: '', customRoot: false, services: [] })
+          sendJson(200, { plugins: [], rootDir: '', customRoot: false, services: [] })
           return
         }
         if (route === '/api/plugins/bundle') {
-          const id = parseLanQuery(req.url || '').id || ''
-          if (!id || !allowed.has(id)) {
-            sendJson(403, { ok: false, error: '该插件未共享给局域网用户' })
-            return
-          }
-          try {
-            const bundle = pluginHost.readClientBundle(id)
-            sendJson(200, bundle)
-          } catch (e: any) {
-            sendJson(404, { ok: false, error: String(e?.message || e) })
-          }
+          sendJson(403, { ok: false, code: 'PLUGIN_SHARING_DISABLED', error: '插件不支持通过局域网共享' })
           return
         }
         sendJson(404, { ok: false, error: '未知接口' })
@@ -6315,11 +6381,42 @@ ipcMain.handle('getLanServerInfo', async () => {
 // 局域网共享知识库目录/嵌入配置（渲染进程「协作→局域网共享」维护）
 ipcMain.handle('lan:setKbDir', async (_e, dir?: string) => {
   lanKbDir = typeof dir === 'string' ? dir : ''
-  // 共享目录同时是访客智能体的文件围栏根（工具的相对路径锚点）
+  // 历史字段名 kbDir / IPC 名 setKbDir 保留兼容；它现在只是**访客文件工作区**，
+  // 不再决定哪些 .kb 能被检索（知识库走 lan:setShares 的按库授权）。
   setLanShareDir(lanKbDir)
   return { success: true }
 })
 ipcMain.handle('lan:getKbDir', async () => ({ dir: lanKbDir }))
+
+// 按知识库 / 按成员授权（P0/P1）：完整配置由渲染层推送，主进程强制校验。
+ipcMain.handle('lan:setShares', async (_e, raw?: any) => {
+  const sharing = setLanSharing(raw)
+  logInfo('lan-share', `sharing updated: members=${sharing.members.length} kbs=${sharing.kbs.length} grants=${sharing.grants.length}`)
+  return {
+    success: true,
+    counts: {
+      members: sharing.members.length,
+      kbs: sharing.kbs.length,
+      grants: sharing.grants.length,
+    },
+  }
+})
+
+// 共享访问审计（只返回最近若干条；主机界面用于核对成员访问了哪些知识库）
+ipcMain.handle('lan:getAudit', async (_e, limit?: number) => {
+  return { success: true, events: readLanAudit(Number(limit) || 200) }
+})
+
+ipcMain.handle('lan:getContributions', async (_e, kbId?: string) => {
+  return { success: true, items: listLanContributions(String(kbId || '')) }
+})
+
+ipcMain.handle('lan:setContributionStatus', async (_e, payload?: any) => {
+  const status = payload?.status === 'approved' ? 'approved' : payload?.status === 'rejected' ? 'rejected' : null
+  if (!status || !payload?.id) return { success: false, error: '参数不合法' }
+  const item = reviewLanContribution(String(payload.id), status, typeof payload.savedPath === 'string' ? payload.savedPath : undefined)
+  return item ? { success: true, item } : { success: false, error: '贡献不存在或已处理' }
+})
 
 // 访客（网页端）权限策略 + 主机模型（P3/P4）：渲染进程在「协作 → 权限」改动后推送；
 // 主进程据此校验令牌、限并发、并给访客智能体兑上主机模型与工具白名单
@@ -6334,6 +6431,8 @@ ipcMain.handle('lan:setGuest', async (_e, payload?: any) => {
   if (payload && Object.prototype.hasOwnProperty.call(payload, 'agents')) setLanGuestAgents(payload.agents)
   // 本机通用智能体（未按访客白名单裁剪）：插件会话默认用它推理
   if (payload && Object.prototype.hasOwnProperty.call(payload, 'generalAgent')) setLocalGeneralAgent(payload.generalAgent)
+  // 兼容：启动时的完整策略下发也携带共享配置，保证迁移后不需要单独调一次 setShares。
+  if (payload && Object.prototype.hasOwnProperty.call(payload, 'sharing')) setLanSharing(payload.sharing)
   // 诊断日志（默认静默，AIKM_VERBOSE=1 输出）：网页端能不能用智能体模式完全取决于这条策略是否到位
   logInfo('lan-guest', `guest policy updated: modes=[${p.modes.join(',')}]`
     + ` tools=${Array.isArray(p.tools) ? p.tools.length : 'default'} maxSteps=${p.maxSteps} maxConcurrent=${p.maxConcurrent}`

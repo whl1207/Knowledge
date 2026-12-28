@@ -666,6 +666,26 @@ const hostPort: HostPort = {
       if (!api?.invoke) return { success: false }
       return api.invoke('lan:setGuest', policy)
     },
+    async setShares(config) {
+      const api = ipc()
+      if (!api?.invoke) return { success: false }
+      return api.invoke('lan:setShares', config)
+    },
+    async getAudit(limit) {
+      const api = ipc()
+      if (!api?.invoke) return { success: false, events: [] }
+      return api.invoke('lan:getAudit', limit)
+    },
+    async getContributions(kbId) {
+      const api = ipc()
+      if (!api?.invoke) return { success: false, items: [] }
+      return api.invoke('lan:getContributions', kbId)
+    },
+    async setContributionStatus(payload) {
+      const api = ipc()
+      if (!api?.invoke) return { success: false, error: 'IPC 不可用' }
+      return api.invoke('lan:setContributionStatus', payload)
+    },
     async setKbDir(dir) {
       const api = ipc()
       if (!api?.invoke) return { success: false }

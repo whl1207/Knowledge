@@ -30,17 +30,16 @@ export type LanGuestFsAccess = 'off' | 'read' | 'write'
 export const LAN_GUEST_DEFAULT_MODES: LanGuestMode[] = ['normal', 'retrieval']
 
 /**
- * 主机可控制「局域网用户能看到」的内置模块 / 非主面板入口。
- * key 与 store.hiddenNavs / hiddenExtras 完全一致（导航与模块页也用这组 key）。
+ * 局域网访客只开放「主页」与「知识管理」两个内置模块。
+ * 其他内置模块、浏览器 Agent 入口与插件都不向访客提供。
+ * key 与 store.hiddenNavs 完全一致（导航与模块页也用这组 key）。
  */
 export const LAN_GUEST_NAV_OPTIONS: Array<{ key: string; zh: string; en: string; icon: string; extra?: boolean }> = [
   { key: '主页', zh: '主页', en: 'Home', icon: 'fa fa-home' },
   { key: '知识管理', zh: '知识管理', en: 'Knowledge Management', icon: 'fa fa-book' },
-  { key: '知识处理', zh: '知识库', en: 'Knowledge Base', icon: 'fa fa-layer-group' },
-  { key: 'agent', zh: '浏览器 Agent', en: 'Browser Agent', icon: 'fa fa-globe', extra: true },
 ]
 
-/** 默认：保持现状——访客能看到全部内置模块与浏览器 Agent 入口 */
+/** 默认：只显示主页和知识管理 */
 export const LAN_GUEST_DEFAULT_NAVS: string[] = LAN_GUEST_NAV_OPTIONS.map((x) => x.key)
 
 /** 访客可选的对话模式清单（agent / skill 走主机侧智能体桥 /api/agent/*） */
@@ -59,8 +58,8 @@ export const LAN_GUEST_MODES: Array<{
   },
   {
     value: 'retrieval', zh: '知识库', en: 'Knowledge Base', icon: 'fa-database',
-    zhDesc: '用主机共享的 .kb 或访客上传的文件作答',
-    enDesc: 'Answer with the host-shared .kb or guest uploads',
+    zhDesc: '用主机共享的知识库作答',
+    enDesc: 'Answer with the knowledge bases shared by the host',
   },
   {
     value: 'agent', zh: '智能体', en: 'Agent', icon: 'fa-android',
@@ -109,11 +108,11 @@ export interface LanGuestPolicy {
   /** 智能体工具白名单（语义同 store.agentTools：null=用默认集，[]=全部禁止，[names]=仅这些） */
   tools: string[] | null
   /**
-   * 访客能看到的内置模块 / 入口 key（默认全部）。
+   * 访客能看到的内置模块 key（默认主页 + 知识管理）。
    * 对应 LAN_GUEST_NAV_OPTIONS；空数组 = 一个内置模块也不展示。
    */
   navs: string[]
-  /** 访客能看到的插件面板所属插件 id（默认空 = 不共享插件面板） */
+  /** 已停用：插件不允许通过局域网共享；始终为空，保留字段仅兼容旧存档 */
   plugins: string[]
   /** 访客沙箱级别（只能比全局更严格） */
   sandbox: LanGuestSandbox
@@ -266,10 +265,8 @@ export function normalizeLanGuestPolicy(raw: any): LanGuestPolicy {
     presetIds: Array.isArray(raw.presetIds) ? raw.presetIds.filter((p: any) => typeof p === 'string') : def.presetIds,
     tools,
     navs,
-    // 插件面板按插件 id 共享；空 = 不共享（插件可向访客注入界面与主机能力，默认从严）
-    plugins: Array.isArray(raw.plugins)
-      ? Array.from(new Set<string>(raw.plugins.filter((p: any) => typeof p === 'string' && !!p)))
-      : def.plugins,
+    // 插件不参与局域网共享：忽略旧存档里曾经允许过的插件清单
+    plugins: [],
     sandbox: SANDBOXES.includes(raw.sandbox) ? raw.sandbox : def.sandbox,
     maxSteps: clampInt(raw.maxSteps, 1, 200, def.maxSteps),
     maxConcurrent: clampInt(raw.maxConcurrent, 1, 20, def.maxConcurrent),

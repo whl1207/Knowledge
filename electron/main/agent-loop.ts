@@ -3013,6 +3013,8 @@ class AgentImpl implements AgentControl {
       scope: this.options.scope,
       // 会话级「当前工作目录」：working_directory 工具可临时切换（仍限制在工作区内）
       cwd: cwdFor({ agentId: this.id, cwd: this.options.cwd }),
+      // 访客会话的文件工具强围栏（绝对路径也限制在工作区，且不能直接碰知识库数据文件）
+      fsJail: this.options.fsJail === true,
       // 原始工作区根：working_directory 用它做越界校验与"重置"
       workspaceRoot: this.options.cwd,
       // read_image / browser_screenshot 用它判断「图片发了也白发」：false 时直接返回文本说明。

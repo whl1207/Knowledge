@@ -53,7 +53,8 @@ import { isBotChallengePage, extractDoiFromUrl, fetchDoiViaCrossref } from '@/sh
 import { htmlToMarkdown } from '@/shared/htmlToMarkdown'
 import { computeEditDiff, makeEditDiffPreview, countTextLines, EDIT_DIFF_MAX_CHARS, type EditDiffFilePreview } from '@/shared/editDiff'
 import { toolResultBudgetForWindow } from '@/shared/toolResultBudget'
-import { maxMcpGuardTimeoutMs } from '@/shared/mcpTimeout'
+import { maxMcpGuardTimeoutMs, mcpToolAwareTimeoutMs } from '@/shared/mcpTimeout'
+import { isLanProtectedKbPath, normalizeLanKbPath } from '@/shared/lanSharing'
 import {
   runDeepSeekSearchApi,
   runDeepSeekFetchApi,
@@ -155,23 +156,48 @@ function defaultReadWindowChars(windowTokens?: number): number {
  *   上 `path.isAbsolute('D:')` 为 false，若不处理会被误当相对路径解析到工作区）。
  * 返回绝对路径；非法时返回 null。
  */
+function applyFsJail(abs: string, ctx: ToolExecutionContext): string | null {
+  if (!ctx.fsJail) return abs
+  if (!ctx.cwd) return null
+  const root = path.resolve(ctx.cwd)
+  const target = path.resolve(abs)
+  if (target !== root && !target.startsWith(root + path.sep)) return null
+  // 访客只能通过受 ACL 控制的 kb_search 接触知识库，禁止文件工具直接碰知识库数据文件。
+  if (isLanProtectedKbPath(target)) return null
+  // 防止符号链接把普通文件名指向工作区外 / 指向 .kb；对已存在部分按真实路径再校验。
+  try {
+    const realRoot = fs.realpathSync(root)
+    let probe = target
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe)
+      if (parent === probe) break
+      probe = parent
+    }
+    const realProbe = fs.realpathSync(probe)
+    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) return null
+    if (isLanProtectedKbPath(realProbe)) return null
+  } catch { /* 路径尚未创建，按词法围栏处理 */ }
+  return target
+}
+
 function resolveWithinCwd(rawPath: string, ctx: ToolExecutionContext): string | null {
   if (!rawPath) return null
   // Windows 驱动器相对路径（如 D:）→ 驱动器根目录
   const driveMatch = /^([a-zA-Z]):$/.exec(rawPath.trim())
   if (driveMatch) {
-    return `${driveMatch[1]}:${path.sep}`
+    const abs = `${driveMatch[1]}:${path.sep}`
+    return applyFsJail(abs, ctx)
   }
   if (path.isAbsolute(rawPath)) {
     // 用户显式给出的绝对路径 → 放行（agent 的绝对路径访问视为用户授权）
-    return rawPath
+    return applyFsJail(rawPath, ctx)
   }
   const abs = path.resolve(ctx.cwd || process.cwd(), rawPath)
   if (ctx.cwd) {
     const root = path.resolve(ctx.cwd)
     if (abs !== root && !abs.startsWith(root + path.sep)) return null
   }
-  return abs
+  return applyFsJail(abs, ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +415,8 @@ function resolveToolPath(
     const abs = resolveWithinCwd(rawPath, ctx)
     return abs ? { abs } : { error: '路径越界或缺失（path 参数必填）' }
   }
+  // skill 解析会把路径指向工作区外的技能目录；访客会话不通过这条旁路读文件。
+  if (ctx.fsJail) return { error: '访客会话只能访问其工作区，不能按技能名读取外部文件' }
   const dir = resolveSkillDir(skillName)
   const base = dir.base
   if (!base) return { error: dir.error }
@@ -481,7 +509,9 @@ async function presentFiles(input: any, ctx: ToolExecutionContext): Promise<Tool
   for (const raw of rawFiles) {
     const provided = String(raw?.path ?? '').trim()
     if (!provided) return { ok: false, error: 'present 的文件路径不能为空' }
-    const abs = path.isAbsolute(provided) ? path.resolve(provided) : path.resolve(cwd, provided)
+    const abs0 = path.isAbsolute(provided) ? path.resolve(provided) : path.resolve(cwd, provided)
+    const abs = applyFsJail(abs0, ctx)
+    if (!abs) return { ok: false, error: `交付文件不在允许范围内：${provided}` }
     let entry: fs.Stats
     try {
       entry = fs.lstatSync(abs)
@@ -1579,7 +1609,9 @@ async function listDir(input: any, ctx: ToolExecutionContext): Promise<ToolResul
   if (!abs) return { ok: false, error: resolved.error || '路径越界或缺失（path 参数必填）' }
   try {
     if (!fs.existsSync(abs)) return { ok: false, error: `目录不存在: ${input.path || '.'}` }
-    const entries = fs.readdirSync(abs, { withFileTypes: true }).map((d) => ({
+    const entries = fs.readdirSync(abs, { withFileTypes: true })
+      .filter((d) => !ctx.fsJail || !isLanProtectedKbPath(path.join(abs, d.name)))
+      .map((d) => ({
       name: d.name,
       type: d.isDirectory() ? 'directory' : d.isFile() ? 'file' : 'other',
     }))
@@ -2076,18 +2108,39 @@ function loadKbBlocksForKeyword(kbPath: string): Array<{ id: string; filePath: s
   }
 }
 
-async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
-  const query = String(input?.query ?? '')
-  if (!query) return { ok: false, error: 'query 参数必填' }
-
-  // 检索范围：input.kbPath（单个）→ input.kbPaths（数组）→ ctx.kbPaths（预设模式候选）
-  const explicitPaths = input?.kbPath
+/**
+ * kb_search 的检索范围解析。普通智能体沿用「显式参数 → ctx.kbPaths」；
+ * 访客会话（fsJail）必须把显式参数与创建时冻结的授权列表取交集：
+ * 模型不能靠传一个未授权的绝对路径绕过成员 ACL。
+ */
+function resolveKbSearchScope(input: any, ctx: ToolExecutionContext): { paths: string[]; error?: string } {
+  const requested: string[] = input?.kbPath
     ? [String(input.kbPath)]
     : Array.isArray(input?.kbPaths) && input.kbPaths.length
       ? input.kbPaths.map(String)
       : Array.isArray(ctx.kbPaths) && ctx.kbPaths.length
         ? ctx.kbPaths.map(String)
         : []
+  if (!ctx.fsJail) return { paths: requested }
+  const allowed: string[] = Array.isArray(ctx.kbPaths) ? ctx.kbPaths.map((p) => String(p)) : []
+  if (!requested.length) {
+    return allowed.length ? { paths: allowed } : { paths: [], error: '未授权获取任何共享知识库' }
+  }
+  const allowedKeys = new Set(allowed.map((p) => normalizeLanKbPath(p)))
+  if (requested.some((p) => !allowedKeys.has(normalizeLanKbPath(p)))) {
+    return { paths: [], error: '访客会话只能检索被授权共享的知识库' }
+  }
+  return { paths: requested }
+}
+
+async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const query = String(input?.query ?? '')
+  if (!query) return { ok: false, error: 'query 参数必填' }
+
+  // 检索范围：input.kbPath（单个）→ input.kbPaths（数组）→ ctx.kbPaths（预设模式候选）
+  const scope = resolveKbSearchScope(input, ctx)
+  if (scope.error) return { ok: false, error: scope.error }
+  const explicitPaths = scope.paths
   if (explicitPaths.length === 0) return { ok: false, error: '未指定知识库（kbPath/kbPaths，或预设关联的知识库）' }
 
   // kb 名称过滤（对齐原渲染进程 executeAgentPresetTool 语义）
@@ -2191,13 +2244,9 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
 async function kbSearchKeyword(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   const query = String(input?.query ?? '').trim()
   if (!query) return { ok: false, error: 'query 参数必填' }
-  const explicitPaths = input?.kbPath
-    ? [String(input.kbPath)]
-    : Array.isArray(input?.kbPaths) && input.kbPaths.length
-      ? input.kbPaths.map(String)
-      : Array.isArray(ctx.kbPaths) && ctx.kbPaths.length
-        ? ctx.kbPaths.map(String)
-        : []
+  const scope = resolveKbSearchScope(input, ctx)
+  if (scope.error) return { ok: false, error: scope.error }
+  const explicitPaths = scope.paths
   if (explicitPaths.length === 0) return { ok: false, error: '未指定知识库（kbPath/kbPaths，或预设关联的知识库）' }
   const kbFilter = typeof input?.kb === 'string' && input.kb.trim() ? input.kb.trim() : undefined
   const topK = Math.max(
@@ -2580,6 +2629,7 @@ async function searchFiles(input: any, ctx: ToolExecutionContext): Promise<ToolR
   const skillName = String(input?.skill ?? '').trim()
   let root: string | undefined
   if (skillName) {
+    if (ctx.fsJail) return { ok: false, error: '访客会话不能搜索工作区外的技能目录' }
     const dir = resolveSkillDir(skillName)
     const base = dir.base
     if (!base) return { ok: false, error: dir.error }
@@ -2606,6 +2656,7 @@ async function searchFiles(input: any, ctx: ToolExecutionContext): Promise<ToolR
     maxFileSizeMB: typeof input?.maxFileSizeMB === 'number' ? input.maxFileSizeMB : 2,
     includeHidden: input?.includeHidden === true,
     respectGitignore: input?.respectGitignore !== false,
+    excludeProtectedKb: ctx.fsJail === true,
     signal: ctx.signal,
   })
   return attachSearchOverflow(result, ctx, `search-${Date.now()}.txt`)
@@ -2638,6 +2689,7 @@ async function globFiles(input: any, ctx: ToolExecutionContext): Promise<ToolRes
   const skillName = String(input?.skill ?? '').trim()
   let root: string | undefined
   if (skillName) {
+    if (ctx.fsJail) return { ok: false, error: '访客会话不能查找工作区外的技能目录' }
     const dir = resolveSkillDir(skillName)
     if (!dir.base) return { ok: false, error: dir.error }
     root = dir.base
@@ -2656,6 +2708,7 @@ async function globFiles(input: any, ctx: ToolExecutionContext): Promise<ToolRes
     maxResults: typeof input?.maxResults === 'number' ? input.maxResults : 100,
     includeHidden: input?.includeHidden === true,
     respectGitignore: input?.respectGitignore !== false,
+    excludeProtectedKb: ctx.fsJail === true,
     signal: ctx.signal,
   })
   if (result.ok && result.value && typeof result.value === 'object') {
@@ -3858,7 +3911,20 @@ function mcpCallGuardTimeoutMs(input: any, ctx: ToolExecutionContext): number {
   const ctxConfigs = (ctx as any).mcpServerConfigs
   if (Array.isArray(ctxConfigs)) configs.push(...ctxConfigs)
   else if ((ctx as any).mcpServerConfig) configs.push((ctx as any).mcpServerConfig)
-  return maxMcpGuardTimeoutMs(configs)
+  const toolName = String(input?.tool || input?.toolName || input?.args?.tool || input?.args?.toolName || '')
+  let guardArgs: any = input?.args ?? input?.arguments
+  if (typeof guardArgs === 'string') {
+    try { guardArgs = JSON.parse(guardArgs) } catch { guardArgs = {} }
+  }
+  if (!guardArgs || typeof guardArgs !== 'object') guardArgs = {}
+  guardArgs = {
+    ...guardArgs,
+    ...(guardArgs.ms === undefined && input?.ms !== undefined ? { ms: input.ms } : {}),
+    ...(guardArgs.time === undefined && input?.time !== undefined ? { time: input.time } : {}),
+    ...(guardArgs.timeoutMs === undefined && input?.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    ...(guardArgs.timeout_ms === undefined && input?.timeout_ms !== undefined ? { timeout_ms: input.timeout_ms } : {}),
+  }
+  return mcpToolAwareTimeoutMs(maxMcpGuardTimeoutMs(configs), toolName, guardArgs)
 }
 
 async function mcpCall(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {

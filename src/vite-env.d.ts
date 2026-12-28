@@ -23,7 +23,7 @@ declare global {
       rootName?: string
       /** 访客可见的内置模块 / 入口 key */
       navs?: string[]
-      /** 访客可见的插件 id */
+      /** 已停用：插件不允许通过局域网共享，始终为空数组 */
       plugins?: string[]
     }
   }

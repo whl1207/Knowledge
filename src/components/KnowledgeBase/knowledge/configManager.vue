@@ -6,7 +6,13 @@ import { deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
 import strategyConfig from '@/components/KnowledgeBase/knowledge/strategyConfig.vue'
 import KnowledgeSchemaManager from '@/components/KnowledgeBase/knowledge/knowledgeSchemaManager.vue'
 import RelationSchemaManager from '@/components/KnowledgeBase/knowledge/relationSchemaManager.vue'
+import KbSharePanel from '@/components/KnowledgeBase/KbSharePanel.vue'
 import { getPlatform } from '@/platform'
+import {
+  effectiveLanKbPermission,
+  normalizeLanKbPath,
+  type LanSharingConfig,
+} from '@/shared/lanSharing'
 import {
   isVectorDbAvailable,
   getVectorDbInfo,
@@ -112,6 +118,12 @@ interface KnowledgeBaseFile {
   }
 }
 
+interface KbShareBadge {
+  isPublic: boolean
+  memberCount: number
+  title: string
+}
+
 // 本地化文本
 const t = (zh: string, en: string): string => {
   return props.store.locales === 'zh' ? zh : en
@@ -120,9 +132,9 @@ const t = (zh: string, en: string): string => {
 // 配置分组（顺序即侧边栏顺序：版本 → 策略 → 设置）
 const configGroups = computed<Record<string, ConfigGroup>>(() => ({
   knowledgebase: {
-    title: t('版本', 'Versions'),
+    title: t('版本与共享', 'Versions & sharing'),
     icon: 'fa fa-database',
-    description: t('知识库版本、保存与清理', 'Knowledge base versions, saving and cleanup')
+    description: t('知识库版本、保存、清理与共享', 'Knowledge base versions, saving, cleanup and sharing')
   },
   strategy: {
     title: t('策略', 'Strategies'),
@@ -149,6 +161,38 @@ const editingDescription = ref(false)
 const descriptionDraft = ref('')
 const savingDescription = ref(false)
 const kbScanPath = ref('')
+
+/** 左侧知识库列表的共享标识：公开版本显示地球；非公开版本显示有效成员数 */
+const kbShareBadges = computed<Record<string, KbShareBadge>>(() => {
+  const sharing = props.store?.lan?.sharing as Partial<LanSharingConfig> | undefined
+  const members = new Map((sharing?.members || []).map((member) => [member.id, member]))
+  const grants = sharing?.grants || []
+  const out: Record<string, KbShareBadge> = {}
+  for (const kb of sharing?.kbs || []) {
+    const key = normalizeLanKbPath(kb.path)
+    if (!key) continue
+    const memberIds = new Set<string>()
+    for (const grant of grants) {
+      if (grant.kbId !== kb.id) continue
+      const member = members.get(grant.memberId)
+      if (!effectiveLanKbPermission(member, grant)) continue
+      memberIds.add(grant.memberId)
+    }
+    const isPublic = kb.public === true
+    const memberCount = memberIds.size
+    const title = isPublic
+      ? (memberCount > 0
+        ? t(`所有人可访问（只读）· ${memberCount} 位有效成员`, `Everyone can read (read-only) · ${memberCount} active member(s)`)
+        : t('所有人可访问（只读）', 'Everyone can read (read-only)'))
+      : (memberCount > 0
+        ? t(`已共享给 ${memberCount} 位有效成员`, `Shared with ${memberCount} active member(s)`)
+        : t('共享已开启，暂无有效成员', 'Sharing is on, with no active members yet'))
+    out[key] = { isPublic, memberCount, title }
+  }
+  return out
+})
+
+const kbShareBadge = (path: string): KbShareBadge | undefined => kbShareBadges.value[normalizeLanKbPath(path)]
 
 // ==================== 向量库（.kbdb）状态与操作 ====================
 const vectorDbAvailable = ref<boolean | null>(null)
@@ -385,6 +429,14 @@ interface KbSideFile {
   roleLabel: string
   roleEn: string
   icon: string
+  /** 卡片内展示的摘要数据（测试结果数、学习正确率等） */
+  metrics: KbSideMetric[]
+}
+
+interface KbSideMetric {
+  icon: string
+  value: string
+  title: string
 }
 
 /** 时间戳显示（meta 里存 ISO 字符串） */
@@ -408,6 +460,147 @@ function fmtMsTime(ms?: number): string {
   if (!ms) return ''
   const d = new Date(ms)
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
+}
+
+function fmtShortDate(value?: string | number): string {
+  if (!value) return ''
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString()
+}
+
+function fallbackSideMetrics(file: KbSideFile): KbSideMetric[] {
+  const metrics: KbSideMetric[] = [{
+    icon: 'fa-tag',
+    value: t(file.roleLabel, file.roleEn),
+    title: t(file.roleLabel, file.roleEn),
+  }]
+  if (file.mtime) {
+    metrics.push({
+      icon: 'fa-clock-o',
+      value: t(`更新 ${fmtShortDate(file.mtime)}`, `Updated ${fmtShortDate(file.mtime)}`),
+      title: t('更新时间', 'Updated') + ': ' + fmtMsTime(file.mtime),
+    })
+  }
+  return metrics
+}
+
+async function readSidecarJson(file: KbSideFile): Promise<any | null> {
+  if (file.size > 24 * 1024 * 1024) return null
+  try {
+    const raw: any = await getPlatform().fs.readText(file.path)
+    const text = typeof raw === 'string' ? raw : (raw?.content || '')
+    return text ? JSON.parse(text) : null
+  } catch {
+    return null
+  }
+}
+
+function sideMetricsOf(file: KbSideFile, parsed: any): KbSideMetric[] {
+  const fallback = fallbackSideMetrics(file)
+  if (!parsed || typeof parsed !== 'object') return fallback
+
+  if (file.role === 'testdata') {
+    const data = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed
+    const results = Array.isArray(data.testResults) ? data.testResults.filter(Boolean) : []
+    const hits = results.reduce((sum: number, result: any) => (
+      sum + (Array.isArray(result?.slices) ? result.slices.filter((s: any) => s?.containsAnswer).length : 0)
+    ), 0)
+    const strategyCount = Array.isArray(data.allStrategyStats) ? data.allStrategyStats.length : 0
+    const metrics: KbSideMetric[] = [
+      {
+        icon: 'fa-question-circle',
+        value: t(`${results.length} 题结果`, `${results.length} result(s)`),
+        title: t('已保存的测试结果数量', 'Saved test results'),
+      },
+      {
+        icon: 'fa-check-circle',
+        value: t(`切片命中 ${hits}`, `${hits} slice hit(s)`),
+        title: t('测试结果中命中参考答案的切片数', 'Slices that matched the reference answer in the saved results'),
+      },
+      {
+        icon: 'fa-list-alt',
+        value: t(`策略 ${strategyCount} 个`, `${strategyCount} strategies`),
+        title: t('测试结果中保存的策略统计数量', 'Saved strategy statistics in the test results'),
+      },
+    ]
+    const savedAt = parsed.savedAt || data.savedAt
+    if (savedAt) {
+      metrics.push({
+        icon: 'fa-clock-o',
+        value: t(`保存 ${fmtShortDate(savedAt)}`, `Saved ${fmtShortDate(savedAt)}`),
+        title: t('保存时间', 'Saved') + ': ' + fmtDbTime(savedAt),
+      })
+    }
+    return metrics
+  }
+
+  if (file.role === 'learning' || file.role === 'learningIndex') {
+    const data = parsed.data && !parsed.objects ? parsed.data : parsed
+    const objects = data?.objects && typeof data.objects === 'object' ? Object.values(data.objects) : []
+    const attempts = objects.flatMap((obj: any) => Array.isArray(obj?.attempts) ? obj.attempts : [])
+    const practice = Number(data?.meta?.totalPractice) || attempts.length
+    const hasCorrect = data?.meta?.totalCorrect !== undefined && data?.meta?.totalCorrect !== null
+    const correct = hasCorrect ? Number(data.meta.totalCorrect) : attempts.filter((a: any) => a?.ok).length
+    const rate = practice > 0 ? Math.round((Number.isFinite(correct) ? correct : 0) / practice * 100) : 0
+    const updated = Number(data?.updatedAt) || file.mtime
+    const metrics: KbSideMetric[] = [{
+      icon: file.role === 'learningIndex' ? 'fa-list-alt' : 'fa-pencil',
+      value: file.role === 'learningIndex'
+        ? t(`${objects.length} 条学习记录`, `${objects.length} record(s)`)
+        : t(`练习 ${practice} 次`, `${practice} attempt(s)`),
+      title: t(`共 ${objects.length} 个学习对象`, `${objects.length} learning object(s)`),
+    }]
+    if (file.role === 'learning') {
+      metrics.push({
+        icon: 'fa-book',
+        value: t(`${objects.length} 个知识点`, `${objects.length} topic(s)`),
+        title: t('学习记录中的知识点数量', 'Learning topics in the records'),
+      })
+    } else if (practice > 0) {
+      metrics.push({
+        icon: 'fa-pencil',
+        value: t(`练习 ${practice} 次`, `${practice} attempt(s)`),
+        title: t('累计练习次数', 'Total practice attempts'),
+      })
+    }
+    if (practice > 0) {
+      metrics.push({
+        icon: 'fa-check-circle',
+        value: t(`正确率 ${rate}%`, `Accuracy ${rate}%`),
+        title: t(`答对 ${correct} / 共练习 ${practice} 次`, `${correct} correct / ${practice} attempt(s)`),
+      })
+    }
+    if (updated) {
+      metrics.push({
+        icon: 'fa-clock-o',
+        value: t(`更新 ${fmtShortDate(updated)}`, `Updated ${fmtShortDate(updated)}`),
+        title: t('更新时间', 'Updated') + ': ' + fmtMsTime(updated),
+      })
+    }
+    return metrics
+  }
+
+  if (file.role === 'exams') {
+    const papers = Array.isArray(parsed.papers) ? parsed.papers : (Array.isArray(parsed) ? parsed : [])
+    const questionCount = papers.reduce((sum: number, paper: any) => (
+      sum + (Array.isArray(paper?.questions) ? paper.questions.length : 0)
+    ), 0)
+    const updated = Math.max(0, ...papers.map((paper: any) => Number(paper?.updatedAt) || 0)) || file.mtime
+    const metrics: KbSideMetric[] = [
+      { icon: 'fa-file-text-o', value: t(`${papers.length} 张试卷`, `${papers.length} paper(s)`), title: t('试卷数量', 'Exam papers') },
+      { icon: 'fa-question-circle', value: t(`${questionCount} 道题`, `${questionCount} question(s)`), title: t('试卷题目总数', 'Questions in all papers') },
+    ]
+    if (updated) {
+      metrics.push({
+        icon: 'fa-clock-o',
+        value: t(`更新 ${fmtShortDate(updated)}`, `Updated ${fmtShortDate(updated)}`),
+        title: t('更新时间', 'Updated') + ': ' + fmtMsTime(updated),
+      })
+    }
+    return metrics
+  }
+
+  return fallback
 }
 
 /** 导航/标题里显示知识库名：去掉 .kb 后缀（文件卡片里仍显示完整文件名） */
@@ -458,11 +651,20 @@ async function refreshKbFiles(): Promise<void> {
         roleLabel: role.zh,
         roleEn: role.en,
         icon: role.icon,
+        metrics: [],
       })
     }
     // 顺序固定：知识库 → 向量库（含运行时）→ 测试结果 → 学习 → 试卷 → 便携包
     const order = ['kb', 'kbdb', 'kbdb-runtime', 'testdata', 'learning', 'learningIndex', 'exams', 'portable']
     out.sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role) || a.name.localeCompare(b.name))
+    await Promise.all(out.map(async (file) => {
+      if (!['testdata', 'learning', 'learningIndex', 'exams'].includes(file.role)) {
+        file.metrics = fallbackSideMetrics(file)
+        return
+      }
+      const parsed = await readSidecarJson(file)
+      file.metrics = sideMetricsOf(file, parsed)
+    }))
     kbFiles.value = out
   } catch (e) {
     console.warn(t('列知识库相关文件失败:', 'Failed to list KB files:'), e)
@@ -1414,7 +1616,18 @@ const handleStrategiesChanged = () => {
                         </div>
                         <div v-if="kb.description" class="kb-nav-desc">{{ kb.description }}</div>
                       </div>
-                      <i v-if="kb.metadata?.hasEmbeddings" class="fa fa-check-circle kb-nav-ok" :title="t('已向量化', 'Embedded')"></i>
+                      <div class="kb-nav-marks">
+                        <span
+                          v-if="kbShareBadge(kb.path)"
+                          class="kb-nav-share"
+                          :class="{ public: kbShareBadge(kb.path)?.isPublic }"
+                          :title="kbShareBadge(kb.path)?.title"
+                        >
+                          <i class="fa" :class="kbShareBadge(kb.path)?.isPublic ? 'fa-globe' : 'fa-users'"></i>
+                          <span v-if="(kbShareBadge(kb.path)?.memberCount || 0) > 0" class="kb-nav-share-count">{{ kbShareBadge(kb.path)?.memberCount }}</span>
+                        </span>
+                        <i v-if="kb.metadata?.hasEmbeddings" class="fa fa-check-circle kb-nav-ok" :title="t('已向量化', 'Embedded')"></i>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1442,7 +1655,7 @@ const handleStrategiesChanged = () => {
                     </div>
                   </div>
 
-                  <!-- 详情工具栏：加载 / 重命名 / 打开文件夹 / 删除（不塞进卡片） -->
+                  <!-- 详情工具栏：加载 / 重命名 / 打开文件夹 / 说明 / 删除（不塞进卡片） -->
                   <div class="kb-detail-toolbar">
                     <button class="button kb-vec-btn" @click="loadSelectedKb">
                       <i class="fa fa-play"></i>{{ t('加载', 'Load') }}
@@ -1453,22 +1666,20 @@ const handleStrategiesChanged = () => {
                     <button class="button kb-vec-btn" @click="openKbFolder">
                       <i class="fa fa-folder-open-o"></i>{{ t('打开文件夹', 'Open folder') }}
                     </button>
+                    <button v-if="!editingDescription" class="button kb-vec-btn" @click="startEditDescription">
+                      <i class="fa fa-pencil"></i>{{ selectedKb.description ? t('编辑说明', 'Edit description') : t('添加说明', 'Add description') }}
+                    </button>
                     <button class="button kb-vec-btn danger" @click="deleteSelectedKb">
                       <i class="fa fa-trash"></i>{{ t('删除', 'Delete') }}
                     </button>
                   </div>
 
-                  <!-- 说明：放在工具栏下方、文件卡片上方 -->
-                  <div class="kb-desc-panel">
+                  <!-- 说明面板：仅有说明或正在编辑时显示 -->
+                  <div v-if="editingDescription || selectedKb.description" class="kb-desc-panel">
                     <div class="kb-card-desc-head">
                       <span>{{ t('说明', 'Description') }}</span>
-                      <span v-if="!editingDescription" class="kb-detail-link" @click="startEditDescription">
-                        <i class="fa fa-pencil"></i>{{ selectedKb.description ? t('编辑', 'Edit') : t('添加', 'Add') }}
-                      </span>
                     </div>
-                    <div v-if="!editingDescription" class="kb-card-desc-text" :class="{ empty: !selectedKb.description }">
-                      {{ selectedKb.description || t('还没有说明：点「添加」写一句这份知识库的用途 / 适用范围，会保存在 .kb 里', 'No description yet: click Add to note what this KB is for; it is stored in the .kb') }}
-                    </div>
+                    <div v-if="!editingDescription" class="kb-card-desc-text">{{ selectedKb.description }}</div>
                     <div v-else class="kb-detail-desc-edit">
                       <textarea
                         v-model="descriptionDraft"
@@ -1486,6 +1697,8 @@ const handleStrategiesChanged = () => {
                     </div>
                   </div>
 
+                  <!-- 文件卡统一网格：.kb 主卡、.kbdb 向量库与附属文件保持同等宽高 -->
+                  <div class="kb-card-grid kb-card-grid-files">
                   <!-- .kb 主卡：版本/统计/模型（说明已上移到工具栏下方） -->
                   <div class="kb-card kb-card-main">
                     <div class="kb-card-head">
@@ -1494,105 +1707,111 @@ const handleStrategiesChanged = () => {
                       <span class="kb-card-role">{{ t('知识库', 'Knowledge base') }}</span>
                       <span class="kb-card-size">{{ kbMainFile ? formatVectorBytes(kbMainFile.size) : '' }}</span>
                     </div>
-                    <div class="kb-card-stats">
-                      <span>{{ t('切片', 'Blocks') }} <b>{{ selectedKb.metadata?.blockCount || selectedKb.config?.blockCount || 0 }}</b></span>
-                      <span>{{ t('文件', 'Files') }} <b>{{ selectedKb.metadata?.fileCount ?? '?' }}</b></span>
-                      <span>{{ t('问题', 'Questions') }} <b>{{ selectedKb.metadata?.questionCount ?? '?' }}</b></span>
-                      <span>{{ t('实体/关系', 'Entities/Relations') }} <b>{{ selectedKb.ontology?.entities || 0 }} / {{ selectedKb.ontology?.relations || 0 }}</b></span>
-                      <span>{{ t('社区/报告', 'Communities/Reports') }} <b>{{ selectedKb.ontology?.communityCount || 0 }} / {{ selectedKb.ontology?.communityReportCount || 0 }}</b></span>
+                    <div class="kb-card-stats kb-card-metrics">
+                      <span :title="t('切片', 'Blocks')"><i class="fa fa-cubes"></i><b>{{ selectedKb.metadata?.blockCount || selectedKb.config?.blockCount || 0 }}</b></span>
+                      <span :title="t('文件', 'Files')"><i class="fa fa-file-o"></i><b>{{ selectedKb.metadata?.fileCount ?? '?' }}</b></span>
+                      <span :title="t('问题', 'Questions')"><i class="fa fa-question-circle"></i><b>{{ selectedKb.metadata?.questionCount ?? '?' }}</b></span>
+                      <span :title="t('实体/关系', 'Entities/Relations')"><i class="fa fa-sitemap"></i><b>{{ selectedKb.ontology?.entities || 0 }} / {{ selectedKb.ontology?.relations || 0 }}</b></span>
+                      <span :title="t('社区/报告', 'Communities/Reports')"><i class="fa fa-users"></i><b>{{ selectedKb.ontology?.communityCount || 0 }} / {{ selectedKb.ontology?.communityReportCount || 0 }}</b></span>
                     </div>
-                    <div class="kb-card-meta">
-                      <span><i class="fa fa-cube"></i>{{ t('嵌入模型', 'Embed model') }} <b>{{ selectedKb.config?.embedModel || '—' }}</b></span>
-                      <span><i class="fa fa-clock-o"></i>{{ t('保存', 'Saved') }} <b>{{ getSaveTimeText(selectedKb.config?.timestamp) }}</b></span>
-                      <span><i class="fa fa-database"></i>{{ t('向量', 'Vectors') }} <b>{{ selectedKb.config?.vectorStore ? t('存于 .kbdb', 'In .kbdb') : (selectedKb.config?.saveVectors === false ? t('按需推导', 'On-demand') : t('内联 .kb', 'Inline')) }}</b></span>
+                    <div class="kb-card-model-line" :title="t('嵌入模型', 'Embed model') + ': ' + (selectedKb.config?.embedModel || '—')">
+                      <i class="fa fa-cube"></i><span>{{ t('嵌入模型', 'Embed model') }}</span><b>{{ selectedKb.config?.embedModel || '—' }}</b>
                     </div>
-                    <div class="kb-card-path" :title="selectedKb.path + ' — ' + t('点击打开所在文件夹', 'click to open the containing folder')" @click="openKbFolder">{{ selectedKb.path }}</div>
+                    <div class="kb-card-meta kb-card-meta-compact">
+                      <span :title="t('保存时间', 'Saved') + ': ' + getSaveTimeText(selectedKb.config?.timestamp)"><i class="fa fa-clock-o"></i><b>{{ getSaveTimeText(selectedKb.config?.timestamp) }}</b></span>
+                      <span :title="t('向量存储', 'Vector storage') + ': ' + (selectedKb.config?.vectorStore ? t('存于 .kbdb', 'In .kbdb') : (selectedKb.config?.saveVectors === false ? t('按需推导', 'On-demand') : t('内联 .kb', 'Inline')))"><i class="fa fa-database"></i><b>{{ selectedKb.config?.vectorStore ? t('存于 .kbdb', 'In .kbdb') : (selectedKb.config?.saveVectors === false ? t('按需推导', 'On-demand') : t('内联 .kb', 'Inline')) }}</b></span>
+                    </div>
+                    <div class="kb-card-path kb-card-path-line" :title="selectedKb.path + ' — ' + t('点击打开所在文件夹', 'click to open the containing folder')" @click="openKbFolder">
+                      <i class="fa fa-folder-open-o"></i><span>{{ selectedKb.path }}</span>
+                    </div>
                   </div>
 
                   <!-- .kbdb 向量库卡：状态/统计/模型/时间/操作都在这里 -->
                   <div v-if="vectorDbAvailable === false" class="kb-card kb-card-db">
                     <div class="kb-card-head">
                       <i class="fa fa-cubes kb-card-icon"></i>
-                      <span class="kb-card-name">{{ kbDbFile?.name || '*.kbdb' }}</span>
+                      <span class="kb-card-name" :title="kbDbFile?.name || '*.kbdb'">{{ kbDbFile?.name || '*.kbdb' }}</span>
                       <span class="kb-card-role">{{ t('向量库', 'Vector DB') }}</span>
                     </div>
-                    <div class="kb-vec-note">
-                      <div class="kb-vec-note-text">{{ vectorDbUnavailableText }}</div>
-                      <button class="button kb-vec-btn" @click="retryVectorDbProbe">
-                        <i class="fa fa-refresh"></i>{{ t('重试检测', 'Retry') }}
+                    <div class="kb-vec-note kb-card-note">
+                      <div class="kb-vec-note-text kb-card-note-text" :title="vectorDbUnavailableText">
+                        <i class="fa fa-exclamation-circle"></i><span>{{ t('向量库暂不可用', 'Vector DB unavailable') }}</span>
+                      </div>
+                      <button class="button kb-vec-btn kb-card-act" :title="t('重试检测', 'Retry')" :aria-label="t('重试检测', 'Retry')" @click="retryVectorDbProbe">
+                        <i class="fa fa-refresh"></i>
                       </button>
                     </div>
                   </div>
                   <div v-else class="kb-card kb-card-db" :class="{ empty: !vectorDb?.exists }">
                     <div class="kb-card-head">
                       <i class="fa fa-cubes kb-card-icon"></i>
-                      <span class="kb-card-name">{{ kbDbFile?.name || selectedKb.label.replace(/\.kb$/i, '') + '.kbdb' }}</span>
+                      <span class="kb-card-name" :title="kbDbFile?.name || selectedKb.label.replace(/\.kb$/i, '') + '.kbdb'">{{ kbDbFile?.name || selectedKb.label.replace(/\.kb$/i, '') + '.kbdb' }}</span>
                       <span class="kb-card-role">{{ t('向量库', 'Vector DB') }}</span>
                       <span class="kb-card-size">{{ kbDbFile ? formatVectorBytes(kbDbFile.size) : '' }}</span>
                       <span v-if="vectorDbLoading" class="kb-card-hint">{{ t('读取中…', 'loading…') }}</span>
+                      <span v-if="vectorDbProgress" class="kb-card-hint" :title="vectorDbProgress"><i class="fa fa-spinner fa-spin"></i></span>
                     </div>
                     <template v-if="vectorDb?.exists">
-                      <div class="kb-card-stats">
-                        <span>{{ t('向量', 'Vectors') }} <b>{{ vectorDb.stats.vectors }}</b></span>
-                        <span>{{ t('维度', 'Dim') }} <b>{{ vectorDb.stats.dim }}</b></span>
-                        <span>{{ t('精度', 'Quant') }} <b>{{ vectorDb.stats.quant || 'float32' }}</b></span>
-                        <span v-if="kbRuntimeFiles.length">{{ t('运行时文件', 'Runtime files') }} <b>{{ kbRuntimeFiles.length }}</b></span>
+                      <div class="kb-card-stats kb-card-metrics">
+                        <span :title="t('向量', 'Vectors')"><i class="fa fa-th-list"></i><b>{{ vectorDb.stats.vectors }}</b></span>
+                        <span :title="t('维度', 'Dim')"><i class="fa fa-arrows-h"></i><b>{{ vectorDb.stats.dim }}</b></span>
+                        <span :title="t('精度', 'Quant')"><i class="fa fa-compress"></i><b>{{ vectorDb.stats.quant || 'float32' }}</b></span>
+                        <span v-if="kbRuntimeFiles.length" :title="t('运行时文件', 'Runtime files')"><i class="fa fa-file-code-o"></i><b>{{ kbRuntimeFiles.length }}</b></span>
                       </div>
-                      <div class="kb-card-meta">
-                        <span><i class="fa fa-cube"></i>{{ t('模型', 'Model') }} <b>{{ vectorDb.stats.model || '—' }}</b></span>
-                        <span><i class="fa fa-clock-o"></i>{{ t('创建', 'Created') }} <b>{{ fmtDbTime(vectorDb.stats.createdAt) || '—' }}</b></span>
-                        <span><i class="fa fa-clock-o"></i>{{ t('更新', 'Updated') }} <b>{{ fmtDbTime(vectorDb.stats.updatedAt) || '—' }}</b></span>
-                        <span v-if="vectorDb.portable" class="kb-card-hint">{{ t('（便携包回退）', '(portable fallback)') }}</span>
+                      <div class="kb-card-model-line" :title="t('模型', 'Model') + ': ' + (vectorDb.stats.model || '—')">
+                        <i class="fa fa-cube"></i><span>{{ t('嵌入模型', 'Embed model') }}</span><b>{{ vectorDb.stats.model || '—' }}</b>
+                        <i
+                          v-if="vectorDb.stats.model && selectedKb.config?.embedModel && vectorDb.stats.model !== selectedKb.config.embedModel"
+                          class="fa fa-exclamation-triangle kb-card-model-warn"
+                          :title="t('向量库模型与知识库嵌入模型不一致，检索结果会变差，建议重建向量库', 'The vector DB model differs from the KB embed model; retrieval quality will degrade, so rebuild the vector DB') + ': ' + vectorDb.stats.model + ' ≠ ' + selectedKb.config.embedModel"
+                        ></i>
                       </div>
-                      <div
-                        v-if="vectorDb.stats.model && selectedKb.config?.embedModel && vectorDb.stats.model !== selectedKb.config.embedModel"
-                        class="kb-vec-warn"
-                      >
-                        <i class="fa fa-exclamation-triangle"></i>
-                        {{ t('库向量模型与知识库嵌入模型不一致', 'Vector DB model differs from the KB embed model') }}：
-                        {{ vectorDb.stats.model }} ≠ {{ selectedKb.config.embedModel }}，
-                        {{ t('检索结果会变差，建议「重建向量库」', 'retrieval quality will degrade; rebuild the vector DB') }}
+                      <div class="kb-card-meta kb-card-meta-compact">
+                        <span :title="t('创建时间', 'Created') + ': ' + (fmtDbTime(vectorDb.stats.createdAt) || '—')"><i class="fa fa-clock-o"></i><b>{{ fmtDbTime(vectorDb.stats.createdAt) || '—' }}</b></span>
+                        <span :title="t('更新时间', 'Updated') + ': ' + (fmtDbTime(vectorDb.stats.updatedAt) || '—')"><i class="fa fa-clock-o"></i><b>{{ fmtDbTime(vectorDb.stats.updatedAt) || '—' }}</b></span>
+                        <span v-if="vectorDb.portable" class="kb-card-hint" :title="t('便携包回退', 'Portable fallback')"><i class="fa fa-file-archive-o"></i></span>
                       </div>
                       <div class="kb-card-actions">
-                        <button class="button kb-vec-btn" :disabled="vectorDbBusy" @click="migrateVectors"
-                          :title="t('把 .kb 里已有的向量批量写入 .kbdb（内容未变的块会跳过）', 'Copy the .kb inline vectors into .kbdb (unchanged chunks are skipped)')">
+                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="migrateVectors"
+                          :title="t('把 .kb 里已有的向量批量写入 .kbdb（内容未变的块会跳过）', 'Copy the .kb inline vectors into .kbdb (unchanged chunks are skipped)')"
+                          :aria-label="t('更新向量库', 'Update vectors')">
                           <i class="fa" :class="vectorDbBusy && vectorDbProgress ? 'fa-spinner fa-spin' : 'fa-database'"></i>
-                          {{ t('更新向量库', 'Update vectors') }}
                         </button>
-                        <button class="button kb-vec-btn" :disabled="vectorDbBusy" @click="rebuildVectors"
-                          :title="t('重新向量化全部切片并重建 .kbdb（换过嵌入模型/库损坏时用）', 'Re-embed all slices and rebuild .kbdb (use after changing the embed model or if the DB is damaged)')">
-                          <i class="fa fa-refresh"></i>{{ t('重建向量库', 'Rebuild') }}
+                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="rebuildVectors"
+                          :title="t('重新向量化全部切片并重建 .kbdb（换过嵌入模型/库损坏时用）', 'Re-embed all slices and rebuild .kbdb (use after changing the embed model or if the DB is damaged)')"
+                          :aria-label="t('重建向量库', 'Rebuild')">
+                          <i class="fa fa-refresh"></i>
                         </button>
-                        <button class="button kb-vec-btn" :disabled="vectorDbBusy || !vectorDb?.exists" @click="exportVectors"
-                          :title="t('导出单文件便携包（xxx.portable.kbdb），可随 .kb 一起拷给同事', 'Export a portable single-file DB (xxx.portable.kbdb) to copy alongside the .kb')">
-                          <i class="fa fa-file-archive-o"></i>{{ t('导出便携包', 'Export') }}
+                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy || !vectorDb?.exists" @click="exportVectors"
+                          :title="t('导出单文件便携包（xxx.portable.kbdb），可随 .kb 一起拷给同事', 'Export a portable single-file DB (xxx.portable.kbdb) to copy alongside the .kb')"
+                          :aria-label="t('导出便携包', 'Export')">
+                          <i class="fa fa-file-archive-o"></i>
                         </button>
-                        <button class="button kb-vec-btn danger" :disabled="vectorDbBusy || !vectorDb?.exists" @click="removeVectors"
-                          :title="t('删除 .kbdb（需要时可重新写入）', 'Delete the .kbdb (re-create it any time)')">
-                          <i class="fa fa-trash"></i>{{ t('删除', 'Delete') }}
+                        <button class="button kb-vec-btn kb-card-act danger" :disabled="vectorDbBusy || !vectorDb?.exists" @click="removeVectors"
+                          :title="t('删除 .kbdb（需要时可重新写入）', 'Delete the .kbdb (re-create it any time)')"
+                          :aria-label="t('删除向量库', 'Delete vector DB')">
+                          <i class="fa fa-trash"></i>
                         </button>
-                      </div>
-                      <div v-if="vectorDbProgress" class="kb-vec-progress">
-                        <i class="fa fa-spinner fa-spin"></i> {{ vectorDbProgress }}
                       </div>
                     </template>
                     <template v-else>
                       <div class="kb-card-meta">
-                        <span>{{ t('未创建（.kb 内联向量仍可检索）', 'Not created (the .kb inline vectors still work)') }}</span>
+                        <span :title="t('未创建向量库（.kb 内联向量仍可检索）', 'Vector DB not created (the .kb inline vectors still work)')"><i class="fa fa-info-circle"></i><b>{{ t('尚未创建', 'Not created') }}</b></span>
                       </div>
                       <div class="kb-card-actions">
-                        <button class="button kb-vec-btn" :disabled="vectorDbBusy" @click="migrateVectors">
-                          <i class="fa fa-database"></i>{{ t('写入向量库', 'Write vectors') }}
+                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="migrateVectors"
+                          :title="t('把 .kb 内联向量写入 .kbdb', 'Write the .kb inline vectors into .kbdb')" :aria-label="t('写入向量库', 'Write vectors')">
+                          <i class="fa fa-database"></i>
                         </button>
-                        <button class="button kb-vec-btn" :disabled="vectorDbBusy" @click="rebuildVectors">
-                          <i class="fa fa-refresh"></i>{{ t('重建向量库', 'Rebuild') }}
+                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="rebuildVectors"
+                          :title="t('重新向量化全部切片并重建 .kbdb', 'Re-embed all slices and rebuild .kbdb')" :aria-label="t('重建向量库', 'Rebuild')">
+                          <i class="fa fa-refresh"></i>
                         </button>
                       </div>
                     </template>
                   </div>
 
-                  <!-- 附属文件：测试结果 / 学习记录 / 试卷库 / 学习索引 / 便携包，两列小卡 -->
-                  <div v-if="kbSideFiles.length" class="kb-card-grid">
+                  <!-- 附属文件：测试结果 / 学习记录 / 试卷库 / 学习索引 / 便携包 -->
                     <div
                       v-for="f in kbSideFiles"
                       :key="f.path"
@@ -1605,15 +1824,18 @@ const handleStrategiesChanged = () => {
                         <span class="kb-card-name" :title="f.name">{{ f.name }}</span>
                         <span class="kb-card-size">{{ formatVectorBytes(f.size) }}</span>
                       </div>
-                      <div class="kb-card-meta">
-                        <span>{{ t(f.roleLabel, f.roleEn) }}</span>
-                        <span>{{ fmtMsTime(f.mtime) }}</span>
+                      <div class="kb-card-small-body">
+                        <div v-for="(metric, mi) in f.metrics" :key="mi" class="kb-card-small-metric" :title="metric.title">
+                          <i class="fa" :class="metric.icon"></i>
+                          <span>{{ metric.value }}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
-                  <div v-else-if="!kbFilesLoading" class="kb-vec-note">{{ t('还没有相关文件', 'No related files yet') }}</div>
+                  <div v-if="!kbSideFiles.length && !kbFilesLoading" class="kb-vec-note">{{ t('还没有相关文件', 'No related files yet') }}</div>
 
                   <!-- 状态标签已合并到头部标题右侧 -->
+                  <KbSharePanel :kb-path="selectedKb.path" :kb-name="displayKbName(selectedKb.label)" />
                 </div>
               </div>
             </div>
@@ -1933,7 +2155,11 @@ const handleStrategiesChanged = () => {
   overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2;
   -webkit-box-orient: vertical;
 }
-.kb-nav-ok { flex: 0 0 auto; font-size: 10px; color: #4CAF50; padding-top: 2px; }
+.kb-nav-marks { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; padding-top: 1px; }
+.kb-nav-share { display: inline-flex; align-items: center; gap: 2px; font-size: 10px; line-height: 1.2; color: var(--fontActiveColor); white-space: nowrap; }
+.kb-nav-share.public { color: #3aa675; }
+.kb-nav-share-count { font-variant-numeric: tabular-nums; }
+.kb-nav-ok { flex: 0 0 auto; font-size: 10px; color: #4CAF50; padding-top: 1px; }
 
 .kb-detail { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .kb-detail-empty {
@@ -2087,9 +2313,36 @@ const handleStrategiesChanged = () => {
 .kb-desc-panel .kb-card-desc-head { margin-bottom: 4px; }
 .kb-card-db { border-color: color-mix(in srgb, var(--fontActiveColor) 28%, var(--borderColor)); }
 .kb-card-db.empty { opacity: .85; }
-.kb-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }
-.kb-card-small { margin-bottom: 0; padding: 6px 8px; gap: 4px; cursor: pointer; }
+.kb-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(224px, 1fr)); grid-auto-rows: 108px; gap: 7px; align-items: stretch; }
+.kb-card-grid > .kb-card { height: 100%; min-height: 0; margin-bottom: 0; padding: 5px 8px; gap: 2px; overflow: hidden; }
+.kb-card-grid .kb-card-actions { flex-wrap: nowrap; align-items: center; gap: 4px; margin-top: auto; }
+.kb-card-grid .kb-card-act { flex: 0 0 auto; width: 24px; min-width: 24px; height: 23px; min-height: 23px; padding: 0; margin: 0; justify-content: center; line-height: 21px; }
+.kb-card-grid .kb-vec-note.kb-card-note { flex-wrap: nowrap; align-items: center; gap: 5px; min-width: 0; margin-top: 2px; }
+.kb-card-note-text { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; font-size: 10px; white-space: nowrap; }
+.kb-card-note-text span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-card-note-text i { flex: 0 0 auto; }
+.kb-card-small { cursor: pointer; }
 .kb-card-small:hover { border-color: var(--fontActiveColor); }
+.kb-card-small-body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 4px; overflow: hidden; }
+.kb-card-small-metric { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 10px; line-height: 1.35; opacity: .78; }
+.kb-card-small-metric i { flex: 0 0 11px; width: 11px; text-align: center; font-size: 9.5px; opacity: .65; }
+.kb-card-small-metric span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-card-metrics { flex-wrap: wrap; align-items: center; gap: 3px 9px; }
+.kb-card-metrics > span { display: inline-flex; align-items: center; gap: 3px; min-width: 0; }
+.kb-card-metrics i { flex: 0 0 auto; margin: 0; font-size: 9.5px; opacity: .6; }
+.kb-card-metrics b { font-weight: 600; white-space: nowrap; }
+.kb-card-model-line { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 10px; line-height: 1.35; opacity: .72; }
+.kb-card-model-line i { flex: 0 0 auto; opacity: .75; }
+.kb-card-model-line span { flex: 0 0 auto; white-space: nowrap; opacity: .85; }
+.kb-card-model-line b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; opacity: .95; }
+.kb-card-model-line .kb-card-model-warn { flex: 0 0 auto; margin-left: 2px; color: #E6A23C; opacity: 1; }
+.kb-card-meta-compact { flex-wrap: nowrap; align-items: center; gap: 3px 9px; min-width: 0; overflow: hidden; }
+.kb-card-meta-compact > span { display: inline-flex; align-items: center; gap: 3px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.kb-card-meta-compact i { flex: 0 0 auto; margin-right: 0; }
+.kb-card-meta-compact b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-card-path-line { display: flex; align-items: center; gap: 4px; margin-top: auto; }
+.kb-card-path-line i { flex: 0 0 auto; opacity: .8; }
+.kb-card-path-line span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .kb-file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }
 .kb-file-card {

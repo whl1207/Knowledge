@@ -20,6 +20,9 @@ import { getVectorDbInfo, queryVectorDb, getVectorDbVectors, getFileVectorsFromD
 import 'element-plus/theme-chalk/index.css';
 import '@/style.css'
 import '@/assets/kb-view.css'
+import { installToolbarWheelScroll } from '@/lib/toolbarWheel'
+
+installToolbarWheelScroll()
 
 // 注：Monaco 不再在入口静态导入（体积巨大）。worker 环境与诊断选项已移至
 // src/lib/monaco-env.ts，由各使用 Monaco 的组件（按需异步加载）自行调用

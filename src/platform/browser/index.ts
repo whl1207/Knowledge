@@ -158,6 +158,10 @@ const hostPort: HostPort = {
   lan: {
     async getGuest() { return { policy: null, info: null } },
     async setGuest() { return { success: false } },
+    async setShares() { return { success: false } },
+    async getAudit() { return { success: false, events: [] } },
+    async getContributions() { return { success: false, items: [] } },
+    async setContributionStatus() { return { success: false } },
     async setKbDir() { return { success: false } },
     async setEmbed() { return { success: false } },
     async getServerInfo() { return null },

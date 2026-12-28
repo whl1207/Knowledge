@@ -222,12 +222,13 @@ import { useTallLayout } from '@/composables/useTallLayout'
   const isTallLayout = useTallLayout()
   store.setTheme()
 
-  // 局域网访客：主机在入口页注入的可见模块 / 插件策略，首帧就应用（避免先闪出全部导航）。
+  // 局域网访客：主机在入口页注入的可见模块策略，首帧就应用（避免先闪出全部导航）。
+  // 插件不允许通过局域网共享，访客页始终按空清单处理。
   // 后续由 /api/agent/info 轮询刷新（见 onMounted 与 home.vue）。
   if (isBrowser) {
     const rt = hostRuntime()
     store.lanGuestVisibleNavs = rt?.navs ?? null
-    store.lanGuestVisiblePlugins = rt?.plugins ?? null
+    store.lanGuestVisiblePlugins = []
   }
 
   /**

@@ -54,6 +54,13 @@ export interface AgentOptions {
   scope?: string
   /** 工作区根目录（传给工具执行上下文） */
   cwd?: string
+  /**
+   * 文件工具强围栏（局域网访客会话专用）：
+   * - 绝对路径也只能落在 cwd 内；
+   * - 不允许读取/写入 .kb / .kbdb 等知识库数据文件。
+   * 知识库只能通过受 ACL 控制的 kb_search 访问。
+   */
+  fsJail?: boolean
   /** 会话标签（展示用） */
   label?: string
   /**

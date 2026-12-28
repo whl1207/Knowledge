@@ -234,7 +234,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="file-view-root">
     <!-- 顶部一行工具栏：搜索 / 筛选 / 批量处理（与切片、本体等面板的顶部工具栏一致） -->
-    <div class="file-top-toolbar">
+    <div class="kt-toolbar file-top-toolbar">
       <div class="file-search-row">
         <div class="file-search">
           <i class="fa fa-search"></i>
@@ -523,8 +523,8 @@ onBeforeUnmount(() => {
   height: 100%;
   width: 100%;
   box-sizing: border-box;
-  padding: 5px;
-  gap: 5px;
+  padding: 0;
+  gap: 0;
   align-items: stretch;
   container-type: inline-size;
 }
@@ -535,18 +535,25 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: stretch;
   overflow: hidden;
+  box-sizing: border-box;
+  padding: 5px;
 }
 .file-top-toolbar {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 6px;
+  flex-wrap: nowrap;
+  gap: 5px;
   min-width: 0;
+  width: 100%;
   padding: 4px 6px;
-  border: 1px solid var(--borderColor);
-  border-radius: 5px;
-  background: var(--backgroundColor);
+  border: 0;
+  border-bottom: 1px solid var(--borderColor);
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   box-sizing: border-box;
 }
 .file-list-pane {
@@ -568,39 +575,40 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 26px;
+  height: 29px;
   padding: 0 6px;
   border: 1px solid var(--borderColor);
   border-radius: 4px;
   background: var(--backgroundColor);
   color: var(--fontColor);
 }
-.file-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--fontColor); font-size: 11px; }
-.file-search .fa { font-size: 10px; opacity: .65; flex-shrink: 0; }
+.file-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--fontColor); font-size: 12px; }
+.file-search .fa { font-size: 12px; opacity: .65; flex-shrink: 0; }
 .file-search-clear { cursor: pointer; }
-.file-filter-row { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; flex: 0 0 auto; }
+.file-filter-row { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; flex: 0 0 auto; }
 .file-chip {
-  height: 22px;
-  padding: 0 6px;
+  height: 29px;
+  padding: 0 7px;
   border: 1px solid var(--borderColor);
   border-radius: 4px;
   background: transparent;
   color: var(--fontColor);
-  font-size: 9px;
+  font-size: 10px;
+  flex: 0 0 auto;
   cursor: pointer;
   white-space: nowrap;
 }
 .file-chip b { font-weight: 500; opacity: .55; }
 .file-chip.on { border-color: var(--fontActiveColor); color: var(--fontActiveColor); background: var(--menuActiveColor); }
 .file-sort {
-  height: 22px;
+  height: 29px;
   margin: 0px;
   max-width: 76px;
   border: 1px solid var(--borderColor);
   border-radius: 4px;
   background: var(--backgroundColor);
   color: var(--fontColor);
-  font-size: 9px;
+  font-size: 10px;
   outline: none;
 }
 .file-rows { flex: 1; min-height: 0; overflow-y: auto; }
@@ -737,10 +745,10 @@ onBeforeUnmount(() => {
   max-height: 116px;
 }
 /* ===== 文件管理增强：导入队列 / 角色与健康 / 重连 / 差异确认 ===== */
-.file-search-row { display: flex; align-items: center; gap: 4px; min-width: 110px; flex: 0 1 210px; }
+.file-search-row { display: flex; align-items: center; gap: 4px; min-width: 190px; flex: 1 1 180px; max-width: 320px; }
 .file-search-row .file-search { flex: 1; min-width: 0; }
 .file-top-toolbar .file-sort { margin-left: 0; }
-.file-import-btn { flex: 0 0 auto; height: 24px; margin: 0; padding: 0 7px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 42%, var(--borderColor)); border-radius: 4px; background: color-mix(in srgb, var(--fontActiveColor) 9%, transparent); color: var(--fontActiveColor); font-size: 10px; cursor: pointer; white-space: nowrap; }
+.file-import-btn { flex: 0 0 auto; height: 29px; margin: 0; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 42%, var(--borderColor)); border-radius: 5px; background: color-mix(in srgb, var(--fontActiveColor) 9%, transparent); color: var(--fontActiveColor); font-size: 10.5px; cursor: pointer; white-space: nowrap; }
 .file-import-btn:hover { background: color-mix(in srgb, var(--fontActiveColor) 16%, transparent); }
 .file-role-select { max-width: 105px; margin-left: 0; }
 .file-jobs-panel { flex-shrink: 0; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 28%, var(--borderColor)); border-radius: 5px; padding: 4px 6px; margin-bottom: 5px; font-size: 10px; background: color-mix(in srgb, var(--fontActiveColor) 4%, var(--backgroundColor)); }
@@ -810,11 +818,11 @@ onBeforeUnmount(() => {
 .file-diff-btn.primary { border-color: color-mix(in srgb, #3fb950 50%, var(--borderColor)); color: #3fb950; }
 
 /* ===== 多选批量处理 / 重命名 / 实时监听 / 文件历史 ===== */
-.file-select-row { display: flex; align-items: center; gap: 4px; min-height: 22px; flex-wrap: nowrap; flex: 0 0 auto; }
-.file-select-all { display: inline-flex; align-items: center; gap: 3px; font-size: 9px; color: var(--fontColor); opacity: .72; cursor: pointer; white-space: nowrap; }
+.file-select-row { display: flex; align-items: center; gap: 4px; min-height: 29px; flex-wrap: nowrap; flex: 0 0 auto; }
+.file-select-all { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; color: var(--fontColor); opacity: .72; cursor: pointer; white-space: nowrap; }
 .file-select-all input, .file-select-box { width: 12px; height: 12px; margin: 0; padding: 0; flex: 0 0 12px; accent-color: var(--fontActiveColor); cursor: pointer; }
 .file-selected-count { font-size: 9px; color: var(--fontActiveColor); white-space: nowrap; }
-.file-batch-btn { display: inline-flex; align-items: center; gap: 2px; height: 20px; margin: 0; padding: 0 5px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 35%, var(--borderColor)); border-radius: 3px; background: transparent; color: var(--fontActiveColor); font-size: 9px; cursor: pointer; white-space: nowrap; }
+.file-batch-btn { display: inline-flex; align-items: center; gap: 3px; height: 29px; margin: 0; padding: 0 7px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 35%, var(--borderColor)); border-radius: 4px; background: transparent; color: var(--fontActiveColor); font-size: 10px; cursor: pointer; white-space: nowrap; }
 .file-batch-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--fontActiveColor) 10%, transparent); }
 .file-batch-btn:disabled { opacity: .45; cursor: default; }
 .file-batch-clear { width: 20px; height: 20px; margin: 0; padding: 0; border: none; background: transparent; color: var(--fontColor); opacity: .55; cursor: pointer; font-size: 10px; }

@@ -40,7 +40,9 @@ import {
   type LanGuestMode,
   type LanGuestPolicy,
 } from '@/shared/lanGuest'
+import { lanMemberIsActive, normalizeLanKbPath, type LanShareMember } from '@/shared/lanSharing'
 import * as agentLoop from './agent-loop'
+import { findLanMemberById, lanVisibleKbPaths, onLanSharingChanged, recordLanAudit, resolveLanMemberByToken } from './lan-sharing'
 import { skillService } from './skill-service'
 import { toolRegistry } from '@/shared/toolRegistry'
 import { AIUtils } from '@/shared/ai-core'
@@ -306,7 +308,11 @@ export function readLanGuestToken(req: IncomingMessage): string {
 export function lanGuestDenied(req: IncomingMessage): { status: number; body: any } | null {
   const token = lanGuestToken()
   if (!token) return null
-  if (readLanGuestToken(req) === token) return null
+  const carried = readLanGuestToken(req)
+  if (carried === token) return null
+  // 共享成员令牌也能通过主机令牌门禁：它既是成员身份，也是受控的访问凭据。
+  // 注意：通过门禁只代表能使用访客功能，不代表拥有任何知识库权限（KB 访问另行解析成员）。
+  if (resolveLanMemberByToken(carried)) return null
   return {
     status: 401,
     body: {
@@ -316,6 +322,14 @@ export function lanGuestDenied(req: IncomingMessage): { status: number; body: an
       errorEn: 'Access token required (the host enabled “Access token”; open the shared link with ?token=…)',
     },
   }
+}
+
+/** 令牌是否能通过访问门禁：主机全局令牌（开启令牌门禁时）或有效成员令牌 */
+export function lanGuestTokenAccepted(token: string): boolean {
+  const carried = String(token || '').trim()
+  if (!carried) return false
+  if (policy.requireToken && policy.token && carried === policy.token) return true
+  return !!resolveLanMemberByToken(carried)
 }
 
 /** 静态站未授权时返回的解锁页（用 ?token= 换 Cookie，之后静态资源即可正常加载） */
@@ -421,6 +435,10 @@ const MAX_BODY_BYTES = 24 * 1024 * 1024
 interface GuestAgentSession {
   id: string
   remote: string
+  /** 创建会话的共享成员（无成员令牌的普通访客为 null，不能用任何共享知识库） */
+  memberId: string | null
+  /** 创建时冻结的知识库范围；授权变更时由 onLanSharingChanged 关闭旧会话 */
+  kbPaths: string[]
   /** 会话语言（host 侧提示词语言 + 技能指令语言） */
   locale: 'zh' | 'en'
   createdAt: number
@@ -438,7 +456,12 @@ function remoteOf(req: IncomingMessage): string {
   return String((req.socket as any)?.remoteAddress || '')
 }
 
-/** 访客工作区根：优先主机共享目录；未设时退到 userData 下的访客沙箱目录 */
+/**
+ * 访客工作区根：主机配置的访客文件目录；未设时退到 userData 下的访客沙箱目录。
+ *
+ * 注意：这不是知识库授权目录。访客智能体只能通过 kb_search 读取被明确授权的 `.kb`；
+ * 文件工具运行在 fsJail 模式，不能凭绝对路径跳出 cwd，也不能直接读写 .kb/.kbdb。
+ */
 function guestWorkspaceRoot(): string {
   if (shareDir && fs.existsSync(shareDir)) return shareDir
   const dir = path.join(app.getPath('userData'), 'lan-guest-workspace')
@@ -446,17 +469,9 @@ function guestWorkspaceRoot(): string {
   return dir
 }
 
-/** 共享目录里的知识库（供访客 kb_search 使用；上限 20 个） */
-function sharedKbPaths(): string[] {
-  if (!shareDir || !fs.existsSync(shareDir)) return []
-  try {
-    return fs.readdirSync(shareDir)
-      .filter((n) => n.toLowerCase().endsWith('.kb'))
-      .slice(0, 20)
-      .map((n) => path.join(shareDir, n))
-  } catch {
-    return []
-  }
+/** 当前访客可见的知识库路径：公开版本对所有人开放，其他版本需要有效成员授权 */
+function sharedKbPathsForMember(member: LanShareMember | null): string[] {
+  return lanVisibleKbPaths(member?.id || null).slice(0, 50)
 }
 
 /** 访客会话的生效工具清单（策略白名单 ∩ 注册表实际存在的工具） */
@@ -603,6 +618,7 @@ function createGuestSession(opts: {
 }): GuestAgentSession {
   if (!hostLlm) throw new Error('主机尚未配置用于访客的模型（请在设置 → 协作 → 权限打开本页一次即可同步）')
   const remote = remoteOf(opts.req)
+  const member = resolveLanMemberByToken(readLanGuestToken(opts.req))
   // 同一设备的旧会话（已结束且无订阅）先清掉，避免累积
   for (const s of Array.from(sessions.values())) {
     if (s.remote !== remote) continue
@@ -626,9 +642,19 @@ function createGuestSession(opts: {
   // 工具：档案工具 ∩ 访客白名单（档案已在渲染层取过一次交集，这里再兜一层——防御纵深）
   const profileTools = Array.isArray(profile?.options?.tools) ? (profile!.options.tools as string[]) : []
   const tools = profile ? profileTools.filter((t) => guestTools.includes(t)) : guestTools
-  // 知识库：档案关联的 .kb（主机已授权该智能体）+ 共享目录里的 .kb
+  // 知识库：档案关联的 .kb 还必须落在**当前成员**被授权的范围内。
+  // 没有成员令牌（普通访客）时 kbPaths 为空；不能按共享目录或预设直接放行。
   const presetKb = Array.isArray(profile?.options?.kbPaths) ? (profile!.options.kbPaths as string[]) : []
-  const kbPaths = Array.from(new Set([...presetKb, ...sharedKbPaths()]))
+  const memberKb = sharedKbPathsForMember(member)
+  const memberKbKeys = new Set(memberKb.map((p) => normalizeLanKbPath(p)))
+  const kbPaths = presetKb.length
+    ? Array.from(new Set(presetKb.filter((p) => memberKbKeys.has(normalizeLanKbPath(String(p))))))
+    : memberKb
+  recordLanAudit({
+    action: 'agent-session',
+    ...(member ? { memberId: member.id, memberName: member.name } : {}),
+    detail: `agent=${wantedId} kbs=${kbPaths.length}`,
+  })
   const cwd = guestWorkspaceRoot()
   /**
    * 系统提示词：**直接使用主机下发的档案提示词**（与客户端同一套 `assembleAgentSystemPrompt`
@@ -657,6 +683,8 @@ function createGuestSession(opts: {
     tools,
     cwd,
     kbPaths,
+    // 访客工具只能读取/修改其工作区，且不能直接碰 .kb / .kbdb（知识库只能走 kb_search）
+    fsJail: true,
     ...(typeof profile?.options?.kbTopK === 'number' ? { kbTopK: profile.options.kbTopK } : {}),
     // MCP：预设选中的服务（mcp_call 工具读取）；服务配置来自主机，不外泄给网页端
     ...(Array.isArray(profile?.options?.mcpServerIds) ? { mcpServerIds: profile!.options.mcpServerIds as string[] } : {}),
@@ -682,6 +710,8 @@ function createGuestSession(opts: {
   const session: GuestAgentSession = {
     id,
     remote,
+    memberId: member?.id || null,
+    kbPaths: [...kbPaths],
     locale: opts.locale,
     createdAt: Date.now(),
     lastActive: Date.now(),
@@ -704,6 +734,21 @@ function closeGuestSession(session: GuestAgentSession, cause: string): void {
   void agentLoop.disposeAgent(session.id).catch(() => {})
   void cause
 }
+
+// 授权变化（撤销成员 / 移除某份知识库 / 禁用 / 修改到期时间）后，
+// 受影响的访客会话必须立刻收敛：否则旧会话仍持有创建时的 kbPaths 快照。
+onLanSharingChanged(() => {
+  for (const session of Array.from(sessions.values())) {
+    const member = session.memberId ? findLanMemberById(session.memberId) : null
+    const active = session.memberId ? (!!member && lanMemberIsActive(member)) : true
+    const nextPaths = active ? lanVisibleKbPaths(session.memberId || null).slice(0, 50) : []
+    const oldKey = session.kbPaths.map((p) => normalizeLanKbPath(p)).sort().join('\u0000')
+    const nextKey = nextPaths.map((p) => normalizeLanKbPath(p)).sort().join('\u0000')
+    if (!active || oldKey !== nextKey) {
+      closeGuestSession(session, active ? 'share-permission-changed' : 'member-revoked')
+    }
+  }
+})
 
 function releaseSessionSlot(session: GuestAgentSession): void {
   if (session.releaseSlot) {
@@ -757,6 +802,13 @@ heartbeatTimer.unref?.()
 const reapTimer = setInterval(() => {
   const now = Date.now()
   for (const session of Array.from(sessions.values())) {
+    if (session.memberId) {
+      const member = findLanMemberById(session.memberId)
+      if (!member || !lanMemberIsActive(member)) {
+        closeGuestSession(session, 'member-expired')
+        continue
+      }
+    }
     if (session.sse.size > 0) continue
     if (now - session.lastActive < IDLE_DISPOSE_MS) continue
     closeGuestSession(session, 'idle-timeout')
@@ -770,22 +822,23 @@ export function disposeAllLanGuestSessions(): void {
 }
 
 /** 访客接口能力概览（网页端据此渲染可用性提示） */
-export function lanGuestInfo() {
+export function lanGuestInfo(memberId?: string | null) {
   const tools = guestToolDefs()
+  const member = memberId ? findLanMemberById(memberId) : null
   return {
     ok: true,
     agent: lanGuestModeAllowed(policy, 'agent'),
     modes: policy.modes,
-    // 网页端导航栏可见性（内置模块 + 浏览器 Agent 入口）与共享插件（按插件 id）
+    // 网页端导航栏可见性（仅主页 + 知识管理）；插件不通过局域网共享
     navs: policy.navs,
-    plugins: policy.plugins,
+    plugins: [],
     tools,
     skills: guestSkills(),
     maxSteps: policy.maxSteps,
     sandbox: policy.sandbox,
     /** 访客对主机共享目录的文件访问档位（off / read / write） */
     fs: policy.guestFs,
-    shareKb: sharedKbPaths().map((p) => path.basename(p)),
+    shareKb: sharedKbPathsForMember(member).map((p) => path.basename(p)),
     // 访客可选的智能体：以渲染层下发的档案为准（含 general），
     // 档案里没有 general 时才补一个内置通用智能体；按 id 去重（历史曾重复列出两个「通用智能体」）
     agents: (() => {
@@ -848,11 +901,15 @@ async function readJsonBody(req: IncomingMessage): Promise<any> {
   }
 }
 
-/** 取会话并校验归属（防越权操作他人会话） */
-function ownSession(id: string, remote: string): GuestAgentSession | null {
+/** 取会话并校验归属（防越权操作他人会话；成员会话还必须由同一成员令牌持有） */
+function ownSession(id: string, remote: string, req?: IncomingMessage): GuestAgentSession | null {
   const session = sessions.get(String(id || ''))
   if (!session) return null
   if (session.remote !== remote) return null
+  if (req && session.memberId) {
+    const member = resolveLanMemberByToken(readLanGuestToken(req))
+    if (!member || member.id !== session.memberId) return null
+  }
   session.lastActive = Date.now()
   return session
 }
@@ -896,7 +953,8 @@ export async function handleLanAgentApi(
       // 先向渲染层拉一次最新策略（主机刚改过「可用智能体 / 模式 / 模型」时，
       // 网页端点开列表就能看到最新清单，无需刷新页面）
       await refreshPolicyFromRenderer()
-      json(200, lanGuestInfo())
+      const member = resolveLanMemberByToken(readLanGuestToken(req))
+      json(200, lanGuestInfo(member?.id))
       return true
     }
 
@@ -929,7 +987,7 @@ export async function handleLanAgentApi(
     // ---------------- 事件流（SSE） ----------------
     if (route === '/events') {
       const id = queryOf(req.url || '', 'id')
-      const session = ownSession(id, remote)
+    const session = ownSession(id, remote, req)
       if (!session) { fail(404, '会话不存在或不属于本设备'); return true }
       res.statusCode = 200
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
@@ -955,7 +1013,7 @@ export async function handleLanAgentApi(
     // ---------------- 其余接口（POST：控制；GET：查询） ----------------
     if (req.method === 'POST') {
       const body = await readJsonBody(req)
-      const session = ownSession(body?.id, remote)
+    const session = ownSession(body?.id, remote, req)
       if (!session) { fail(404, '会话不存在或不属于本设备'); return true }
       const agent = agentLoop.getAgent(session.id)
       if (!agent) { fail(404, '会话已结束'); return true }
@@ -1017,7 +1075,7 @@ export async function handleLanAgentApi(
 
     if (route === '/state') {
       const id = queryOf(req.url || '', 'id')
-      const session = ownSession(id, remote)
+    const session = ownSession(id, remote, req)
       if (!session) { fail(404, '会话不存在或不属于本设备'); return true }
       const state = agentLoop.getAgentState(session.id)
       if (!state) { fail(404, '会话已结束'); return true }

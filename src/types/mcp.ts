@@ -16,7 +16,7 @@ export interface McpServerConfig {
   autoConnect?: boolean
   enabled?: boolean // 服务是否启用（设置页开关控制，默认 true；禁用后不在工作流/集群中可选）
   builtin?: boolean // 内置本地服务标记（如浏览器 Agent：进程内 InMemoryTransport 连接主进程 SDK Server）
-  timeoutMs?: number // 单次工具调用超时（毫秒）；空 = 默认 60000（设置页以秒填写）
+  timeoutMs?: number // 单次工具调用超时（毫秒）；空 = 默认 180000（设置页以秒填写）
   createdAt?: number
   updatedAt?: number
 }

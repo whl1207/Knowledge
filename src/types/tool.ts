@@ -30,6 +30,8 @@ export interface ToolExecutionContext {
   scope?: string
   /** 工作区根目录（读写类工具用于路径围栏） */
   cwd?: string
+  /** 强围栏：绝对路径不得跳出 cwd，并禁止直接访问 .kb / .kbdb（访客会话） */
+  fsJail?: boolean
   /**
    * 本会话生效的上下文窗口（tokens）。
    * 读取类工具据此决定单次返回量——返回值最终会被 `@/shared/toolResultBudget` 掐到窗口的

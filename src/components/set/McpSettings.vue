@@ -164,15 +164,15 @@
                 <option value="http">{{ zh ? 'HTTP（远程）' : 'HTTP (remote)' }}</option>
               </select>
             </div>
-            <!-- 调用超时（单次工具调用等待上限；留空 = 默认 60 秒） -->
+            <!-- 调用超时（单次工具调用等待上限；留空 = 默认 180 秒） -->
             <div class="form-group">
               <label>{{ zh ? '调用超时（秒）' : 'Call timeout (s)' }}</label>
               <input
                 v-model="timeoutSecText"
                 type="number"
                 min="1"
-                :placeholder="zh ? '留空 = 默认 60' : 'empty = default 60'"
-                :title="zh ? '单次 MCP 工具调用的等待上限；网页加载、大文件读写等慢服务可调大，留空使用默认 60 秒' : 'Max wait per MCP tool call; raise it for slow services (page loads, large files). Empty = default 60 s'"
+                :placeholder="zh ? '留空 = 默认 180' : 'empty = default 180'"
+                :title="zh ? '单次 MCP 工具调用的等待上限；网页加载、大文件读写等慢服务可调大，留空使用默认 180 秒' : 'Max wait per MCP tool call; raise it for slow services (page loads, large files). Empty = default 180 s'"
               />
             </div>
             <!-- Agent 控制内置服务：MCP 智能体并发上限（不是普通 MCP 连接数） -->
@@ -552,7 +552,7 @@ const autoConnectVal = computed<boolean>({
   get: () => selected.value?.autoConnect !== false,
   set: (v: boolean) => patchSelected({ autoConnect: v })
 })
-// 调用超时（秒，留空 = 默认 60 秒；存储为毫秒）
+// 调用超时（秒，留空 = 默认 180 秒；存储为毫秒）
 const timeoutSecText = computed<string>({
   get: () => {
     const ms = Number(selected.value?.timeoutMs)
@@ -669,7 +669,7 @@ const docLines = computed<string[]>(() => {
       '连接类型：STDIO 启动本地命令进程并双向通信；SSE / HTTP 连接远程 HTTP 端点（Streamable），可携带鉴权请求头。',
       '「启用」开关：关闭后该服务不会被连接、其函数也不会注入智能体上下文；开启并「自动连接」后，启动时会自动建立连接。',
       '右上角按钮：连接 / 断开、测试连接（临时连接，用于发现函数）、刷新函数；确认可用后请保持「连接」状态供智能体调用。',
-      '调用超时：单次工具调用的等待上限（默认 60 秒，留空即默认）；网页加载、大文件读写等慢服务可调大，超时提示会显示服务名与实际等待秒数。',
+      '调用超时：单次工具调用的等待上限（默认 180 秒，留空即默认）；网页加载、大文件读写等慢服务可调大，超时提示会显示服务名与实际等待秒数。',
     ]
     if (s?.transport === 'stdio') {
       lines.push('STDIO 提示：请确认本机已安装命令所需运行时（node / python / uvx 等），参数需用空格分隔，环境变量以 JSON 传入。')
@@ -691,7 +691,7 @@ const docLines = computed<string[]>(() => {
     'Transport: STDIO spawns a local command process; SSE / HTTP connect to a remote HTTP endpoint (Streamable), optionally with auth headers.',
     'The enable toggle prevents the server from connecting and its tools from being injected; when enabled with auto-connect, the server is connected at startup.',
     'Top-right buttons: Connect/Disconnect, Test (temporary, to discover tools), and Refresh tools; keep it connected so agents can call it.',
-    'Call timeout: max wait per tool call (default 60 s; empty = default). Raise it for slow services (page loads, large files); timeout errors show the server name and the actual wait.',
+      'Call timeout: max wait per tool call (default 180 s; empty = default). Raise it for slow services (page loads, large files); timeout errors show the server name and the actual wait.',
   ]
   if (s?.transport === 'stdio') {
     lines.push('STDIO: make sure the runtime (node / python / uvx …) is installed; space-separate args and pass env as JSON.')

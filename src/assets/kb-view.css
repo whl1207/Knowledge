@@ -16,10 +16,14 @@
   user-select: none;
   flex-wrap: nowrap;
   overflow-x: auto;
-  scrollbar-width: thin;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  overscroll-behavior-x: contain;
   box-sizing: border-box;
   width: 100%;
 }
+.kt-toolbar::-webkit-scrollbar { display: none; }
 
 /* 通用图标/文本按钮（本体视觉基准：29px 高、无内边距、圆角边框） */
 .kt-btn {

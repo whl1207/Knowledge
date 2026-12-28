@@ -28,6 +28,7 @@ import * as path from 'node:path'
 import { ipcMain, BrowserWindow } from 'electron'
 import { asUint8 } from './buffer-view'
 import { atomicWrite } from './atomic-write'
+import { isLanProtectedKbPath } from '@/shared/lanSharing'
 
 export const REMOTE_FS_DEFAULT_PORT = 3347
 
@@ -282,6 +283,7 @@ function collectBundleFiles(abs: string): Array<{ path: string; text?: string; b
       if (files.length >= BUNDLE_MAX_FILES || total > BUNDLE_MAX_TOTAL_BYTES) return
       if (d.name.startsWith('.') || STORE_SKIP_DIRS.has(d.name) || d.isSymbolicLink()) continue
       const childAbs = path.join(dir, d.name)
+      if (isLanProtectedKbPath(childAbs)) continue
       const childRel = prefix ? `${prefix}/${d.name}` : d.name
       if (d.isDirectory()) {
         walk(childAbs, childRel, depth + 1)
@@ -404,6 +406,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         writeJson(res, 400, { error: '路径无效或越界' })
         return
       }
+      if (isLanProtectedKbPath(target)) {
+        writeJson(res, 403, { error: '知识库数据文件不能通过共享文件夹写入，请使用知识库共享与审核流程' })
+        return
+      }
       if (!canWriteRemotely(target)) {
         writeJson(res, 403, { error: '当前共享仅允许编辑 Markdown 文件' })
         return
@@ -427,6 +433,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
       writeJson(res, 400, { error: '路径无效或越界' })
       return
     }
+    // 知识库数据文件只能通过 /api/kb/* 的成员 ACL 通道访问；
+    // 共享文件夹 / 远程工作区不能成为读取未授权 .kb 的旁路。
+    if (isLanProtectedKbPath(abs)) {
+      writeJson(res, 403, { error: '知识库数据文件不能通过共享文件夹访问，请使用知识库共享' })
+      return
+    }
 
     switch (url.pathname) {
       case '/fs/info': {
@@ -445,7 +457,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
         }
         const rootAbs = path.resolve(state.rootDir)
         const tree = fs.readdirSync(abs, { withFileTypes: true })
-          .filter((d) => d.name !== '.git' && d.name !== 'node_modules')
+          .filter((d) => d.name !== '.git' && d.name !== 'node_modules' && !isLanProtectedKbPath(d.name))
           .sort((a, b) => {
             if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1
             return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })

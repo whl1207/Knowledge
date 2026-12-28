@@ -6,7 +6,7 @@ import { aikmDsh } from '@/lib/aikmIpc'
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { buildLanEmbedPayload, buildLanLlmPayload } from '@/platform/lanKb'
-import { pushLanGuestPolicy } from '@/platform/lanGuestSync'
+import { pushLanGuestPolicy, pushLanSharing } from '@/platform/lanGuestSync'
 import { AGENT_TOOL_REGISTRY } from '@/services/agentSkills'
 import {
   LAN_GUEST_DANGEROUS_TOOLS,
@@ -22,9 +22,6 @@ import {
 } from '@/shared/lanGuest'
 import { llmSourceLabel, normalizeLlmType } from '@/shared/llmSources'
 import { presetPresentation } from '@/lib/agent/ptc'
-import { PANEL_MAIN_SLOT } from '@/lib/plugin/coreSlots'
-import { pluginDisplayName, pluginIdOfOwner } from '@/lib/plugin/runtime'
-import { useAllSlotEntries } from '@/lib/plugin/useSlots'
 import { getPlatform, hasCapability } from '@/platform'
 
 interface Props {
@@ -41,6 +38,31 @@ const sec = computed(() => props.section || '')
 const showShare = computed(() => !sec.value || sec.value === 'share')
 const showCollab = computed(() => !sec.value || sec.value === 'collab')
 const showPerm = computed(() => !sec.value || sec.value === 'perm')
+const sharingKbCount = computed(() => store.lan?.sharing?.kbs?.length || 0)
+const sharingMemberCount = computed(() => store.lan?.sharing?.members?.length || 0)
+const sharingKbRows = computed(() => {
+  const sharing = store.lan?.sharing
+  if (!sharing) return []
+  return (sharing.kbs || []).map((kb: any) => ({
+    ...kb,
+    memberCount: (sharing.grants || []).filter((g: any) => g.kbId === kb.id).length,
+  }))
+})
+const removeSharedKb = async (id: string, name: string) => {
+  try {
+    await ElMessageBox.confirm(
+      t(`停止共享「${name}」？所有成员将立即失去这个版本的访问权限。`, `Stop sharing "${name}"? All members immediately lose access to this version.`),
+      t('确认', 'Confirm'),
+      { type: 'warning', confirmButtonText: t('停止共享', 'Stop sharing'), cancelButtonText: t('取消', 'Cancel') },
+    )
+  } catch { return }
+  if (!store.lan?.sharing) return
+  store.lan.sharing.kbs = store.lan.sharing.kbs.filter((kb: any) => kb.id !== id)
+  store.lan.sharing.grants = store.lan.sharing.grants.filter((g: any) => g.kbId !== id)
+  store.saveConfig()
+  await pushLanSharing(store)
+  ElMessage.success(t('已停止共享', 'Sharing stopped'))
+}
 
 // ==================== 局域网共享（静态网页分享） ====================
 const lanServerRunning = ref(false)
@@ -354,29 +376,12 @@ const regenerateRemoteFsToken = () => {
 // 数据模型见 src/shared/lanGuest.ts（后续主进程 /api/agent/* 直接消费同一份）。
 const guest = store.lan.guest
 
-// ---- 局域网用户可见的模块 / 插件（主机在「共享 → 局域网共享」里配置） ----
-/** 当前允许的模块 key；旧存档没这个字段时按默认全部展示（保持升级前行为） */
+// ---- 局域网用户可见的模块（仅主页 + 知识管理；主机在「共享 → 局域网共享」里配置） ----
+/** 当前允许的模块 key；旧存档没这个字段时按默认（主页 + 知识管理）展示 */
 const guestNavs = computed<string[]>(() =>
   Array.isArray(guest.navs) ? guest.navs : LAN_GUEST_DEFAULT_NAVS,
 )
 const guestNavOn = (key: string) => guestNavs.value.includes(key)
-
-/** 主面板槽位里的插件面板：按插件 id 归并（用户勾的是「插件」，不是单个面板） */
-const mainPanelEntries = useAllSlotEntries(PANEL_MAIN_SLOT)
-const shareableGuestPlugins = computed(() => {
-  const map = new Map<string, { id: string; name: string; panels: string[] }>()
-  for (const e of mainPanelEntries.value) {
-    const id = pluginIdOfOwner(e.owner)
-    if (!id) continue
-    const zh = store.locales === 'zh'
-    const title = (zh ? e.titleZh : e.titleEn) || e.titleZh || e.key
-    const cur = map.get(id) || { id, name: pluginDisplayName(id), panels: [] }
-    if (!cur.panels.includes(title)) cur.panels.push(title)
-    map.set(id, cur)
-  }
-  return [...map.values()].sort((a, b) => a.name.localeCompare(b.name))
-})
-const guestPluginOn = (id: string) => Array.isArray(guest.plugins) && guest.plugins.includes(id)
 
 /** 可见性改动：先写存档，再整份策略下发给主进程（网页端刷新 / 轮询即按新清单过滤） */
 const persistGuestVisibility = () => {
@@ -389,15 +394,6 @@ const toggleGuestNav = (key: string) => {
   if (next.has(key)) next.delete(key)
   else next.add(key)
   guest.navs = Array.from(next)
-  persistGuestVisibility()
-}
-
-const toggleGuestPlugin = (id: string) => {
-  if (!id) return
-  const next = new Set(Array.isArray(guest.plugins) ? guest.plugins : [])
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  guest.plugins = Array.from(next)
   persistGuestVisibility()
 }
 
@@ -730,15 +726,34 @@ onBeforeUnmount(() => {
                :disabled="lanServerRunning"
                :placeholder="store.locales=='zh'?'端口号' : 'Port number'"/>
       </div>
-      <!-- 知识库共享目录（网页端知识库模式可选择该目录里的 .kb） -->
+      <!-- 访客文件目录（只服务访客文件工具；知识库不在这里授权） -->
       <div class="form-group">
-        <label>{{ store.locales=='zh'?'知识库目录' : 'KB Folder' }}</label>
+        <label>{{ store.locales=='zh'?'访客文件目录' : 'Guest files folder' }}</label>
         <div class="input-with-button">
           <input v-model="lanKbDir" readonly
-                 :placeholder="store.locales=='zh'?'选择放置 .kb 知识库的文件夹' : 'Choose folder containing .kb files'"/>
+                 :placeholder="store.locales=='zh'?'选择允许访客文件工具读写的文件夹' : 'Choose a folder for guest file tools'"/>
           <div class="button" style="width:auto;padding:0 8px;" @click="chooseLanKbDir"
                :title="store.locales=='zh'?'选择文件夹':'Choose folder'">
             <i class="fa fa-folder-open"></i>
+          </div>
+        </div>
+      </div>
+      <div class="form-group">
+        <div class="config-description" style="margin-left:0">
+          {{ store.locales=='zh'
+            ? `知识库不再通过目录共享。请打开知识库页顶部「版本与共享」，在所选版本的共享区开放给所有人只读，或按成员授权（当前已共享 ${sharingKbCount} 个版本、${sharingMemberCount} 名成员）。访问令牌也改为每位成员独立。`
+            : `Knowledge bases are no longer shared by folder. Open Versions & sharing at the top of a knowledge base and either open the selected version read-only to everyone or grant members individually (currently ${sharingKbCount} versions, ${sharingMemberCount} members). Access tokens are per member.` }}
+        </div>
+      </div>
+      <div v-if="sharingKbRows.length" class="form-group">
+        <label>{{ store.locales=='zh'?'已共享版本' : 'Shared versions' }}</label>
+        <div class="lan-kb-overview">
+          <div v-for="kb in sharingKbRows" :key="kb.id" class="lan-kb-overview-row">
+            <span class="lan-kb-overview-name" :title="kb.path">{{ kb.name }}</span>
+            <span class="lan-kb-overview-count">{{ t('成员', 'Members') }} {{ kb.memberCount }}</span>
+            <div class="button lan-kb-overview-stop" @click="removeSharedKb(kb.id, kb.name)">
+              {{ t('停止共享', 'Stop') }}
+            </div>
           </div>
         </div>
       </div>
@@ -756,8 +771,8 @@ onBeforeUnmount(() => {
       <!-- 局域网用户可见性：和「通用 → 导航与模块」同一套 key，决定网页端导航栏里出现哪些入口 -->
       <div class="form-group perm-list-row">
         <label :title="store.locales=='zh'
-          ? '局域网网页端导航栏里能看到哪些内置模块 / 入口；与访客本机自己的隐藏设置叠加（主机不允许的一定看不到）'
-          : 'Which built-in modules / entries LAN guests see in the navigation bar. Combined with the guest’s own hidden settings.'">
+          ? '局域网网页端只提供「主页」和「知识管理」，可在这里分别开关；其他内置模块和插件不向访客开放'
+          : 'LAN guest pages only offer Home and Knowledge Management, each of which can be toggled here. Other built-in modules and plugins are not available to guests.'">
           {{ store.locales=='zh'?'可见模块' : 'Visible modules' }}
         </label>
         <div class="perm-chips">
@@ -772,34 +787,18 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <div class="form-group perm-list-row">
-        <label :title="store.locales=='zh'
-          ? '勾选后，该插件贡献的面板会出现在局域网网页端的导航里；插件仍按访客工具白名单运行，不会因此获得额外的主机权限'
-          : 'Checked plugins appear in the LAN guest navigation. Their tools still follow the guest whitelist and gain no extra host permissions.'">
-          {{ store.locales=='zh'?'可见插件' : 'Visible plugins' }}
-        </label>
-        <div v-if="shareableGuestPlugins.length" class="perm-chips">
-          <div v-for="p in shareableGuestPlugins" :key="p.id"
-               class="perm-chip"
-               :class="{ on: guestPluginOn(p.id) }"
-               :title="p.panels.length ? p.panels.join(' · ') : p.id"
-               @click="toggleGuestPlugin(p.id)">
-            <i class="fa fa-puzzle-piece" style="font-size:12px;opacity:.75"></i>
-            <span class="perm-chip-name">{{ p.name }}</span>
-            <span class="perm-switch" :class="{ on: guestPluginOn(p.id) }"><i class="perm-switch-knob"></i></span>
-          </div>
-        </div>
-        <div v-else class="config-description" style="margin-left:0">
+      <div class="form-group">
+        <div class="config-description" style="margin-left:0">
           {{ store.locales=='zh'
-            ? '当前没有带导航面板的插件。安装 / 启用插件后，可在这里决定是否共享给局域网用户。'
-            : 'No plugins with navigation panels yet. After installing / enabling one, choose here whether LAN guests can see it.' }}
+            ? '局域网访客只能看到「主页」和「知识管理」；其他内置模块、浏览器 Agent 入口和插件都不向访客提供，也不需要在这里配置。'
+            : 'LAN guests can only see Home and Knowledge Management. Other built-in modules, the Browser Agent entry and plugins are unavailable to guests and need no configuration here.' }}
         </div>
       </div>
       <div class="form-group">
         <div class="config-description" style="margin-left:0">
           {{ store.locales=='zh'
-            ? '启动后其他设备可通过浏览器访问上方地址使用聊天。若设置了「知识库目录」，远端网页端在 home 知识库模式可从该目录选择现有的 .kb 使用，或上传自己的文件作为知识库。文件浏览、设置等桌面专属功能在远程浏览器中不可用。'
-            : 'Expose the chat interface to LAN. Remote devices open the URL above in a browser. If a "KB Folder" is set, remote users in home KB mode can pick an existing .kb from it, or upload their own files as a KB. File browsing, settings and other desktop-only features are unavailable in remote browsers.' }}
+            ? '启动后其他设备可通过浏览器访问上方地址使用聊天。知识库按版本共享：开放给所有人的版本可直接访问终端地址检索，其他版本必须使用带个人令牌的成员共享链接；这里填写的「访客文件目录」只给访客文件工具使用，其中的 .kb / .kbdb 会被屏蔽。'
+            : 'Expose the chat interface to LAN. Knowledge base access is granted per version: versions opened to everyone can be used from the terminal address, while other versions require a per-member share link. The "Guest files folder" above is only for guest file tools, and .kb / .kbdb files inside it are blocked.' }}
         </div>
       </div>
     </div>
@@ -998,9 +997,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 权限：局域网访客（浏览器打开共享地址的人）能做什么 —— 默认全只读 -->
+    <!-- 访客能力：局域网访客（浏览器打开共享地址的人）能做什么 —— 默认全只读 -->
     <div v-if="showPerm" class="settings-group">
-      <h3 :title="permHints.section">{{ store.locales=='zh'?'权限（局域网访客）' : 'Permissions (LAN guests)' }}</h3>
+      <h3 :title="permHints.section">{{ store.locales=='zh'?'访客能力（局域网访客）' : 'Guest capabilities (LAN)' }}</h3>
       <!-- ① 访客可用的对话模式（简洁开关块：说明放 title，不放图标） -->
       <div class="form-group perm-list-row">
         <label>{{ store.locales=='zh'?'对话模式' : 'Chat modes' }}</label>
@@ -1083,7 +1082,7 @@ onBeforeUnmount(() => {
       </div>
       <!-- 访客对主机共享目录的文件访问（网页端经 /api/fs/* 由主机代做，路径限制在共享目录内） -->
       <div class="form-group">
-        <label :title="store.locales=='zh'?'网页端本身没有本地文件；打开后由主机代做，且只能访问「共享」页里设置的「知识库目录」。写入档位可新建 / 保存 / 重命名 / 删除。' : 'The web page has no local files of its own; when enabled the host does the work and only inside the shared folder set on the Share tab.'">{{ store.locales=='zh'?'文件访问' : 'File access' }}</label>
+        <label :title="store.locales=='zh'?'网页端本身没有本地文件；打开后由主机代做，且只能访问「共享」页里设置的「访客文件目录」。写入档位可新建 / 保存 / 重命名 / 删除。.kb / .kbdb 等知识库数据文件始终不经过这条文件通道。' : 'The web page has no local files of its own; when enabled the host does the work and only inside the Guest files folder set on the Share tab. KB data files are never served through this file channel.'">{{ store.locales=='zh'?'文件访问' : 'File access' }}</label>
         <select v-model="guest.guestFs" class="perm-hint" @change="store.saveConfig()">
           <option v-for="o in LAN_GUEST_FS_OPTIONS" :key="o.value" :value="o.value">
             {{ store.locales=='zh' ? o.zh : o.en }}
@@ -1305,6 +1304,15 @@ onBeforeUnmount(() => {
 }
 .lan-copy-btn:hover { background: var(--menuActiveColor); }
 .lan-copy-btn:active { opacity: 0.7; }
+.lan-kb-overview { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.lan-kb-overview-row {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 6px 8px; border: 1px solid var(--borderColor); border-radius: 5px;
+  background: var(--menuColor); font-size: 11px;
+}
+.lan-kb-overview-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-kb-overview-count { flex: 0 0 auto; font-size: 10px; opacity: .55; }
+.lan-kb-overview-stop { flex: 0 0 auto; height: 22px; padding: 0 7px; font-size: 10px; }
 
 /* ====== 配置描述 ====== */
 .config-description { flex: 1; font-size: 10px; color: var(--fontColor); opacity: 0.7; margin-left: 5px; }

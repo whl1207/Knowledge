@@ -18,6 +18,7 @@
 
 // ---------------- 运行时懒加载 MCP Server SDK ----------------
 import * as fs from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 interface ServerSdkBundle {
   Server: any
@@ -65,6 +66,9 @@ const DEFAULT_STATEMENT_TIMEOUT_MS = 30000 // 单条 SQL 超时（默认 30s）
 const MAX_STATEMENT_TIMEOUT_MS = 3_600_000 // 单条 SQL 超时上限（1 小时；需要更长请优化查询/走专门作业）
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000
 const CELL_MAX_CHARS = 120 // 表格单元格最大字符数
+
+/** 当前 MCP 调用的取消信号（由 CallTool handler 注入；直接调用 executeTool 时为空） */
+const queryAbortStore = new AsyncLocalStorage<AbortSignal | undefined>()
 
 function str(v: any): string {
   return typeof v === 'string' ? v : v == null ? '' : String(v)
@@ -348,7 +352,37 @@ async function withClient<T>(fn: (client: any, s: PgSettings) => Promise<T>): Pr
 }
 
 async function queryRows(client: any, text: string, values: any[] = []): Promise<{ fields: string[]; rows: any[][] }> {
-  const res = await client.query({ text, values, rowMode: 'array' })
+  const signal = queryAbortStore.getStore()
+  if (signal?.aborted) throw new Error('查询已取消（MCP 调用超时或客户端取消）')
+  const pg = await getPg()
+  // 使用显式 Query 对象：MCP 超时/取消时可以用 client.cancel 停止正在跑或排队中的 SQL，
+  // 避免连接被仍在执行的长查询占住，导致后续所有 pg_query 一起排队超时。
+  const res: any = await new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (err: any, result?: any) => {
+      if (settled) return
+      settled = true
+      if (signal) signal.removeEventListener('abort', onAbort)
+      if (err) reject(err)
+      else resolve(result)
+    }
+    const query: any = new pg.Query(
+      { text, values, rowMode: 'array' },
+      undefined,
+      (err: any, result: any) => finish(err, result),
+    )
+    const onAbort = () => {
+      try { client.cancel(client, query) } catch { /* 取消尽力而为 */ }
+      finish(new Error('查询已取消（MCP 调用超时或客户端取消）'))
+    }
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    if (!settled) {
+      try { client.query(query) } catch (e) { finish(e) }
+    }
+  })
   const fields: string[] = Array.isArray(res?.fields) ? res.fields.map((f: any) => str(f?.name)) : []
   const rows: any[][] = Array.isArray(res?.rows) ? res.rows : []
   return { fields, rows }
@@ -2031,11 +2065,11 @@ async function ensureServer(): Promise<any> {
       )
       const tools = toolDefinitions()
       server.setRequestHandler(sdk.ListToolsRequestSchema, async () => ({ tools }))
-      server.setRequestHandler(sdk.CallToolRequestSchema, async (req: any) => {
+      server.setRequestHandler(sdk.CallToolRequestSchema, async (req: any, extra?: any) => {
         const toolName = String(req?.params?.name || '')
         const args = req?.params?.arguments && typeof req.params.arguments === 'object' ? req.params.arguments : {}
         try {
-          const text = await executeTool(toolName, args)
+          const text = await queryAbortStore.run(extra?.signal, () => executeTool(toolName, args))
           return { content: [{ type: 'text', text }] }
         } catch (err: any) {
           return { isError: true, content: [{ type: 'text', text: `查询失败：${err?.message || String(err)}` }] }

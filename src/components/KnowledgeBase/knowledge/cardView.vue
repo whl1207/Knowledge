@@ -152,6 +152,12 @@ const historyLabel = (action: string) => {
       <div class="kt-btn" v-if="isBatchReasoning" :title="store.locales == 'zh' ? '停止批量推理' : 'Stop batch reasoning'" @click="onStopBatch && onStopBatch()"><i class="fa fa-stop"></i></div>
       <div class="kt-btn" style="color:#F56C6C;" :title="store.locales == 'zh' ? '清空本体/百科：删除全部实体（即百科条目）及其实体间关系与派生的社区（无法撤销）' : 'Clear ontology/encyclopedia: remove all entities, their relations and derived communities (cannot be undone)'" @click="onClearOntology && onClearOntology()"><i class="fa fa-trash"></i></div>
       <span class="kt-spacer"></span>
+      <div class="cv-filterbar">
+        <button v-for="f in filterItems" :key="f.key" class="cv-filter" :class="{ active: statusFilter === f.key }" @click="statusFilter = f.key">
+          {{ zh() ? f.label : ({ all: 'All', pending: 'Pending', verified: 'Verified', disputed: 'Disputed', 'needs-review': 'Needs review', 'no-evidence': 'No evidence' } as any)[f.key] }}
+          <b>{{ filterCount(f.key) }}</b>
+        </button>
+      </div>
       <span v-if="filteredEntityCards.length !== entityCards.length" class="kt-label">
         {{ store.locales == 'zh' ? `显示 ${filteredEntityCards.length}/${entityCards.length}` : `Showing ${filteredEntityCards.length}/${entityCards.length}` }}
       </span>
@@ -160,14 +166,6 @@ const historyLabel = (action: string) => {
         <span>{{ batchReasoningProgressText }}</span>
         <i class="fa fa-spinner fa-spin"></i>
       </span>
-    </div>
-
-    <!-- 核对状态筛选（在关键词搜索结果内再按证据/核对状态收窄） -->
-    <div class="cv-filterbar">
-      <button v-for="f in filterItems" :key="f.key" class="cv-filter" :class="{ active: statusFilter === f.key }" @click="statusFilter = f.key">
-        {{ zh() ? f.label : ({ all: 'All', pending: 'Pending', verified: 'Verified', disputed: 'Disputed', 'needs-review': 'Needs review', 'no-evidence': 'No evidence' } as any)[f.key] }}
-        <b>{{ filterCount(f.key) }}</b>
-      </button>
     </div>
 
     <!-- 卡片内容区域 -->
@@ -483,10 +481,11 @@ const historyLabel = (action: string) => {
 .view-link { color: #2196F3; }
 
 /* P0：证据、核对状态与变更记录 */
-.cv-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 5px 8px; border-bottom: 1px solid var(--borderColor); flex-shrink: 0; }
-.cv-filter { border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 11px; padding: 1px 8px; font-size: 10px; cursor: pointer; }
+.kt-toolbar > .kt-search { flex: 1 1 180px; min-width: 110px; max-width: 320px; }
+.cv-filterbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; padding: 0; border: 0; flex: 0 0 auto; }
+.cv-filter { display: inline-flex; align-items: center; height: 29px; border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 5px; padding: 0 8px; font-size: 10.5px; white-space: nowrap; flex: 0 0 auto; cursor: pointer; }
 .cv-filter b { margin-left: 3px; font-weight: 600; opacity: .8; }
-.cv-filter.active { color: #2196F3; border-color: #2196F3; background: rgba(33, 150, 243, .1); }
+.cv-filter.active { color: var(--fontActiveColor); border-color: var(--fontActiveColor); background: var(--menuActiveColor); }
 .card-status { display: inline-flex; align-items: center; font-size: 9px; line-height: 1.5; padding: 1px 6px; border-radius: 8px; border: 1px solid transparent; white-space: nowrap; }
 .st-verified { color: #4CAF50; background: rgba(76, 175, 80, .12); border-color: rgba(76, 175, 80, .45); }
 .st-unverified { color: #2196F3; background: rgba(33, 150, 243, .1); border-color: rgba(33, 150, 243, .4); }

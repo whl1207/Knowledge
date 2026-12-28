@@ -16,6 +16,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isLanProtectedKbPath } from '@/shared/lanSharing'
 
 export interface LanFsContext {
   /** 允许访问的根目录（主机共享目录）；为空表示未配置 → 一律拒绝 */
@@ -67,6 +68,16 @@ export function resolveInRoot(root: string, raw: string): string | null {
   // 相对路径按共享目录解析；绝对路径原样归一化（随后仍要过围栏）
   const abs = path.resolve(path.isAbsolute(p) ? p : path.join(rootAbs, p))
   if (abs !== rootAbs && !abs.startsWith(rootAbs + path.sep)) return null
+  // 知识库数据文件及其向量库只能走 /api/kb/* 的成员 ACL 通道，
+  // 不能借「访客文件」接口按目录批量读取或写入。
+  if (isLanProtectedKbPath(abs)) return null
+  // 符号链接可能把普通文件名指向共享根之外 / 指向 .kb；对已存在路径再按真实路径校验一次。
+  try {
+    const realRoot = fs.realpathSync(rootAbs)
+    const realAbs = fs.realpathSync(abs)
+    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) return null
+    if (isLanProtectedKbPath(realAbs)) return null
+  } catch { /* 目标尚未创建（写新文件）：继续走词法围栏，创建后仍会受同样检查 */ }
   return abs
 }
 
@@ -159,6 +170,7 @@ function buildTree(root: string, abs: string, depth: number, budget?: TreeBudget
   } catch {
     return []
   }
+  entries = entries.filter((ent) => !isLanProtectedKbPath(ent.name))
   const out: TreeNode[] = []
   for (const ent of entries) {
     if (budget && budget.nodes >= budget.maxNodes) {
@@ -218,7 +230,7 @@ function readDirPage(root: string, abs: string, offsetRaw: unknown, limitRaw: un
   } catch (e: any) {
     return { ok: true, entries: [], total: 0, truncated: false, error: e?.code || String(e?.message || e) }
   }
-  const visible = entries.filter((ent) => !SKIP_ENTRIES.has(ent.name.toLowerCase()))
+  const visible = entries.filter((ent) => !SKIP_ENTRIES.has(ent.name.toLowerCase()) && !isLanProtectedKbPath(ent.name))
   visible.sort((a, b) => {
     const ad = a.isDirectory() ? 0 : 1
     const bd = b.isDirectory() ? 0 : 1
@@ -286,6 +298,7 @@ function searchNames(root: string, roots: string[], keyword: string, opts: any) 
       scanned++
       const lower = ent.name.toLowerCase()
       const childAbs = path.join(abs, ent.name)
+      if (isLanProtectedKbPath(childAbs)) continue
       if (ent.isDirectory()) {
         if (SKIP_ENTRIES.has(lower) || SEARCH_SKIP_DIRS.has(lower)) continue
         if (depth + 1 < maxDepth) stack.push({ abs: childAbs, depth: depth + 1 })
@@ -367,6 +380,7 @@ function searchFiles(root: string, abs: string, keyword: string, out: TreeNode[]
   for (const ent of entries) {
     if (SKIP_ENTRIES.has(ent.name.toLowerCase())) continue
     const childAbs = path.join(abs, ent.name)
+    if (isLanProtectedKbPath(childAbs)) continue
     if (ent.isDirectory()) {
       searchFiles(root, childAbs, keyword, out, depth - 1)
       continue

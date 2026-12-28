@@ -223,6 +223,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, Math.max(0, ms)))
 }
 
+/** 可被 AbortSignal 中断的等待：MCP 客户端超时/取消后必须立刻释放会话操作队列 */
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms)
+  if (signal.aborted) return Promise.reject(new Error('浏览器操作已取消（用户停止或超时）'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('浏览器操作已取消（用户停止或超时）'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, Math.max(0, ms))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error('浏览器操作已取消（用户停止或超时）')
 }
@@ -2421,9 +2438,11 @@ class BrowserAgentService {
             }
           }
           case 'browser_wait': {
-            const ms = Math.max(0, Math.min(3_600_000, Number(args?.ms) || 1000))
+            // 兼容模型/外部客户端常用的别名；缺少 ms 时曾静默落回默认 1000ms
+            const rawWait = args?.ms ?? args?.time ?? args?.timeout_ms ?? args?.timeoutMs ?? args?.duration_ms ?? args?.durationMs
+            const ms = Math.max(0, Math.min(3_600_000, Number(rawWait) || 1000))
             assertNotAborted(signal)
-            await sleep(ms)
+            await sleepAbortable(ms, signal)
             assertNotAborted(signal)
             return { text: `已等待 ${ms}ms（固定等待；能观察到具体条件时优先用 extract_text / list_tabs 确认页面状态，而不是盲等）` }
           }
@@ -3299,14 +3318,15 @@ class BrowserAgentService {
     )
     const tools = this.toolDefinitions()
     server.setRequestHandler(sdk.ListToolsRequestSchema, async () => ({ tools }))
-    server.setRequestHandler(sdk.CallToolRequestSchema, async (req: any) => {
+    server.setRequestHandler(sdk.CallToolRequestSchema, async (req: any, extra?: any) => {
       const name = String(req?.params?.name || '')
       const args = (req?.params?.arguments && typeof req.params.arguments === 'object') ? req.params.arguments : {}
       try {
         // 内置 mcp_call 路径：ALS 提供发起调用的 agent 会话 id；外部 HTTP 客户端没有本进程
         // 调用栈，归到独立 owner（其标签不会混进桌面 agent 的会话回收）。
         const owner = currentMcpOwner() || 'external:mcp'
-        const result = await this.executeTool(name, args, { owner })
+        // extra.signal 由 MCP SDK 在客户端超时/取消时触发，长等待必须能中断并释放 owner 队列
+        const result = await this.executeTool(name, args, { owner, signal: extra?.signal })
         const content: any[] = [{ type: 'text', text: result.text }]
         for (const img of result.images || []) {
           content.push({ type: 'image', data: img.data, mimeType: img.mime })

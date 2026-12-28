@@ -9364,8 +9364,8 @@ onBeforeUnmount(() => {
                     <i class="fa fa-save"></i><span>{{ zh ? '保存' : 'Save' }}</span>
                 </button>
                 <div class="mt-config-btns">
-                    <button class="mt-config-btn" :class="{ active: viewMode === 'set' && configGroup === 'knowledgebase' }" :title="zh ? '版本' : 'Versions'" @click="openConfig('knowledgebase')">
-                        <i class="fa fa-database"></i><span>{{ zh ? '版本' : 'Versions' }}</span>
+                    <button class="mt-config-btn" :class="{ active: viewMode === 'set' && configGroup === 'knowledgebase' }" :title="zh ? '版本与共享' : 'Versions & sharing'" @click="openConfig('knowledgebase')">
+                        <i class="fa fa-database"></i><span>{{ zh ? '版本与共享' : 'Versions & sharing' }}</span>
                     </button>
                     <button class="mt-config-btn" :class="{ active: viewMode === 'set' && configGroup === 'strategy' }" :title="zh ? '策略' : 'Strategies'" @click="openConfig('strategy')">
                         <i class="fa fa-cubes"></i><span>{{ zh ? '策略' : 'Strategies' }}</span>

@@ -17,6 +17,7 @@ import * as path from 'node:path'
 import type { ToolExecutionContext, ToolResult } from '@/types/tool'
 import { compileFileGlobs, globToRegExp, matchesFileGlob } from '@/shared/globMatch'
 import { formatGlobText, formatGrepText, type GrepHitText } from '@/shared/searchText'
+import { isLanProtectedKbPath } from '@/shared/lanSharing'
 
 const IGNORE_DIRS = new Set([
   'node_modules', '.git', '.svn', '.hg', 'dist', 'dist-electron', 'release',
@@ -51,6 +52,8 @@ export interface FileSearchOptions {
   maxFileSizeMB?: number
   includeHidden?: boolean
   respectGitignore?: boolean
+  /** 局域网访客会话：跳过 .kb / .kbdb，知识库只能走受 ACL 控制的 kb_search */
+  excludeProtectedKb?: boolean
   signal?: AbortSignal
 }
 
@@ -69,6 +72,7 @@ export interface GlobOptions {
   maxResults?: number
   includeHidden?: boolean
   respectGitignore?: boolean
+  excludeProtectedKb?: boolean
   signal?: AbortSignal
 }
 
@@ -191,6 +195,7 @@ export async function searchFilesInRoot(opts: FileSearchOptions): Promise<ToolRe
 
   const searchFile = async (abs: string, rel: string): Promise<void> => {
     if (shouldStop()) return
+    if (opts.excludeProtectedKb && isLanProtectedKbPath(abs)) return
     const ext = path.extname(abs).toLowerCase()
     if (BINARY_EXT.has(ext)) return
     if (!matchesPatterns(rel, patterns)) return
@@ -336,6 +341,7 @@ export async function globFilesInRoot(opts: GlobOptions): Promise<ToolResult> {
       { includeHidden: opts.includeHidden === true, ignoreRules, signal: opts.signal },
       async (abs, rel) => {
         if (shouldStop()) return
+        if (opts.excludeProtectedKb && isLanProtectedKbPath(abs)) return
         if (!matchesFileGlob(rel, pattern)) return
         try {
           const st = await fs.promises.stat(abs)

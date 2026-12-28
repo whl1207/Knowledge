@@ -255,7 +255,7 @@ export interface ChatConfig {
   /** 浏览器模式（LAN 共享）下知识库退化为上传文件内容 */
   kbFiles?: Array<{ name: string; content: string; charCount: number }>
   /** 浏览器模式（LAN 共享）：使用主机「局域网共享→知识库目录」中的现有 .kb（只存引用，不落盘内容） */
-  sharedKb?: { name: string; size?: number }
+  sharedKb?: { id?: string; name: string; size?: number; permission?: string }
   workflowPath?: string
   workflowData?: DslDocument
   /** Agent 预设模式：选中的预设 id（mode='agent' 时生效） */

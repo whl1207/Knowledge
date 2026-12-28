@@ -10,6 +10,7 @@ import { buildLanEmbedPayload, buildLanLlmPayload, buildLanModelSourcesPayload }
 import { buildGuestAgentProfiles } from '@/platform/lanGuestAgents'
 import { getSkillManager } from '@/services/agentSkills'
 import { defaultLanGuestPolicy, effectiveGuestTools, LAN_GUEST_GENERAL_AGENT } from '@/shared/lanGuest'
+import { defaultLanSharingConfig, normalizeLanSharingConfig } from '@/shared/lanSharing'
 import { getPlatform, hasCapability } from '@/platform'
 
 /** 下发一次完整策略（无宿主能力的环境直接返回 false，不抛错） */
@@ -34,6 +35,7 @@ export async function pushLanGuestPolicy(store: any): Promise<boolean> {
     ) ?? null
   const payload = JSON.parse(JSON.stringify({
     policy: guest,
+    sharing: normalizeLanSharingConfig(store?.lan?.sharing || defaultLanSharingConfig()),
     llm: buildLanLlmPayload(store, guest),
     // 主机可用的模型来源（网页端据此对齐来源开关 / 地址 / 模型；见 buildLanModelSourcesPayload）
     modelSources: buildLanModelSourcesPayload(store),
@@ -47,4 +49,21 @@ export async function pushLanGuestPolicy(store: any): Promise<boolean> {
   }))
   await getPlatform().host.lan.setGuest(payload)
   return true
+}
+
+/**
+ * 只下发知识库共享配置（不改动访客能力 / 模型 / 智能体档案）。
+ * 共享抽屉修改成员、角色、到期时间后调用，频率低、载荷小。
+ */
+export async function pushLanSharing(store: any): Promise<boolean> {
+  if (typeof window === 'undefined') return false
+  if (!hasCapability('host.lanShare')) return false
+  const sharing = normalizeLanSharingConfig(store?.lan?.sharing || defaultLanSharingConfig())
+  try {
+    await getPlatform().host.lan.setShares(JSON.parse(JSON.stringify(sharing)))
+    return true
+  } catch (e) {
+    console.warn('[lan-guest] 同步知识库共享配置失败:', e)
+    return false
+  }
 }

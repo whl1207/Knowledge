@@ -18,6 +18,7 @@
 import { buildAutonomousSystemPrompt, buildToolUsageContext, renderLoopSections } from './skill'
 import { mcpManager } from '@/platform/mcpManager'
 import { getSkillManager } from '@/services/agentSkills'
+import { aikmDsh } from '@/lib/aikmIpc'
 import type { McpTool } from '@/types/mcp'
 
 /** 技能简要信息（技能库清单 + 预设 selectedSkills 匹配用） */
@@ -67,6 +68,24 @@ export function buildWorkspaceHint(store: any, locales?: string, workspace?: str
 
 /** 已由本模块加载过的技能目录（幂等标记；目录变更后自动重载，空目录也不会逐行重扫） */
 const ensuredSkillPaths = new Set<string>()
+let skillChangeInvalidatorInstalled = false
+
+/**
+ * 订阅主进程技能目录的 watch 事件：SKILL.md 增删改后让下一次提示词组装重新拉取技能表。
+ * 之前只有设置里的技能管理页监听 skill:change，Home / 预设 / 批量等沿用旧 SkillManager 缓存，
+ * 导致修改 SKILL.md 后仍注入旧正文，只有重启（缓存在新进程里清空）才恢复。
+ */
+function installSkillChangeInvalidator(): void {
+  if (skillChangeInvalidatorInstalled || typeof window === 'undefined') return
+  const skills = (aikmDsh as any)?.skills
+  if (typeof skills?.onChange !== 'function') return
+  skillChangeInvalidatorInstalled = true
+  try {
+    skills.onChange(() => { ensuredSkillPaths.clear() })
+  } catch {
+    skillChangeInvalidatorInstalled = false
+  }
+}
 
 /**
  * 确保技能库已按当前 `store.skillsPath` 加载，返回「已启用技能」清单（含 path/body/content）。
@@ -82,6 +101,7 @@ const ensuredSkillPaths = new Set<string>()
  * 幂等且廉价：目录未变且已加载时直接复用内存中的技能表（批量逐行调用不会重复读盘）。
  */
 export async function ensureAgentSkills(store: any, opts: { force?: boolean } = {}): Promise<PromptSkillBrief[]> {
+  installSkillChangeInvalidator()
   const path = String(store?.skillsPath || '').trim()
   if (!path) return []
   const mgr = getSkillManager(store)

@@ -625,6 +625,14 @@ export interface LanShareApi {
   getGuest(): Promise<{ policy: any; info: any }>
   /** 下发访客策略（模式 / 预设白名单 / 工具 / 沙箱 / 并发 等） */
   setGuest(policy: any): Promise<{ success: boolean; policy?: any }>
+  /** 下发按知识库 / 按成员的共享授权（主进程执行） */
+  setShares(config: any): Promise<{ success: boolean; counts?: { members: number; kbs: number; grants: number } }>
+  /** 读取最近的主机共享访问审计 */
+  getAudit(limit?: number): Promise<{ success: boolean; events?: any[] }>
+  /** 当前知识库的共享贡献（待审核 / 已处理） */
+  getContributions(kbId?: string): Promise<{ success: boolean; items?: any[] }>
+  /** 主机审核一条贡献（批准 / 拒绝；批准时由主机界面写入工作区后带 savedPath） */
+  setContributionStatus(payload: { id: string; status: 'approved' | 'rejected'; savedPath?: string }): Promise<{ success: boolean; error?: string }>
   /** 设置共享知识库目录（网页端从该目录选择共享 .kb） */
   setKbDir(dir: string): Promise<{ success: boolean }>
   /** 设置用于共享库向量检索的嵌入配置 */
