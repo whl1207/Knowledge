@@ -30,6 +30,16 @@ export function isMediaFile(extension: string | undefined | null): boolean {
         .includes(extension?.toLowerCase().replace(/^\./, '') || '')
 }
 
+/** 是否为可转写的音频（视频容器暂不直接交给 WebAudio 解码） */
+export function isAudioFile(extension: string | undefined | null): boolean {
+    return ['mp3', 'wav', 'flac', 'aac', 'ogg', 'wma', 'm4a', 'opus', 'amr']
+        .includes(extension?.toLowerCase().replace(/^\./, '') || '')
+}
+
+export function isVideoFile(extension: string | undefined | null): boolean {
+    return isMediaFile(extension) && !isAudioFile(extension)
+}
+
 /** 去除 Markdown 正文顶部的 YAML frontmatter（--- ... ---），返回纯正文 */
 export function stripFrontmatter(content: string): string {
     if (!content || typeof content !== 'string') return content
@@ -71,7 +81,7 @@ export function isKbSidecarFile(path?: string | null): boolean {
 /** PDF/Word/图片 是否已规范化：给定文件列表中已存在同名 .md 文档 */
 export function hasCorrespondingMd(file: any, fileList: any[]): boolean {
     const ext = (file?.extension || '').toLowerCase()
-    if (!isPdfFile(ext) && !isWordFile(ext) && !isImageFile(ext)) return false
+    if (!isPdfFile(ext) && !isWordFile(ext) && !isImageFile(ext) && !isAudioFile(ext)) return false
     const targetPath = mdPathOf(file?.path || '')
     return fileList.some((f: any) =>
         (f.extension || '').toLowerCase() === '.md' && f.path === targetPath
@@ -81,7 +91,7 @@ export function hasCorrespondingMd(file: any, fileList: any[]): boolean {
 /** PDF/Word/图片 是否缺少同名 .md 文档（需要规范化，列表中红色标出） */
 export function isMissingMd(file: any, fileList: any[]): boolean {
     const ext = (file?.extension || '').toLowerCase()
-    if (!isPdfFile(ext) && !isWordFile(ext) && !isImageFile(ext)) return false
+    if (!isPdfFile(ext) && !isWordFile(ext) && !isImageFile(ext) && !isAudioFile(ext)) return false
     return !hasCorrespondingMd(file, fileList)
 }
 

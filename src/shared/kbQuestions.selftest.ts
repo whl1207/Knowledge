@@ -16,6 +16,7 @@ import {
   choiceLabelsOf,
   parseQuestionAnswerPairs,
   splitQuestionText,
+  keepQuestionsForBlocks,
 } from '@/shared/kbQuestions'
 
 export interface KbQuestionsCase {
@@ -159,6 +160,20 @@ export function runKbQuestionsSelfTest(): KbQuestionsCase[] {
     add('F3 新数据：文字答案保持不变', newQ.extraAnswer === '粒线体')
     add('F4 标签集合解析', choiceLabelsOf('A,C', { A: '甲', B: '乙', C: '丙' }).join(',') === 'A,C')
     add('F5 非选择题不改变', normalizeQuestionAnswerFields({ id: 'q3', text: 't', extraAnswer: '自由文本' } as any).extraAnswer === '自由文本')
+  }
+
+  // ==================== G. 重新切片后的问题保留 ====================
+  {
+    const oldQuestions: any[] = [
+      { id: 'q1', srcBlockId: 'b1', answerBlocks: [{ blockId: 'b1' }] },
+      { id: 'q2', srcBlockId: 'b2', answerBlocks: [{ blockId: 'b2' }] },
+      { id: 'q3', answerBlocks: [{ blockId: 'b3' }] },
+      { id: 'q4', answerBlocks: [] },
+    ]
+    const kept = keepQuestionsForBlocks(oldQuestions, ['b1', 'b2']).map((q) => q.id)
+    add('G1 内容未变切片的旧问题保留', kept.includes('q1') && kept.includes('q2'), kept.join(','))
+    add('G2 已删除切片的源问题与答案引用丢弃', !kept.includes('q3'), kept.join(','))
+    add('G3 无切片来源的手动问题保留', kept.includes('q4'), kept.join(','))
   }
 
   return cases

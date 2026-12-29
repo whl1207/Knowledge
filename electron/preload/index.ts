@@ -237,11 +237,11 @@ const dsh = {
     subagents(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot> {
       return invokeIpc('agent:subagents', { id })
     },
-    subagentTranscript(id: string): Promise<Array<{ role: string; content: string; name?: string }>> {
+    subagentTranscript(id: string): Promise<import('@/shared/subagentCatalog').SubagentTranscriptMessage[]> {
       return invokeIpc('agent:subagent-transcript', { id })
     },
-    resumeSubagent(parentId: string, childId: string, message: string): Promise<any> {
-      return invokeIpc('agent:resume-subagent', { parentId, childId, message })
+    resumeSubagent(parentId: string, childId: string, message: string, options?: { runtime?: any; wait?: boolean }): Promise<any> {
+      return invokeIpc('agent:resume-subagent', { parentId, childId, message, ...(options || {}) })
     },
     closeSubagent(parentId: string, childId: string): Promise<any> {
       return invokeIpc('agent:close-subagent', { parentId, childId })

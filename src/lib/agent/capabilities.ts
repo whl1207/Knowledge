@@ -68,7 +68,7 @@ export const CAPABILITY_TOOL_SLOTS: CapabilityToolSlot[] = [
       'browser_wait', 'browser_run',
     ],
   },
-  { key: 'runSubagent', tools: ['run_subagent', 'resume_subagent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'] },
+  { key: 'runSubagent', tools: ['run_subagent', 'resume_subagent', 'send_agent_message', 'wait_agent', 'interrupt_agent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'] },
   { key: 'skills', tools: ['skill'] },
 ]
 
@@ -181,7 +181,9 @@ export function toolsFromCapabilities(
     }
     // 子代理整族一起开：run_subagent 的后台模式要靠 job_output 收结果、job_kill 停止，
     // 只开 run_subagent 会让模型拿到一个永远收不到结果的 jobId。
-    if (set.has('run_subagent')) { set.add('job_output'); set.add('job_kill') }
+    if (set.has('run_subagent')) {
+      set.add('job_output'); set.add('job_kill'); set.add('send_agent_message'); set.add('wait_agent'); set.add('interrupt_agent')
+    }
     if (opts.includeMcp === false) set.delete('mcp_call')
     let out = withPluginTools(Array.from(set))
     if (opts.env) out = applyToolGates(out, opts.env, opts.zh !== false)

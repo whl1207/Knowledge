@@ -1927,7 +1927,7 @@
         />
       </template>
       <template #subagents>
-        <ChatDockSubagents :agent-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
+        <ChatDockSubagents :agent-id="currentChat.agentSessionId || ''" :runtime="subagentResumeRuntime" :zh="store.locales == 'zh'" />
       </template>
       <template #cua>
         <ChatDockCua :root-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
@@ -3231,15 +3231,31 @@ const EXTERNAL_GROUP_KEY = '__external_sessions__'
 const mcpRunStatusTable = ref<Record<string, { status?: string }>>({})
 const mcpRunStatusReady = ref(false)
 let mcpRunStatusTimer: ReturnType<typeof setInterval> | null = null
-const refreshMcpRunStatus = async () => {
+const fetchMcpRunStatusTable = async (): Promise<Record<string, { status?: string }> | null> => {
   try {
     const table = await mcpManager.getAgentStatusTable()
-    mcpRunStatusTable.value = table && typeof table === 'object' ? table : {}
-    mcpRunStatusReady.value = true
+    return table && typeof table === 'object' ? table : {}
   } catch {
+    return null
+  }
+}
+const refreshMcpRunStatus = async () => {
+  const table = await fetchMcpRunStatusTable()
+  if (table) {
+    mcpRunStatusTable.value = table
+    mcpRunStatusReady.value = true
+  } else {
     // 旧主进程未提供状态表时保留 isGenerating 兜底，不能把运行中误判成空闲。
     mcpRunStatusReady.value = false
   }
+}
+/** 以主进程状态表判断 MCP 会话是否仍运行/排队；读不到时退回本地标记 */
+const isMcpChatActiveOnHost = async (chat: any): Promise<boolean> => {
+  if (chat?.mcpOrigin !== true) return chat?.isGenerating === true
+  const table = await fetchMcpRunStatusTable()
+  if (!table) return chat?.isGenerating === true
+  const status = String(table[String(chat?.id || '')]?.status || '')
+  return status === 'running' || status === 'queued'
 }
 const isMcpChatRunning = (chat: any): boolean => {
   if (!mcpRunStatusReady.value) return chat?.isGenerating === true
@@ -8639,6 +8655,36 @@ const staleMcpChatIds = new Set<string>()
 let startupStaleReconciled = false
 
 /**
+ * 清理 MCP 会话本地遗留的运行态。
+ * 索引/日志之间可能存在时序差：列表已显示完成，但正文里的 isGenerating 或
+ * assistant.isExecuting 仍是旧的 true。它只能影响 UI，不能当成主进程仍在运行。
+ */
+function clearMcpChatRunningFlags(chat: any): boolean {
+  if (!chat || chat.mcpOrigin !== true) return false
+  let changed = false
+  if (chat.isGenerating === true) {
+    chat.isGenerating = false
+    changed = true
+  }
+  if (chat.online === true) {
+    chat.online = false
+    changed = true
+  }
+  for (const msg of Array.isArray(chat.messages) ? chat.messages : []) {
+    if (msg?.role !== 'assistant') continue
+    if (msg.isExecuting !== true && msg.streaming !== true && msg.stopping !== true) continue
+    msg.isExecuting = false
+    msg.streaming = false
+    msg.stopping = false
+    if (!msg.content && !(Array.isArray(msg.executionUnits) && msg.executionUnits.length)) {
+      msg.content = store.locales === 'zh' ? '（MCP 任务已结束）' : '(MCP task ended)'
+    }
+    changed = true
+  }
+  return changed
+}
+
+/**
  * P1 懒加载：索引里的聊天只有 meta + messages: []。
  * 切到某个聊天时再读它的 JSONL，并把完整对象替换回 chats 数组。
  */
@@ -8657,6 +8703,10 @@ async function hydrateChat(chat: any, opts?: { window?: boolean; windowBytes?: n
     _messageCount: undefined,
     _lastMessageAt: undefined,
     __windowed: opts?.window === true && full.__windowed !== false,
+  }
+  // 列表索引已由主进程收口为完成时，不能让旧日志里的运行标记把会话“点回运行中”。
+  if (chat.mcpOrigin === true && chat.isGenerating !== true) {
+    clearMcpChatRunningFlags(merged)
   }
   if (staleMcpChatIds.has(id)) {
     staleMcpChatIds.delete(id)
@@ -8688,6 +8738,9 @@ async function hydrateChatFull(chat: any): Promise<any> {
   const id = String(chat.id || '')
   const full = await loadChatById(id)
   if (!full) return chat
+  if (chat.mcpOrigin === true && chat.isGenerating !== true) {
+    clearMcpChatRunningFlags(full)
+  }
   full.draft = chat.draft ?? full.draft
   full.__windowed = false
   delete full.__hasMoreHistory
@@ -8713,6 +8766,9 @@ async function loadEarlierHistory(): Promise<void> {
   try {
     const next = await loadChatWindowById(id, nextBytes)
     if (!next) return
+    if (chat.mcpOrigin === true && chat.isGenerating !== true) {
+      clearMcpChatRunningFlags(next)
+    }
     next.draft = chat.draft ?? next.draft
     const index = chats.value.findIndex((c: any) => String(c?.id) === id)
     if (index < 0) return
@@ -9164,11 +9220,16 @@ const deleteChat = async (index: number) => {
   const deletingChat = chats.value[index]
   // MCP 会话的写盘权在主进程；运行中删除会被主进程收尾时重新写回，
   // 表现为“删了又出现”。先等它完成（或停止）再删。
-  if (deletingChat?.mcpOrigin === true && deletingChat.isGenerating === true) {
-    ElMessage.warning(store.locales == 'zh'
-      ? 'MCP 会话仍在运行，请等待完成或停止后再删除'
-      : 'This MCP session is still running. Wait for it to finish or stop it before deleting.')
-    return
+  if (deletingChat?.mcpOrigin === true) {
+    const mcpActive = await isMcpChatActiveOnHost(deletingChat)
+    if (mcpActive) {
+      ElMessage.warning(store.locales == 'zh'
+        ? 'MCP 会话仍在运行或排队，请等待完成或停止后再删除'
+        : 'This MCP session is still running or queued. Wait for it to finish or stop it before deleting.')
+      return
+    }
+    clearMcpChatRunningFlags(deletingChat)
+    detachMcpMirrorForChat(String(deletingChat.id))
   }
   if (deletingChat && (deletingChat.messages || []).some(
     (m: any) => m?.role === 'assistant' && m?.executionType === 'skill' && m?.isExecuting
@@ -9221,11 +9282,16 @@ const archiveChatFromSidebarMenu = async () => {
   let chat: any = chats.value[index]
   hideChatNavMenu()
   if (!chat) return
-  if (chat.mcpOrigin === true && chat.isGenerating === true) {
-    ElMessage.warning(store.locales == 'zh'
-      ? 'MCP 会话仍在运行，请等待完成或停止后再归档'
-      : 'This MCP session is still running. Wait for it to finish or stop it before archiving.')
-    return
+  if (chat.mcpOrigin === true) {
+    const mcpActive = await isMcpChatActiveOnHost(chat)
+    if (mcpActive) {
+      ElMessage.warning(store.locales == 'zh'
+        ? 'MCP 会话仍在运行或排队，请等待完成或停止后再归档'
+        : 'This MCP session is still running or queued. Wait for it to finish or stop it before archiving.')
+      return
+    }
+    clearMcpChatRunningFlags(chat)
+    detachMcpMirrorForChat(String(chat.id))
   }
   // 索引项只有摘要（_lazy）时 saveChats 会跳过它，归档就写不进磁盘；
   // MCP 会话默认就是懒加载项，所以先补全再改 archived。
@@ -9244,8 +9310,12 @@ const archiveChatFromSidebarMenu = async () => {
 /** 右键分组头：归档已完成的会话；运行中的会话跳过，不阻塞整组操作。 */
 const archiveGroupFromSidebarMenu = async () => {
   const candidates = chatNavMenuGroupChats.value.filter((c: any) => c && c.archived !== true)
-  const running = candidates.filter((c: any) => c.isGenerating === true)
-  const targets = candidates.filter((c: any) => c.isGenerating !== true)
+  const mcpStatus = await fetchMcpRunStatusTable()
+  const isActive = (chat: any) => chat?.mcpOrigin === true && mcpStatus
+    ? ['running', 'queued'].includes(String(mcpStatus[String(chat.id)]?.status || ''))
+    : chat?.isGenerating === true
+  const running = candidates.filter(isActive)
+  const targets = candidates.filter((c: any) => !isActive(c))
   hideChatNavMenu()
   if (!targets.length) {
     ElMessage.warning(store.locales == 'zh'
@@ -9258,6 +9328,10 @@ const archiveGroupFromSidebarMenu = async () => {
     let chat: any = chats.value.find((c: any) => String(c?.id) === id)
     if (!chat) continue
     if (chat._lazy === true) chat = await hydrateChat(chat)
+    if (chat.mcpOrigin === true) {
+      clearMcpChatRunningFlags(chat)
+      detachMcpMirrorForChat(id)
+    }
     chat.archived = true
   }
   saveChats()
@@ -9271,8 +9345,12 @@ const archiveGroupFromSidebarMenu = async () => {
 /** 右键分组头：删除已完成的会话；运行中的会话保留，避免主进程收尾又写回。 */
 const deleteGroupFromSidebarMenu = async () => {
   const all = chatNavMenuGroupChats.value.slice()
-  const running = all.filter((c: any) => c?.isGenerating === true)
-  const targets = all.filter((c: any) => c?.isGenerating !== true)
+  const mcpStatus = await fetchMcpRunStatusTable()
+  const isActive = (chat: any) => chat?.mcpOrigin === true && mcpStatus
+    ? ['running', 'queued'].includes(String(mcpStatus[String(chat.id)]?.status || ''))
+    : chat?.isGenerating === true
+  const running = all.filter(isActive)
+  const targets = all.filter((c: any) => !isActive(c))
   hideChatNavMenu()
   if (!targets.length) {
     ElMessage.warning(store.locales == 'zh'
@@ -9292,6 +9370,11 @@ const deleteGroupFromSidebarMenu = async () => {
   } catch { return }
   const selectedId = String(currentChat.value?.id || '')
   const ids = new Set(targets.map((c: any) => String(c.id)))
+  for (const chat of targets) {
+    if (chat?.mcpOrigin !== true) continue
+    clearMcpChatRunningFlags(chat)
+    detachMcpMirrorForChat(String(chat.id))
+  }
   chats.value = (chats.value || []).filter((c: any) => !ids.has(String(c?.id)))
   for (const id of ids) void deleteChatById(id)
   if (!chats.value.length) chats.value = [createNewChatData()]
@@ -10141,12 +10224,35 @@ const {
   },
 })
 
+/**
+ * 子智能体离线续聊所需的当前模型连接参数：父 Agent 不在内存（应用重启 / 切走后回收）时，
+ * 右侧栏仍可凭它冷恢复子会话；密钥只在渲染层→主进程 IPC 中传递，不写入子代理目录。
+ */
+const subagentResumeRuntime = computed(() => {
+  try {
+    const chat = currentChat.value as any
+    const llmType = String(chat?.config?.llmType || store.AIconfig?.llm?.type || '')
+    if (!llmType) return undefined
+    const { provider, config, llmConfig } = buildAgentProviderConfig(llmType, chat)
+    return { provider, config, llmConfig, mcpServerConfigs: store.mcpServers || [] }
+  } catch {
+    return undefined
+  }
+})
+
 // ==================== MCP 会话实时镜像 ====================
 // MCP 运行在主进程，不经过 Home 的发送路径；打开 MCP 会话时挂到 agentBridge，
 // 复用普通智能体的步骤投影（思考/工具/正文）实时刷新，而不是等最终回复。
 // 记录“挂到哪个 chat 对象”而不只是 chatId：chats-changed 会替换数组对象，
 // 只按 id 去重会让镜像继续更新旧对象，新打开/新渲染的 MCP 会话看不到步骤。
 const mcpMirrorAttached = new Map<string, { chat: any; viewId: string; timer?: ReturnType<typeof setTimeout> | null }>()
+function detachMcpMirrorForChat(chatId: string): void {
+  const entry = mcpMirrorAttached.get(chatId)
+  if (!entry) return
+  if (entry.timer) clearTimeout(entry.timer)
+  detachAgentFromChat(entry.viewId)
+  mcpMirrorAttached.delete(chatId)
+}
 const attachOneMcpMirror = async (chat: any) => {
   // 索引里的 MCP 会话是懒加载项：必须先补齐正文，否则 attach 后的步骤/统计
   // 会被 saveChats 的 _lazy 过滤跳过，刷新后又只剩最终正文。
@@ -10156,6 +10262,16 @@ const attachOneMcpMirror = async (chat: any) => {
   const viewId = String(chat?.agentSessionId || '')
   if (!chat?.mcpOrigin || !viewId) return
   const attached = mcpMirrorAttached.get(String(chat.id))
+  // 以主进程状态表为准：已完成/已回收的会话只读打开，不重新挂实时投影。
+  // 不能因为本地遗留了 isGenerating=true 就把它重新当成运行中。
+  const activeOnHost = await isMcpChatActiveOnHost(chat)
+  if (!activeOnHost) {
+    if (attached?.timer) clearTimeout(attached.timer)
+    if (attached) detachAgentFromChat(attached.viewId)
+    mcpMirrorAttached.delete(String(chat.id))
+    clearMcpChatRunningFlags(chat)
+    return
+  }
   if (attached && attached.chat === chat && attached.viewId === viewId) return
   if (attached?.timer) clearTimeout(attached.timer)
   let assistant: any = [...(chat.messages || [])].reverse().find((m: any) => m?.role === 'assistant')
@@ -10172,6 +10288,12 @@ const attachOneMcpMirror = async (chat: any) => {
       const snap: any = await mcpManager.getAgentSnapshot(viewId, entry.revision || 0)
       if (mcpMirrorAttached.get(String(chat.id)) !== entry) return
       if (!snap) {
+        const stillActive = await isMcpChatActiveOnHost(chat)
+        if (!stillActive) {
+          clearMcpChatRunningFlags(chat)
+          entry.timer = null
+          return
+        }
         if (!entry.fallbackTried && chat.isGenerating === true) {
           entry.fallbackTried = true
           try {
@@ -10238,8 +10360,7 @@ const attachOneMcpMirror = async (chat: any) => {
         chat.online = true
         entry.timer = setTimeout(() => { void tick() }, 500)
       } else {
-        chat.isGenerating = false
-        chat.online = false
+        clearMcpChatRunningFlags(chat)
         entry.timer = null
       }
     } catch {

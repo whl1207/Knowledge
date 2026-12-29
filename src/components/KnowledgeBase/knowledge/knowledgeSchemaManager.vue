@@ -51,7 +51,7 @@ async function removeType(t: KbEntityTypeDef) {
   const s = schema.value
   try {
     await ElMessageBox.confirm(
-      zh() ? `删除类型「${t.name}」？已使用它的百科条目会转为候选类型，不会丢失原文实体。` : `Delete type "${t.name}"? Existing entities will become type candidates; no entities are deleted.`,
+      zh() ? `删除类型「${t.name}」？已使用它的实体条目会转为候选类型，不会丢失原文实体。` : `Delete type "${t.name}"? Existing entities will become type candidates; no entities are deleted.`,
       zh() ? '删除类型' : 'Delete type', { type: 'warning', confirmButtonText: zh() ? '删除' : 'Delete', cancelButtonText: zh() ? '取消' : 'Cancel' })
   } catch { return }
   s.types = s.types.filter((x) => x !== t)

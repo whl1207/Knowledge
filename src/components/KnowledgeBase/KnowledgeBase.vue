@@ -19,15 +19,18 @@ import reviewView from '@/components/KnowledgeBase/knowledge/reviewView.vue'
 import ModuleNav from '@/components/KnowledgeBase/shell/ModuleNav.vue'
 import SectionListPage from '@/components/KnowledgeBase/shell/SectionListPage.vue'
 import KbGraphPreview from '@/components/KnowledgeBase/shell/KbGraphPreview.vue'
+import KbWikiView from '@/components/KnowledgeBase/KbWikiView.vue'
+import KbProcessingPanel from '@/components/KnowledgeBase/KbProcessingPanel.vue'
 import type { NavGroup } from '@/components/KnowledgeBase/shell/moduleNavTypes'
 import { getKbProcessingStatus, reportKbProcessingStatus } from '@/services/kbProcessing'
+import { addCustomWikiPage, copyKbWikiState, exportKbWikiState, getWikiOverride, importKbWikiState } from '@/services/kbWiki'
+import { compileMissingKbWikiPages } from '@/services/kbWikiCompile'
+import { generateKbWikiPages, type KbWikiCitation, type KbWikiPage } from '@/shared/kbWiki'
+import type { KbProcessJobView, KbProcessStageView, KbProcessStatView } from '@/shared/kbProcessView'
 import {
-  KB_STAGE_DEFS,
-  deriveKbHealth,
   deriveSavedKbStages,
+  effectiveKbJobState,
   normalizeKbProcessingPath,
-  type KbHealth,
-  type KbHealthKind,
   type KbJobState,
   type KbSavedSummary,
   type KbStageKey,
@@ -45,6 +48,7 @@ import {
   computeBlockQuestionVectors,
   choiceLabelsOf,
   normalizeQuestionAnswerFields,
+  keepQuestionsForBlocks,
 } from '@/shared/kbQuestions'
 import type { KbQuestion, QuestionAnswerRef } from '@/shared/kbQuestions'
 
@@ -73,7 +77,17 @@ import type { CommunityResult } from '@/shared/graphrag/community'
 import { collectCommunityContext } from '@/shared/graphrag/community'
 
 // KB 文件级通用工具（文件类型判定/规范化/格式化/Markdown 预处理），父壳与视图子组件共享
-import { isPdfFile, isWordFile, isImageFile, isMediaFile, stripFrontmatter, mdPathOf, hasCorrespondingMd, isKbSidecarFile } from '@/lib/kbFile'
+import { isPdfFile, isWordFile, isImageFile, isMediaFile, isAudioFile, stripFrontmatter, mdPathOf, hasCorrespondingMd, isKbSidecarFile } from '@/lib/kbFile'
+import {
+  OCR_MAX_IMAGE_SIDE,
+  llmConfigByKey,
+  loadOcrModelPref,
+  loadOcrSourcePref,
+  ocrImage,
+  prepareOcrImage,
+  rankOcrModels,
+} from '@/lib/knowFile/ocr'
+import { transcribeAudioBlob } from '@/services/asr/manager'
 import { closeVectorDbHandle, kbdbPathOf, getVectorDbInfo, buildVectorChunks, upsertVectorChunks, formatVectorBytes, hydrateBlockVectorsFromDb, deleteVectorDb, upsertFileVectorsToDb, reconcileVectorDb, replaceVectorDb, slimLegacyKb, type KbVectorDbInfo } from '@/lib/kbVectorDb'
 // 检索基础：余弦相似度等（单一实现，父壳与 headless/子组件共享）
 import { cosineSimilarity, ensureSideVectorsForStrategy, makeVectorDbSliceScorer } from '@/shared/kbRetrieval'
@@ -92,12 +106,13 @@ import {
 } from '@/shared/kbEvidence'
 import type { KbEvidenceRef, KbEvidenceVerification, KbKnowledgeOrigin, KbKnowledgeMeta, KbReviewEvent } from '@/shared/kbEvidence'
 import {
-  canonicalizeKbRelationType,
-  createDefaultKnowledgeSchema,
-  DEFAULT_KB_RELATION_TYPES_TEXT,
-  createKnowledgeSchemaFromLegacy,
-  formatKnowledgeSchemaForPrompt,
-  isKbRelationAllowed,
+canonicalizeKbRelationType,
+createDefaultKnowledgeSchema,
+DEFAULT_KB_RELATION_TYPES_TEXT,
+createKnowledgeSchemaFromLegacy,
+formatKnowledgeSchemaForPrompt,
+getKbRelationDisplayName,
+isKbRelationAllowed,
   normalizeKbEntityFacts,
   normalizeKnowledgeSchema,
   normalizeKbRelationCode,
@@ -108,6 +123,7 @@ import {
 import type { KbEntityFact, KbKnowledgeSchema } from '@/shared/kbSchema'
 import {
   appendKbFileHistory,
+  appendKbFileRevision,
   classifyKbFileRole,
   computeKbFileHealth,
   dismissConversionChange,
@@ -123,7 +139,7 @@ import {
   rewriteKbMarkdownLinks,
   textDiffStats,
 } from '@/shared/kbFileManager'
-import type { KbFileHealthState, KbFileHistoryEvent, KbFileHistoryType, KbFileJob, KbFileRecord, KbFileRegistry, KbFileRole, KbPathMapping } from '@/shared/kbFileManager'
+import type { KbFileHealthState, KbFileHistoryEvent, KbFileHistoryType, KbFileJob, KbFileRecord, KbFileRegistry, KbFileRevision, KbFileRole, KbPathMapping } from '@/shared/kbFileManager'
 import {
   groupSemanticCandidates,
   mergeSemanticChunks,
@@ -252,7 +268,8 @@ const learnDueCount = ref(0)
 const learnMistakeCount = ref(0)
 /** 配置页当前分组：由工具栏三个按钮切换，不再有设置页内部导航 */
 const configGroup = ref<'knowledgebase' | 'strategy' | 'process'>('knowledgebase')
-let prompt = ref("")
+  let prompt = ref("")
+  const lastQaQuestion = ref('')
 /** 问答页模式：普通问答 / 学习答疑（只依据当前知识库切片，带引用） */
 const qaLearnMode = ref(false)
 /** 空闲态：未提问时用知识图谱展示知识库；开始生成时切换成文字（带过渡） */
@@ -392,7 +409,7 @@ let result = ref(store.locales=="zh"
 
 提问前请先准备好知识库，有以下几种方式：
 
-- **📂 打开文件夹**：点击顶部工具栏的文件夹路径，或「⋯ → 打开文件夹」，选择存放 Markdown 文档的文件夹
+- **📂 打开文件夹**：点击顶部工具栏的文件夹路径，在菜单中选择「选择新文件夹…」，选择存放 Markdown 文档的文件夹
 - **⚡ 自动知识库**：默认使用当前文件夹数据，提问时若尚未切片/向量化，系统将自动处理
 - **💾 选择 .kb 文件**：在顶部工具栏的知识库下拉框中选择一个已保存的知识库版本
 
@@ -401,7 +418,7 @@ let result = ref(store.locales=="zh"
 
 Prepare a knowledge base before asking:
 
-- **📂 Open folder**: click the folder path in the top toolbar (or "⋯ → Open folder") and choose a folder with Markdown documents
+- **📂 Open folder**: click the folder path in the top toolbar and choose "Choose a new folder…" to pick a folder with Markdown documents
 - **⚡ Auto KB**: uses the current folder's data by default; slicing/embedding runs automatically when you ask
 - **💾 Pick a .kb file**: select a saved knowledge base version from the knowledge-base dropdown in the top toolbar
 
@@ -415,31 +432,11 @@ const questionReviewRunning = ref(false)
 const questionViewRef = ref<any>(null)
 const fullPipelineRunning = ref(false)
 
-// 底部状态栏（prep-status-panel）显示的当前状态行：所有 kb_state 更新都会反映到面板，避免弹窗刷屏
-let kbPanelMsg = ref('')
-let kbPanelKind = ref<'info' | 'success' | 'warning' | 'error'>('info')
-
-// 实时状态（检索测试/批测进度等，由 testManager 通过 updateLiveState 上报，显示在底部状态栏而非 ElMessage 弹窗）
+// 检索测试/批测的实时进度上报（保留事件接口；当前由测试面板自身展示）
 let kbLiveState = ref("")
 
-// 自动处理问题进度（语义去重+择优+多答案合并，由 testManager 通过 updateDedupProgress 上报，显示在底部状态栏）
+// 自动处理问题进度（语义去重+择优+多答案合并，由 testManager 上报）
 let dedupProgress = ref<{ total: number; compared: number; dupCount: number; mergedCount: number; current: number } | null>(null)
-
-// 底部状态栏实时状态的图标与样式（根据文本推断进行中/完成/失败）
-const kbLiveStateIcon = computed(() => {
-  const v = kbLiveState.value
-  if (/失败|错误|error|fail|出错/.test(v)) return 'fa-exclamation-circle'
-  if (/完成|成功|complete|success|已生成|判定/.test(v)) return 'fa-check-circle'
-  if (/正在|进行|评分|判分|生成|补齐/.test(v)) return 'fa-spinner fa-spin'
-  return 'fa-info-circle'
-})
-const kbLiveStateClass = computed(() => {
-  const v = kbLiveState.value
-  if (/失败|错误|error|fail|出错/.test(v)) return 'error'
-  if (/完成|成功|complete|success|已生成|判定/.test(v)) return 'done'
-  if (/正在|进行|评分|判分|生成|补齐/.test(v)) return 'running'
-  return ''
-})
 
 // 检索方式选择（策略可配置，选项来自策略注册表）
 let queryMethod = ref('similarity')
@@ -478,6 +475,7 @@ const handleSearch = async () => {
     if (!getEnabledStrategies().some(s => s.id === queryMethod.value)) {
         queryMethod.value = 'similarity'
     }
+    lastQaQuestion.value = q.trim()
     // 从图谱切换成文字：生成一开始就替换（带 qa-swap 过渡），而不是等首包内容
     qaAsked.value = true
     qaGenerating.value = true
@@ -507,6 +505,60 @@ const handleSearch = async () => {
     }
 }
 
+/** 把当前带引用的问答回答沉淀为可编辑的 Wiki 页（不覆盖自动实体页）。 */
+function saveQaAnswerAsWiki() {
+    const text = String(result.value || '').trim()
+    const zhText = store.locales === 'zh'
+    if (qaGenerating.value || !text) {
+        ElMessage.warning(zhText ? '当前没有可沉淀的问答回答' : 'No QA answer is available to save')
+        return
+    }
+    if (/^检索失败/.test(text) || /^Retrieval failed/.test(text)) {
+        ElMessage.warning(zhText ? '检索失败的回答不建议保存为 Wiki' : 'A failed retrieval answer should not be saved')
+        return
+    }
+    const kbKey = processingStatusPath.value
+    if (!kbKey) {
+        ElMessage.warning(zhText ? '请先打开工作区或知识库' : 'Open a workspace or knowledge base first')
+        return
+    }
+    const question = lastQaQuestion.value.trim() || prompt.value.trim() || (zhText ? '问答沉淀' : 'QA synthesis')
+    const title = question.length > 60 ? question.slice(0, 60) + '…' : question
+    const citations: KbWikiCitation[] = qaEvidenceList.value.map((ev: any) => ({
+        blockId: String(ev.id ?? ''),
+        file: String(ev.label || ev.filePath || '').replace(/\\/g, '/').split('/').pop() || '',
+        quote: String(ev.content || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+    })).filter((c: KbWikiCitation) => c.blockId)
+    const citationLines = citations.length
+        ? citations.map((c, i) => `${i + 1}. **[${i + 1}] ${c.file || '未命名文件'}**（切片 \`${c.blockId}\`）：${c.quote}`).join('\n')
+        : '_暂无关联切片引用_'
+    const body = [
+        `# ${title}`,
+        '',
+        text,
+        '',
+        '## 引用切片',
+        '',
+        citationLines,
+        '',
+    ].join('\n')
+    const now = Date.now()
+    const page: KbWikiPage = {
+        id: `qa:${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        kind: 'qa',
+        title,
+        subtitle: zhText ? `问答沉淀 · ${citations.length} 条引用` : `From QA · ${citations.length} citation(s)`,
+        body,
+        citations,
+        links: [],
+        sourceHash: kbTextHash(body),
+    }
+    addCustomWikiPage(kbKey, page)
+    ElMessage.success(zhText
+        ? `已沉淀为 Wiki 页${citations.length ? `（${citations.length} 条切片引用）` : '（当前回答没有切片引用）'}`
+        : `Saved as a Wiki page${citations.length ? ` with ${citations.length} citation(s)` : ' (no slice citations)'}`)
+}
+
 // ==================== 模块壳层：分区导航 / 工具栏 / 搜索 ====================
 const navQuestionCount = computed(() =>
     questionBank.value.filter((q: any) => q.status !== 'merged' && q.text).length
@@ -519,7 +571,10 @@ const navGroups = computed<NavGroup[]>(() => {
     return [
         {
             label: '',
-            items: [{ key: 'qa', label: t('问答', 'QA'), icon: 'fa-comment-o' }],
+            items: [
+                { key: 'qa', label: t('问答', 'QA'), icon: 'fa-comment-o' },
+                { key: 'process', label: t('处理', 'Processing'), icon: 'fa-tachometer', dot: processPanelQueuedCount.value > 0 || processingBusy.value },
+            ],
         },
         {
             label: t('资料', 'Sources'),
@@ -531,7 +586,8 @@ const navGroups = computed<NavGroup[]>(() => {
         {
             label: t('知识', 'Knowledge'),
             items: [
-                { key: 'card', label: t('百科', 'Encyclopedia'), icon: 'fa-cubes', count: globalEntities.value.size },
+                { key: 'wiki', label: 'Wiki', icon: 'fa-wikipedia-w' },
+                { key: 'card', label: t('实体', 'Entities'), icon: 'fa-cubes', count: globalEntities.value.size },
                 { key: 'ontology', label: t('图谱', 'Graph'), icon: 'fa-eercast', count: globalEntities.value.size },
                 { key: 'question', label: t('题库', 'Question bank'), icon: 'fa-question-circle-o', count: navQuestionCount.value },
                 { key: 'review', label: t('核对', 'Review'), icon: 'fa-check-square-o', count: pendingReviewCount.value },
@@ -575,6 +631,7 @@ const currentKbLabel = computed(() => {
         ? (zh.value ? '自动知识库' : 'Auto KB')
         : (zh.value ? '未选择知识库' : 'No KB')
 })
+const currentKbDisplayName = computed(() => String(currentKbLabel.value || '').replace(/\.kb$/i, ''))
 const currentKbPath = computed(() => String(knowledgeBases.value[selectedKbIndex.value]?.path || ''))
 const isAutoKb = computed(() => {
     const kb: any = knowledgeBases.value[selectedKbIndex.value]
@@ -599,13 +656,6 @@ const kbHealthText = computed(() => {
     if (missing) return zh.value ? `${missing} 项缺失` : `${missing} missing`
     if (pending) return zh.value ? `${pending} 项待办` : `${pending} pending`
     return zh.value ? '已就绪' : 'Ready'
-})
-
-const primaryLabel = computed(() => {
-    if (!store.root) return zh.value ? '打开文件夹' : 'Open folder'
-    if (!isSliced.value) return zh.value ? '开始切片' : 'Start slicing'
-    if (!isEmbedded.value) return zh.value ? '开始向量化' : 'Start embedding'
-    return zh.value ? '增量更新' : 'Incremental update'
 })
 
 // 问答页空闲态图谱：直接传本体实体/关系，颜色由 KbGraphPreview 按切片向量覆盖情况计算
@@ -666,25 +716,13 @@ async function selectKb(index: number): Promise<void> {
     await loadKnowledgeBases(index)
 }
 
-function openFolderFromMenu(): void {
-    showKbMenu.value = false
-    void openFolder()
-}
-
 function saveFromMenu(): void {
     showKbMenu.value = false
     void save()
 }
 
-async function runPrimaryAction(): Promise<unknown> {
-    if (!store.root) return openFolder()
-    if (!isSliced.value) return sliceOnly()
-    if (!isEmbedded.value) return embedBlocks()
-    return runIncrementalUpdate()
-}
-
 /**
- * 自动知识库一键加工：转化文件 → 切片 → 向量化 → 提取问题 → 独立性评审
+ * 全部重跑：转化文件 → 切片 → 向量化 → 提取问题 → 独立性评审
  * → 提取本体 → 检测社区 → 推理报告。阶段进度复用 prepState（底部状态栏）。
  */
 async function runFullPipeline(): Promise<void> {
@@ -719,7 +757,7 @@ async function runFullPipeline(): Promise<void> {
 
         current = 1
         step(1, 'running', zh ? '正在读取文件并按策略切分…' : 'Reading files and slicing…')
-        await sliceOnly(true, (detail) => step(1, 'running', detail))
+        await sliceOnly(true, (detail) => step(1, 'running', detail), { preserveQuestions: false })
         if (!blocks.value.length) throw new Error(zh ? '没有可切片的文档' : 'No documents to slice')
         step(1, 'done', zh ? `切片完成：${blocks.value.length} 个` : `Sliced: ${blocks.value.length}`)
 
@@ -755,13 +793,17 @@ async function runFullPipeline(): Promise<void> {
         await generateCommunityReportsAction((detail) => step(7, 'running', detail))
         step(7, 'done', zh ? '社区报告完成' : 'Community reports done')
 
-        kb_state.value = zh ? '一键加工完成' : 'Full pipeline complete'
-        ElMessage.success(zh ? '一键加工完成：知识库已可问答、学习与评测' : 'Full pipeline complete: ready for Q&A, learning and tests')
+        await refreshBuildManifest()
+        fileChanges.value = { added: [], modified: [], deleted: [] }
+        scanNormalizeStatus()
+        scanSummaryStatus()
+        kb_state.value = zh ? '全部重跑完成' : 'All stages rerun'
+        ElMessage.success(zh ? '全部重跑完成：知识库已可问答、学习与评测' : 'All stages rerun: ready for Q&A, learning and tests')
     } catch (e: any) {
         const msg = String(e?.message || e || '')
         step(current, 'error', msg || (zh ? '处理失败' : 'Failed'))
-        kb_state.value = zh ? `一键加工中断：${msg || '处理失败'}` : `Pipeline stopped: ${msg || 'failed'}`
-        console.warn('[知识库] 一键加工失败:', e)
+        kb_state.value = zh ? `全部重跑中断：${msg || '处理失败'}` : `Rerun stopped: ${msg || 'failed'}`
+        console.warn('[知识库] 全部重跑失败:', e)
     } finally {
         fullPipelineRunning.value = false
         prepState.active = false
@@ -956,22 +998,10 @@ const getEvidenceMethodLabel = (method: string): string => {
     return labels[method] || method
 }
 
-// 监听 kb_state 变化：更新底部状态栏（prep-status-panel）；仅「错误」保留 ElMessage 弹窗，
-// 其余状态（进度/成功/警告）统一显示在面板状态行，避免打开知识库/批处理时弹窗刷屏
+// 监听 kb_state 变化：仅「错误」保留 ElMessage 弹窗，其余状态由处理面板/文件面板展示
 let _kbMsgInstance: any = null
-// 自动处理（自动准备知识库/自动构建本体社区）期间抑制弹窗，避免遮挡底部状态栏
+// 自动处理（自动准备知识库/自动构建本体社区）期间抑制错误弹窗
 let _suppressKbMsg = false
-// 面板状态行自动清除定时器（无新状态一段时间后恢复显示知识库概况）
-let _kbPanelClearTimer: any = null
-
-// 持续进行中的任务（问题提取 / 自动准备 / 本体构建 / 社区报告 / 处理管线）：期间状态栏提示不自动清除。
-// 避免提取问题等长任务在两次更新间隔（>6s，如单块 LLM 推理）时回落到“最近完成摘要（向量化完成）”打断进度显示。
-const _kbTaskBusy = () =>
-  (extractProgress?.value?.isRunning ?? false) ||
-  (prepState?.active ?? false) ||
-  (ingestRunning?.value ?? false) ||
-  (buildProgress?.value?.isRunning ?? false) ||
-  (reportProgress?.value?.isRunning ?? false)
 
 // 状态文本分类：错误 / 成功 / 警告 / 普通信息
 const classifyKbMsg = (val: string): 'success' | 'warning' | 'info' | 'error' => {
@@ -981,39 +1011,9 @@ const classifyKbMsg = (val: string): 'success' | 'warning' | 'info' | 'error' =>
   return 'info'
 }
 
-// 面板状态行：图标与样式（复用 prep-status-step 的 done/error/running 配色）
-const kbPanelStepIcon = computed(() => {
-  switch (kbPanelKind.value) {
-    case 'success': return 'fa-check-circle'
-    case 'warning': return 'fa-exclamation-triangle'
-    case 'error': return 'fa-times-circle'
-    default: return 'fa-info-circle'
-  }
-})
-const kbPanelStepClass = computed(() => {
-  switch (kbPanelKind.value) {
-    case 'success': return 'done'
-    case 'warning': return 'warning'
-    case 'error': return 'error'
-    default: return ''
-  }
-})
-
 watch(kb_state, (val) => {
-  // 1) 底部状态栏始终显示最新状态（无新状态 6s 后自动清除，恢复知识库概况；持续任务进行中不清除）
-  kbPanelMsg.value = val || ''
-  kbPanelKind.value = val ? classifyKbMsg(val) : 'info'
-  if (_kbPanelClearTimer) { clearTimeout(_kbPanelClearTimer); _kbPanelClearTimer = null }
-  if (val && !_kbTaskBusy()) {
-    _kbPanelClearTimer = setTimeout(() => {
-      kbPanelMsg.value = ''
-      kbPanelKind.value = 'info'
-      _kbPanelClearTimer = null
-    }, 6000)
-  }
-  // 2) 弹窗策略：仅错误弹窗；自动处理期间完全静默（只进面板）
   if (_suppressKbMsg) return
-  if (!val || kbPanelKind.value !== 'error') return
+  if (!val || classifyKbMsg(val) !== 'error') return
   if (_kbMsgInstance) {
     _kbMsgInstance.close()
     _kbMsgInstance = null
@@ -1088,8 +1088,8 @@ let model = ref({
     // 旧默认 0.0 会关闭问题增强通道，使所有策略退化为纯切片余弦检索。
     summaryWeight: 0.7,
     sliceWeight: 0.3,
-    // 是否把向量数据写入 .kb 文件（false=精简模式：不存向量、KB 文件更小，首次问答按需重新向量化）
-    saveVectors: true,
+    // 默认不把向量内联进 .kb：保存时自动写入同目录 .kbdb；无法写库时仍会回退为内联向量，避免丢失。
+    saveVectors: false,
     // 3.2：保存时自动写入 <库名>.kbdb（默认开）；关掉后不再自动建库，已有库仍增量同步
     autoVectorDb: true,
     // 向量库精度：float32 / int8（约 1/4 体积）；改变后需「重建向量库」重写
@@ -1191,6 +1191,8 @@ watch(
 // 便捷封装：嵌入 / 对话 / 流式对话 / Agentic
 const kbEmbed = async (input: string | string[]): Promise<number[][]> => kbAi.embed(buildKbSpec(), input)
 const kbChat = async (messages: any[], opts?: any): Promise<string> => kbAi.chat(buildKbSpec(), messages, opts)
+const wikiGenerateText = async (system: string, user: string): Promise<string> =>
+    kbChat([{ role: 'system', content: system }, { role: 'user', content: user }], { temperature: 0.2 })
 const kbStreamChat = async (messages: any[], onChunk: (c: string) => void, opts?: any): Promise<string> =>
     kbAi.streamChat(buildKbSpec(), messages, onChunk, opts)
 
@@ -1232,18 +1234,9 @@ const resetSliceZoom = () => {
     sliceZoom.value = 1
 }
 
-// 底部状态栏提示（行为/提示信息）：替代 ElMessage 弹窗，显示在 prep-status-panel；6s 无更新自动清除
+// 切片策略切换提示（底部状态栏移除后改为轻量消息）
 const showPrepHint = (msg: string) => {
-    kbPanelMsg.value = msg
-    kbPanelKind.value = 'info'
-    if (_kbPanelClearTimer) { clearTimeout(_kbPanelClearTimer); _kbPanelClearTimer = null }
-    if (msg && !_kbTaskBusy()) {
-        _kbPanelClearTimer = setTimeout(() => {
-            kbPanelMsg.value = ''
-            kbPanelKind.value = 'info'
-            _kbPanelClearTimer = null
-        }, 6000)
-    }
+    if (msg) ElMessage.info({ message: msg, duration: 4000, grouping: true })
 }
 
 // 切片策略实施说明（切换策略时用底部状态栏提示，不再弹窗）
@@ -2613,12 +2606,14 @@ async function loadFolderFiles(rootPath?: string, switchToFile = true) {
             continue
         }
         if (isImageFile(ext)) {
-            file.content = store.locales == 'zh' ? '[图片文件 - 不参与切片]' : '[Image file - not sliced]'
+            file.content = store.locales == 'zh' ? '[图片文件 - 运行「规范化」生成 OCR/VLM 识别稿]' : '[Image file - run Normalize to generate an OCR/VLM note]'
             file.contentLoaded = true
             continue
         }
         if (isMediaFile(ext)) {
-            file.content = store.locales == 'zh' ? '[音视频文件 - 不参与切片]' : '[Media file - not sliced]'
+            file.content = isAudioFile(ext)
+                ? (store.locales == 'zh' ? '[音频文件 - 运行「规范化」生成 ASR 转写稿]' : '[Audio file - run Normalize to generate an ASR transcript]')
+                : (store.locales == 'zh' ? '[视频文件 - 暂不直接切片，请先转为音频后规范化]' : '[Video file - not sliced directly; convert to audio before normalizing]')
             file.contentLoaded = true
             continue
         }
@@ -2783,7 +2778,8 @@ async function pickNewFolder(): Promise<void> {
     await openFolder()
 }
 
-const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: string) => void) {
+const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: string) => void, options?: { preserveQuestions?: boolean }) {
+    const preserveQuestions = options?.preserveQuestions !== false
     const trackStandalone = !prepState.active
     const standalonePath = trackStandalone ? processingStatusPath.value : ''
     if (trackStandalone) {
@@ -2823,6 +2819,8 @@ const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: strin
             if (!existingBlocksByPath.has(b.filePath)) existingBlocksByPath.set(b.filePath, [])
             existingBlocksByPath.get(b.filePath)!.push(b)
         }
+        // 重新切片会重建切片 ID；内容未变的切片沿用旧 ID，其问题可以继续保留，避免增量更新清空整个题库。
+        const previousQuestions = preserveQuestions ? questionBank.value.slice() : []
         blocks.value = [];
         questionBank.value = [];
         fileSummaries.value.clear();
@@ -3003,6 +3001,10 @@ const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: strin
             }
         }
         kb_state.value = store.locales === 'zh' ? `切片完成：共 ${blocks.value.length} 个切片，点击向量化按钮生成嵌入` : `Slicing done: ${blocks.value.length} slices, click embed to vectorize`;
+        if (previousQuestions.length) {
+            const nextBlockIds = new Set<string>(blocks.value.map((b: any) => String(b.id)))
+            questionBank.value = keepQuestionsForBlocks(previousQuestions, nextBlockIds)
+        }
         if (trackStandalone) {
             reportStageActivity(
                 'slice', 'completed', 'done',
@@ -3052,6 +3054,21 @@ const embeddedCount = computed(() => {
     if (kbVectorStoreBacked.value) return Math.min(kbVectorStoreCount.value, blocks.value.length)
     return blocks.value.filter((b: any) => b.A_vector && b.A_vector.length > 0).length
 })
+/** 处理面板与处理计划使用的向量覆盖：兼容 3.2 只把向量放在 .kbdb、内存切片不带 A_vector 的情况。 */
+const vectorCoverageCount = computed(() => {
+    const inMemory = blocks.value.filter((b: any) => b.A_vector && b.A_vector.length > 0).length
+    if (!kbVectorStoreBacked.value) return inMemory
+    return Math.max(inMemory, Math.min(kbVectorStoreCount.value, blocks.value.length))
+})
+/** 还没有任何已推理问题的切片数（问题以题库记录为准，不再依赖切片上的旧 Q 字段）。 */
+const missingQuestionBlockCount = computed(() => {
+    const covered = new Set<string>()
+    for (const q of questionBank.value as any[]) {
+        if (!q || q.status === 'merged' || q.origin !== 'reasoned' || !q.srcBlockId) continue
+        covered.add(String(q.srcBlockId))
+    }
+    return blocks.value.filter((b: any) => b.id && !covered.has(String(b.id))).length
+})
 // 切片阶段是否完成（存在切片数据）
 const isSliced = computed(() => blocks.value.length > 0)
 // 向量化阶段是否完成（所有切片都已向量化；向量库承载时按库里条数判断）
@@ -3084,84 +3101,6 @@ const currentProcessingSummary = computed<KbSavedSummary>(() => {
         reportCount: Number(kb?.ontology?.communityReportCount ?? communityReports.value.length) || 0,
         ...(savedTime ? { saveTime: savedTime } : {}),
     }
-})
-
-// 知识库概况（底部状态栏左侧始终显示：文件/切片/增强/本体/社区，精简为图标+数量，完整说明放 title）
-const prepStatusItems = computed(() => {
-    const fileCount = files.value.length
-    const zh = store.locales == 'zh'
-    const embeddedCount = blocks.value.filter((b: any) => b.A_vector && b.A_vector.length > 0).length
-    const items: { icon: string; status: string; text: string; title: string }[] = []
-    // 文件数
-    items.push({
-        icon: 'fa-folder-open-o',
-        status: fileCount > 0 ? 'done' : 'pending',
-        text: zh ? `文件 ${fileCount}` : `Files ${fileCount}`,
-        title: zh ? `知识库文件：${fileCount} 个` : `KB files: ${fileCount}`,
-    })
-    // 切片 / 向量化
-    if (!isSliced.value) {
-        items.push({ icon: 'fa-file-text-o', status: 'pending', text: zh ? '未切片' : 'Unsliced', title: zh ? `已加载 ${fileCount} 个文件，提问时将自动切片/向量化` : `Loaded ${fileCount} files, will auto slice/embed on ask` })
-    } else if (!isEmbedded.value) {
-        items.push({ icon: 'fa-file-text-o', status: 'pending', text: zh ? `切片 ${blocks.value.length}` : `Slices ${blocks.value.length}`, title: zh ? `已切片 ${blocks.value.length} 个，已向量化 ${embeddedCount}，尚有切片未向量化` : `Sliced ${blocks.value.length} (${embeddedCount} embedded), some not embedded yet` })
-    } else {
-        items.push({ icon: 'fa-file-text-o', status: 'done', text: zh ? `切片 ${blocks.value.length}` : `Slices ${blocks.value.length}`, title: zh ? `已就绪：${fileCount} 个文件 / ${blocks.value.length} 个切片已向量化` : `Ready: ${fileCount} files / ${blocks.value.length} blocks embedded` })
-    }
-    // 问题库（问题数；活动问题 = 未合并且有文本）
-    const activeQuestions = questionBank.value.filter((q: any) => q.status !== 'merged' && q.text)
-    const reasonedTotal = activeQuestions.filter((q: any) => q.origin === 'reasoned').length
-    const questionTotal = activeQuestions.length
-    items.push({
-        icon: 'fa-question-circle-o',
-        status: questionTotal > 0 ? 'done' : 'pending',
-        text: zh ? `问题 ${questionTotal}` : `Questions ${questionTotal}`,
-        title: questionTotal > 0
-            ? (zh ? `问题库：${questionTotal} 个问题（推理 ${reasonedTotal}，手动/导入 ${questionTotal - reasonedTotal}）` : `Question bank: ${questionTotal} (reasoned ${reasonedTotal}, manual/imported ${questionTotal - reasonedTotal})`)
-        : (zh ? '题库：尚未提取问题（可在「题库」页提取）' : 'Question bank: no questions yet (extract in Question bank tab)'),
-    })
-    // 独立性评审：进行中/结果状态（常驻显示，不随 kb_state 6s 自动清除）
-    if (questionReviewStatus.value) {
-        items.push({
-            icon: 'fa-balance-scale',
-            status: questionReviewRunning.value ? 'running' : 'done',
-            text: questionReviewStatus.value,
-            title: questionReviewRunning.value
-                ? (zh ? '独立性评审进行中…' : 'Independence review running…')
-                : (zh ? '独立性评审结果（持续显示，直到下次评审或离开问题页）' : 'Independence review result (persists until next review or leaving the tab)'),
-        })
-    }
-    // 独立性评审：不合适项计数（会话内，来自问题页评审标记）
-    if (questionBadCount.value > 0) {
-        items.push({
-            icon: 'fa-exclamation-triangle',
-            status: 'error',
-            text: zh ? `不合适 ${questionBadCount.value}` : `Bad ${questionBadCount.value}`,
-        title: zh ? `独立性评审：${questionBadCount.value} 个问题不适合独立作答（已在问题列表中标红；可在「题库」页清除评审标记）` : `Independence review: ${questionBadCount.value} unsuitable (marked red in the question list; clear marks in the Question bank tab)`,
-        })
-    }
-    // 本体（实体/关系）
-    const entityCount = globalEntities.value.size
-    const relationCount = globalRelations.value.size
-    items.push({
-        icon: 'fa-eercast',
-        status: entityCount > 0 ? 'done' : 'pending',
-        text: zh ? `本体 ${entityCount}/${relationCount}` : `Onto ${entityCount}/${relationCount}`,
-        title: entityCount > 0
-            ? (zh ? `本体：${entityCount} 个实体 / ${relationCount} 个关系` : `Ontology: ${entityCount} entities / ${relationCount} relations`)
-            : (zh ? '本体：未构建' : 'Ontology: not built'),
-    })
-    // 社区 / 报告
-    const commCount = communityResult.value?.count || 0
-    const reportCount = communityReports.value.length
-    items.push({
-        icon: 'fa-sitemap',
-        status: commCount > 0 ? 'done' : 'pending',
-        text: zh ? `社区 ${commCount}` : `Comm ${commCount}`,
-        title: commCount > 0
-            ? (zh ? `社区：${commCount} 个` + (reportCount ? `，${reportCount} 份报告` : '') : `Communities: ${commCount}` + (reportCount ? `, ${reportCount} reports` : ''))
-            : (zh ? '社区：未检测' : 'Communities: not detected'),
-    })
-    return items
 })
 
 // 向量化：对未向量化的切片批量嵌入
@@ -3520,15 +3459,6 @@ watch(
     },
 )
 
-interface QaProcessingNotice {
-    tone: 'warn' | 'error' | 'busy'
-    icon: string
-    text: string
-    detail: string
-    view: 'file' | 'slice' | 'question' | 'ontology' | ''
-    action: string
-}
-
 const processingNoticeNow = ref(Date.now())
 let processingNoticeClock: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
@@ -3536,88 +3466,6 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
     if (processingNoticeClock) clearInterval(processingNoticeClock)
-})
-
-const currentKbHealth = computed<KbHealth>(() => deriveKbHealth(
-    currentProcessingSummary.value,
-    getKbProcessingStatus(processingStatusPath.value),
-    processingNoticeNow.value,
-))
-
-function processingStageLabel(key?: KbStageKey): string {
-    const def = KB_STAGE_DEFS.find((stage) => stage.key === key)
-    return def ? (zh.value ? def.zh : def.en) : ''
-}
-
-function processingViewOf(kind: KbHealthKind, stage?: KbStageKey): QaProcessingNotice['view'] {
-    if (kind === 'needs-slicing') return 'file'
-    if (kind === 'needs-embedding') return 'slice'
-    if (stage === 'convert') return 'file'
-    if (stage === 'slice' || stage === 'embed') return 'slice'
-    if (stage === 'questions' || stage === 'review') return 'question'
-    if (stage === 'ontology' || stage === 'communities' || stage === 'reports') return 'ontology'
-    return ''
-}
-
-const qaProcessingNotice = computed<QaProcessingNotice | null>(() => {
-    const health = currentKbHealth.value
-    if (health.kind === 'ready') return null
-    const live = getKbProcessingStatus(processingStatusPath.value)
-    const stageLabel = processingStageLabel(live?.currentStage || health.currentStage)
-    const detail = live?.error === 'INTERRUPTED'
-        ? (zh.value ? '上次加工因页面刷新或应用重启而中断' : 'The last run was interrupted by a page refresh or restart')
-        : (live?.error && live.error !== 'FAILED' ? live.error : (live?.detail || ''))
-    const progress = health.progress !== undefined ? ` ${health.progress}%` : ''
-    let tone: QaProcessingNotice['tone'] = 'warn'
-    let icon = 'fa-info-circle'
-    let text = ''
-    if (health.kind === 'needs-slicing') {
-        text = zh.value
-            ? `尚未切片${currentProcessingSummary.value.fileCount ? ` · ${currentProcessingSummary.value.fileCount} 个文件` : ''}`
-            : `Not sliced yet${currentProcessingSummary.value.fileCount ? ` · ${currentProcessingSummary.value.fileCount} file(s)` : ''}`
-        icon = 'fa-scissors'
-    } else if (health.kind === 'needs-embedding') {
-        text = zh.value
-            ? `待向量化 · ${health.pendingSlices} 个切片`
-            : `${health.pendingSlices} slice(s) need embedding`
-        icon = 'fa-cube'
-    } else {
-        if (health.kind === 'queued') {
-            text = zh.value ? '排队中' : 'Queued'
-            icon = 'fa-clock-o'
-            tone = 'busy'
-        } else if (health.kind === 'processing') {
-            text = `${zh.value ? '加工中' : 'Processing'}${stageLabel ? ` · ${stageLabel}` : ''}${progress}`
-            icon = 'fa-spinner fa-spin'
-            tone = 'busy'
-        } else if (health.kind === 'finalizing') {
-            text = zh.value ? '收尾中' : 'Finalizing'
-            icon = 'fa-spinner fa-spin'
-            tone = 'busy'
-        } else if (health.kind === 'paused') {
-            text = `${zh.value ? '已暂停' : 'Paused'}${stageLabel ? ` · ${stageLabel}` : ''}`
-            icon = 'fa-pause-circle'
-        } else if (health.kind === 'failed') {
-            text = `${zh.value ? '加工失败' : 'Processing failed'}${stageLabel ? ` · ${stageLabel}` : ''}`
-            icon = 'fa-exclamation-circle'
-            tone = 'error'
-        } else if (health.kind === 'stalled') {
-            text = `${zh.value ? '疑似卡住' : 'May be stuck'}${stageLabel ? ` · ${stageLabel}` : ''}`
-            icon = 'fa-exclamation-triangle'
-            tone = 'error'
-        } else {
-            text = `${zh.value ? '已停止' : 'Stopped'}${stageLabel ? ` · ${stageLabel}` : ''}`
-            icon = 'fa-stop-circle'
-        }
-    }
-    return {
-        tone,
-        icon,
-        text,
-        detail,
-        view: processingViewOf(health.kind, live?.currentStage || health.currentStage),
-        action: health.tone === 'error' ? (zh.value ? '查看' : 'View') : (zh.value ? '去处理' : 'Open'),
-    }
 })
 
 // 长任务保活（安卓前台服务 + 进度通知）：知识库动辄几分钟，退到后台不能被杀。
@@ -3650,59 +3498,6 @@ watch(
         })
     }
 )
-
-// 右侧行为状态：只显示最新一条（进行中步骤 > 实时状态 > 一般提示 > 最近完成步骤；避免 kbPanelMsg 与步骤/去重进度重复堆叠）
-const latestBehavior = computed<{ status: string; icon: string; text: string; detail?: string } | null>(() => {
-    const zh = store.locales == 'zh'
-    // 1) 自动处理问题去重/合并进度（进行中的长任务，最优先）
-    if (dedupProgress.value) {
-        return {
-            status: 'running',
-            icon: 'fa-spinner fa-spin',
-            text: zh
-                ? (dedupProgress.value.current > 0
-                    ? `自动处理：正在复核第 ${dedupProgress.value.current}/${dedupProgress.value.total} 个问题`
-                    : `自动处理：正在嵌入 ${dedupProgress.value.total} 个问题向量...`)
-                : (dedupProgress.value.current > 0
-                    ? `Processing: reviewing ${dedupProgress.value.current}/${dedupProgress.value.total}`
-                    : `Processing: embedding ${dedupProgress.value.total} questions...`),
-            detail: zh
-                ? `对比 ${dedupProgress.value.compared} 个 · 重复 ${dedupProgress.value.dupCount} 个` + (dedupProgress.value.mergedCount ? ` · 合并答案 ${dedupProgress.value.mergedCount} 段` : '')
-                : `compared ${dedupProgress.value.compared} · dups ${dedupProgress.value.dupCount}` + (dedupProgress.value.mergedCount ? ` · merged ${dedupProgress.value.mergedCount}` : ''),
-        }
-    }
-    const stepIcon = (status: string) => status === 'running' ? 'fa-spinner fa-spin' : status === 'done' ? 'fa-check-circle' : status === 'error' ? 'fa-exclamation-circle' : 'fa-clock-o'
-    // 2) 进行中的准备/增量步骤（正在干什么，最新进度）
-    const runningStep = [...prepState.steps].reverse().find(x => x.status === 'running')
-    if (runningStep) {
-        return { status: runningStep.status, icon: stepIcon(runningStep.status), text: runningStep.step, detail: runningStep.detail || undefined }
-    }
-    // 3) 实时状态（检索测试/批测进度等）：支持「正文\n补充说明」两段（批测把时间信息放在第二行）
-    if (kbLiveState.value) {
-        const [line0, ...rest] = String(kbLiveState.value).split('\n')
-        return {
-            status: kbLiveStateClass.value,
-            icon: kbLiveStateIcon.value,
-            text: line0,
-            detail: rest.join(' ').trim() || undefined,
-        }
-    }
-    // 4) 一般状态提示（kb_state 等，6s 自动清除）
-    if (kbPanelMsg.value) {
-        return { status: kbPanelStepClass.value, icon: kbPanelStepIcon.value, text: kbPanelMsg.value }
-    }
-    // 5) 无进行中/提示时：显示最近完成/出错的步骤作为摘要
-    if (prepState.steps.length > 0) {
-        const s = prepState.steps[prepState.steps.length - 1]
-        return { status: s.status, icon: stepIcon(s.status), text: s.step, detail: s.detail || undefined }
-    }
-    return null
-})
-
-/** 是否有未完成的处理进度（问题提取 / 本体构建 / 社区报告），决定状态栏是否显示"继续"图标 */
-const hasUnfinishedProgress = computed(() => {
-    return extractProgress.value.isPaused || buildProgress.value.isPaused || reportProgress.value.isPaused
-})
 
 /** 继续未完成的处理（优先问题提取，其次本体构建，最后社区报告） */
 const continuePendingWork = async () => {
@@ -3989,6 +3784,8 @@ const previewFile = async function(i: number) {
     try {
         const file = files.value[i]
         if (!file) return
+        const ext = String(file.extension || '').toLowerCase()
+        const keepRaw = isWordFile(file.extension) || ext !== '.md'
 
         if (isPdfFile(file?.extension)) {
             previewContent.value = ''
@@ -3997,7 +3794,7 @@ const previewFile = async function(i: number) {
 
         // 正文已加载过（含空文件）→ 直接用缓存，不重复读盘
         if (file.contentLoaded && typeof file.content === 'string') {
-            previewContent.value = isWordFile(file.extension) ? file.content : stripFrontmatter(file.content)
+            previewContent.value = keepRaw ? file.content : stripFrontmatter(file.content)
             return
         }
 
@@ -4010,7 +3807,7 @@ const previewFile = async function(i: number) {
             : (result ?? '')
         file.content = raw
         file.contentLoaded = true
-        previewContent.value = isWordFile(file.extension) ? raw : stripFrontmatter(raw)
+        previewContent.value = keepRaw ? raw : stripFrontmatter(raw)
         extractFileSummary(file)
     } catch (err) {
         if (seq !== previewSeq) return
@@ -4019,6 +3816,44 @@ const previewFile = async function(i: number) {
     } finally {
         if (seq === previewSeq) previewLoading.value = false
     }
+}
+
+/** Wiki 引用里的本地文件链接：切到文件视图并打开对应文件，而不是交给系统浏览器。 */
+async function openWikiCitationFile(path: string): Promise<void> {
+    const target = String(path || '').replace(/\\/g, '/')
+    if (!target) return
+    const key = kbFileKey(target)
+    let idx = files.value.findIndex((f: any) => kbFileKey(f.path) === key)
+    if (idx < 0) {
+        const base = target.split('/').pop() || ''
+        idx = files.value.findIndex((f: any) => String(f.label || '') === base)
+    }
+    if (idx < 0) {
+        ElMessage.warning(store.locales === 'zh'
+            ? `当前知识库中找不到该文件：${target.split('/').pop() || target}`
+            : `File not found in the current knowledge base: ${target.split('/').pop() || target}`)
+        return
+    }
+    viewMode.value = 'file'
+    await nextTick()
+    await previewFile(idx)
+}
+
+/** 保存文件面板里代码/文本文件的编辑内容。 */
+async function saveEditableFileContent(file: any, content: string): Promise<void> {
+    if (!file?.path) throw new Error(store.locales === 'zh' ? '文件路径为空' : 'Empty file path')
+    const next = String(content ?? '')
+    markKbSelfWrite(60000)
+    const result: any = await getPlatform().fs.writeText(file.path, next)
+    if (!result?.success) throw new Error(result?.error || (store.locales === 'zh' ? '写入文件失败' : 'Failed to write file'))
+    file.content = next
+    file.contentLoaded = true
+    file.size = new Blob([next]).size
+    file.mtime = Date.now()
+    previewContent.value = next
+    try { await refreshFileListPreservingState({ selectPath: file.path }) } catch { /* 元数据刷新失败不影响保存 */ }
+    markKbSelfWrite(1500)
+    ElMessage.success(store.locales === 'zh' ? '文件已保存' : 'File saved')
 }
 
 // ====================== PDF/Word → Markdown 规范化 ======================
@@ -4083,6 +3918,75 @@ function recordFileHistory(
     }
 }
 
+let fileRevisionSeq = 0
+/** 为文档保存一份内容快照，供差异预览与回滚。 */
+function recordFileRevision(path: string, content: string, reason: string, sourcePath?: string): void {
+    const key = kbFileKey(path)
+    if (!key || typeof content !== 'string') return
+    const rec = fileRegistry.value[key] || {}
+    const at = Date.now()
+    const revision: KbFileRevision = {
+        id: `rev-${at.toString(36)}-${++fileRevisionSeq}`,
+        at,
+        content,
+        hash: kbTextHash(content),
+        reason,
+        ...(sourcePath ? { sourcePath } : {}),
+        size: content.length,
+    }
+    fileRegistry.value = {
+        ...fileRegistry.value,
+        [key]: { ...rec, revisions: appendKbFileRevision(rec, revision), updatedAt: at },
+    }
+}
+
+async function rollbackFileRevision(revision: KbFileRevision, file: any): Promise<void> {
+    const zh = store.locales === 'zh'
+    if (!file?.path || !revision) return
+    try {
+        await ElMessageBox.confirm(
+            zh
+                ? `把「${kbFileBaseName(file.path)}」恢复到 ${new Date(revision.at).toLocaleString()} 的快照？当前内容会先备份为新的快照。`
+                : `Restore "${kbFileBaseName(file.path)}" to the snapshot from ${new Date(revision.at).toLocaleString()}? Current content will be backed up first.`,
+            zh ? '恢复历史版本' : 'Restore revision',
+            { confirmButtonText: zh ? '恢复' : 'Restore', cancelButtonText: zh ? '取消' : 'Cancel', type: 'warning' },
+        )
+    } catch { return }
+    try {
+        markKbSelfWrite(60000)
+        const currentRaw: any = await getPlatform().fs.readText(file.path)
+        const currentText = typeof currentRaw === 'string' ? currentRaw : (currentRaw?.content || '')
+        if (currentText && !currentText.startsWith('Error reading file')) {
+            recordFileRevision(file.path, currentText, zh ? '回滚前备份' : 'Backup before restore')
+        }
+        const result = await getPlatform().fs.writeText(file.path, revision.content)
+        if (!result?.success) throw new Error(result?.error || (zh ? '写入文件失败' : 'Write failed'))
+        recordFileRevision(file.path, revision.content, zh ? '回滚到历史版本' : 'Restored historical revision', revision.sourcePath)
+        recordFileHistory(file.path, 'revision-restored', zh
+            ? `回滚到 ${new Date(revision.at).toLocaleString()} 的版本`
+            : `Restored revision from ${new Date(revision.at).toLocaleString()}`, {
+            size: revision.content.length, hash: revision.hash || kbTextHash(revision.content),
+        })
+        const f: any = (files.value as any[]).find((x: any) => kbFileKey(x.path) === kbFileKey(file.path))
+        if (f) {
+            f.content = revision.content
+            f.contentLoaded = true
+            f.size = revision.content.length
+            f.mtime = Date.now()
+        }
+        fileSummaries.value.delete(file.path)
+        fileIndex.value.delete(file.path)
+        scanSummaryStatus()
+        await detectFileChanges()
+        await refreshFileListPreservingState({ selectPath: file.path })
+        markKbSelfWrite(1500)
+        ElMessage.success(zh ? '已恢复历史版本；请在「处理」面板运行「处理知识库」刷新切片与摘要' : 'Revision restored; run Process knowledge base from the Processing panel to refresh slices and summaries')
+    } catch (e: any) {
+        markKbSelfWrite(0)
+        ElMessage.error((zh ? '恢复失败：' : 'Restore failed: ') + String(e?.message || e))
+    }
+}
+
 function enqueueConversionReview(rv: NonNullable<typeof conversionReview.value>) {
     if (!conversionReview.value) conversionReview.value = rv
     else pendingConversionReviews.value.push(rv)
@@ -4139,12 +4043,14 @@ const hideTooltip = () => {
 
 // 扫描当前文件夹中 PDF/Word/图片 文件的规范化状态
 function scanNormalizeStatus() {
-    // 需规范化判断的文件类型：PDF / Word / 图片
+    // 需规范化判断的文件类型：PDF / Word / 图片 / 音频
     const docFiles: any[] = files.value.filter((f: any) =>
-        isPdfFile(f.extension) || isWordFile(f.extension) || isImageFile(f.extension)
+        isPdfFile(f.extension) || isWordFile(f.extension) || isImageFile(f.extension) || isAudioFile(f.extension)
     )
-    // 可自动转换的目标：仅 PDF/Word（图片无法自动转换，只能手动提供同名 .md）
-    const targetable = files.value.filter((f: any) => isPdfFile(f.extension) || isWordFile(f.extension))
+    // 可自动转换的目标：PDF / Word / 图片 / 音频（视频仍先保留原文件）
+    const targetable = files.value.filter((f: any) =>
+        isPdfFile(f.extension) || isWordFile(f.extension) || isImageFile(f.extension) || isAudioFile(f.extension)
+    )
     normalizeTargets.value = targetable.filter((f: any) => !hasCorrespondingMd(f, files.value))
     normalizeState.value = {
         total: docFiles.length,
@@ -4213,11 +4119,95 @@ async function readFileBytesHash(path: string): Promise<string> {
     } catch { return '' }
 }
 
-/** 把一个 PDF/Word 转成 Markdown 文本（只生成内容，不写盘）。 */
+function audioMimeOf(pathOrExt: string): string {
+    const ext = String(pathOrExt || '').toLowerCase().split('.').pop() || ''
+    const map: Record<string, string> = {
+        mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', aac: 'audio/aac',
+        ogg: 'audio/ogg', wma: 'audio/x-ms-wma', m4a: 'audio/mp4', opus: 'audio/ogg', amr: 'audio/amr',
+    }
+    return map[ext] || 'application/octet-stream'
+}
+
+async function resolveVisionModel(): Promise<{ provider: string; model: string; config: any }> {
+    const provider = String(loadOcrSourcePref() || store.AIconfig?.llm?.type || 'ollama')
+    let model = String(loadOcrModelPref(provider) || '')
+    if (!model) {
+        const result: any = await store.testLlmSource(provider, false)
+        const models: string[] = Array.isArray(result?.models) ? result.models : []
+        const ranked = rankOcrModels(models, provider)
+        model = ranked[0] || ''
+    }
+    if (!model) {
+        throw new Error(store.locales === 'zh'
+            ? '没有可用的视觉模型：请先在「设置 → 工具 → 抓取/PDF OCR」选择视觉模型'
+            : 'No vision model is configured. Select one in PDF OCR settings first.')
+    }
+    return { provider, model, config: llmConfigByKey(store.AIconfig?.llm, provider) || {} }
+}
+
+/** 图片 → OCR/VLM Markdown（与 PDF/Word 共用同一套转换稿保护与历史记录）。 */
+async function extractImageMarkdown(target: any): Promise<string> {
+    const { provider, model, config } = await resolveVisionModel()
+    const dataUrl = await getPlatform().fs.readDataUrl(target.path)
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
+        throw new Error(typeof dataUrl === 'string' ? dataUrl : (store.locales === 'zh' ? '读取图片失败' : 'Failed to read image'))
+    }
+    const imageBase64 = await prepareOcrImage(dataUrl, OCR_MAX_IMAGE_SIDE, 0.9)
+    const text = await ocrImage({
+        provider,
+        config,
+        model,
+        imageBase64,
+        zh: store.locales === 'zh',
+        prompt: store.locales === 'zh'
+            ? '请把图片转成可检索的知识文本：完整识别文字，保留标题、表格、公式与列表的 Markdown 结构；对图表、流程图和照片补充简洁说明。看不清的内容不要编造。'
+            : 'Turn this image into searchable knowledge: transcribe all text, preserve headings, tables, formulas and lists in Markdown, and briefly describe charts, diagrams and photos. Do not invent unreadable content.',
+    })
+    if (!text.trim()) throw new Error(store.locales === 'zh' ? '图片未识别出文字或说明' : 'No text or description was recognized from the image')
+    const title = kbFileStem(target.path)
+    return [
+        `# ${title}`,
+        '',
+        `> ${store.locales === 'zh' ? '由图片 OCR/VLM 自动生成' : 'Generated from image by OCR/VLM'} · ${target.label || ''}`,
+        '',
+        text.trim(),
+        '',
+    ].join('\n')
+}
+
+/** 音频 → ASR Markdown（使用设置里的语音识别引擎）。 */
+async function extractAudioMarkdown(target: any): Promise<string> {
+    const bytes = await getPlatform().fs.readBinary(target.path)
+    if (!bytes || !bytes.length) throw new Error(store.locales === 'zh' ? '读取音频失败' : 'Failed to read audio')
+    const config: any = store.AIconfig?.asr
+    if (!config) throw new Error(store.locales === 'zh' ? '尚未配置语音识别' : 'Speech recognition is not configured')
+    const blob = new Blob([bytes as unknown as BlobPart], { type: audioMimeOf(target.path) })
+    const text = await transcribeAudioBlob(blob, config, {
+        maxSeconds: 7200,
+        chunkSeconds: 30,
+        language: String(config.language || 'zh').split('-')[0],
+    })
+    if (!text.trim()) throw new Error(store.locales === 'zh' ? '音频未识别出文字' : 'No speech was recognized in the audio')
+    const title = kbFileStem(target.path)
+    return [
+        `# ${title}`,
+        '',
+        `> ${store.locales === 'zh' ? '由音频 ASR 自动转写，请校对人名与专有名词' : 'Transcribed automatically by ASR; verify names and terminology'} · ${target.label || ''}`,
+        '',
+        text.trim(),
+        '',
+    ].join('\n')
+}
+
+/** 把一个 PDF/Word/图片/音频 转成 Markdown 文本（只生成内容，不写盘）。 */
 async function renderConvertibleMarkdown(target: any): Promise<string> {
     let markdown = ''
     if (isPdfFile(target.extension)) {
         markdown = await extractPdfText(target.path)
+    } else if (isImageFile(target.extension)) {
+        markdown = await extractImageMarkdown(target)
+    } else if (isAudioFile(target.extension)) {
+        markdown = await extractAudioMarkdown(target)
     } else {
         const result: any = await getPlatform().fs.readText(target.path)
         markdown = (typeof result === 'object' && result !== null) ? (result.content || '') : (result ?? '')
@@ -4233,7 +4223,7 @@ async function normalizeFiles(targetsOverride?: any[]) {
     if (normalizeState.value.converting) return
     const targets = Array.isArray(targetsOverride) && targetsOverride.length ? targetsOverride : normalizeTargets.value
     if (targets.length === 0) {
-        ElMessage.info(store.locales == 'zh' ? '所有 PDF/Word 文件均已规范化' : 'All PDF/Word files are already normalized')
+        ElMessage.info(store.locales == 'zh' ? '所有可规范化文件均已生成 Markdown' : 'All convertible files are already normalized')
         return
     }
 
@@ -4248,7 +4238,7 @@ async function normalizeFiles(targetsOverride?: any[]) {
         normalizeState.value.convertingText = `(${i + 1}/${total}) ${target.label}`
         const mdPath = mdPathOf(target.path)
         const job = startFileJob('convert', target.label || kbFileBaseName(target.path), target.path, mdPath)
-        updateFileJob(job.id, { status: 'running', message: store.locales === 'zh' ? '正在转换为 Markdown…' : 'Converting to Markdown…' })
+        updateFileJob(job.id, { status: 'running', message: store.locales === 'zh' ? '正在转换为 Markdown（PDF/Word / OCR / ASR）…' : 'Converting to Markdown (PDF/Word / OCR / ASR)…' })
         try {
             const markdown = await renderConvertibleMarkdown(target)
             const sourceHash = await readFileBytesHash(target.path)
@@ -4257,6 +4247,7 @@ async function normalizeFiles(targetsOverride?: any[]) {
                 successList.push(target)
                 generatedContent.set(target.path, markdown)
                 const now = Date.now()
+                recordFileRevision(mdPath, markdown, store.locales === 'zh' ? '生成转换稿' : 'Generated converted note', target.path)
                 patchFileRegistry(mdPath, {
                     role: 'converted', derivedFrom: target.path, sourceHash,
                     sourceSize: Number(target.size) || 0, sourceMtime: Number(target.mtime) || 0,
@@ -4344,6 +4335,13 @@ async function refreshFileListPreservingState(opts: {
                     recordFileHistory(f.path, 'external-modified', zh ? '文件在知识库外被修改' : 'File modified outside the knowledge base', {
                         size: Number(f.size || 0), mtime: Number(f.mtime || 0),
                     })
+                    if (oldExt === '.md') {
+                        void getPlatform().fs.readText(f.path).then((content: any) => {
+                            if (typeof content === 'string' && content && !content.startsWith('Error reading file')) {
+                                recordFileRevision(f.path, content, zh ? '外部修改' : 'External edit')
+                            }
+                        }).catch(() => { /* 读取失败不阻断刷新 */ })
+                    }
                 }
             }
             old.label = f.label || old.label
@@ -4356,8 +4354,13 @@ async function refreshFileListPreservingState(opts: {
         const ext = (f.extension || '').toLowerCase()
         const nf: any = { label: f.label, path: f.path, extension: f.extension, size: f.size || 0, mtime: f.mtime || 0, content: '', contentLoaded: false, attributes: f.attributes || {} }
         if (isPdfFile(ext)) { nf.content = store.locales == 'zh' ? '[PDF文件 - 使用预览功能查看]' : '[PDF file - use the preview panel]'; nf.contentLoaded = true }
-        else if (isImageFile(ext)) { nf.content = store.locales == 'zh' ? '[图片文件 - 不参与切片]' : '[Image file - not sliced]'; nf.contentLoaded = true }
-        else if (isMediaFile(ext)) { nf.content = store.locales == 'zh' ? '[音视频文件 - 不参与切片]' : '[Media file - not sliced]'; nf.contentLoaded = true }
+        else if (isImageFile(ext)) { nf.content = store.locales == 'zh' ? '[图片文件 - 运行「规范化」生成 OCR/VLM 识别稿]' : '[Image file - run Normalize to generate an OCR/VLM note]'; nf.contentLoaded = true }
+        else if (isMediaFile(ext)) {
+            nf.content = isAudioFile(ext)
+                ? (store.locales == 'zh' ? '[音频文件 - 运行「规范化」生成 ASR 转写稿]' : '[Audio file - run Normalize to generate an ASR transcript]')
+                : (store.locales == 'zh' ? '[视频文件 - 暂不直接切片，请先转为音频后规范化]' : '[Video file - not sliced directly; convert to audio before normalizing]')
+            nf.contentLoaded = true
+        }
         else if (ext === '.md') extractFileSummary(nf)
         if (opts.recordExternalChanges) {
             recordFileHistory(f.path, 'discovered', zh ? '目录监听发现新文件' : 'New file discovered by folder watch', {
@@ -4759,7 +4762,7 @@ async function importFilesIntoWorkspace(preselected?: string[]) {
     if (!paths.length) {
         paths = await getPlatform().dialog.pickFiles({
             filters: [
-                { name: zh ? '知识文档' : 'Knowledge files', extensions: ['md', 'markdown', 'txt', 'pdf', 'doc', 'docx', 'xlsx', 'xls', 'pptx', 'csv', 'png', 'jpg', 'jpeg', 'webp'] },
+        { name: zh ? '知识文档' : 'Knowledge files', extensions: ['md', 'markdown', 'txt', 'pdf', 'doc', 'docx', 'xlsx', 'xls', 'pptx', 'csv', 'png', 'jpg', 'jpeg', 'webp', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac', 'opus'] },
                 { name: zh ? '所有文件' : 'All files', extensions: ['*'] },
             ],
         }).catch(() => [] as string[])
@@ -4797,10 +4800,15 @@ async function importFilesIntoWorkspace(preselected?: string[]) {
                 role: ext === '.md' ? 'note' : 'original', originPath: sourcePath, sourceHash: hash, sourceSize: bytes.length,
                 importedAt: Date.now(), lastError: '',
             })
-            recordFileHistory(newPath, 'imported', zh ? '导入知识库' : 'Imported into the knowledge base', {
-                fromPath: sourcePath, toPath: newPath, hash, size: bytes.length,
-            })
-            imported.push(newPath)
+          recordFileHistory(newPath, 'imported', zh ? '导入知识库' : 'Imported into the knowledge base', {
+            fromPath: sourcePath, toPath: newPath, hash, size: bytes.length,
+          })
+          if (ext === '.md') {
+            try {
+              recordFileRevision(newPath, new TextDecoder('utf-8').decode(bytes), zh ? '导入文件' : 'Imported file', sourcePath)
+            } catch { /* 解码失败不阻止导入 */ }
+          }
+          imported.push(newPath)
             const renamed = kbFileBaseName(newPath).toLowerCase() !== name.toLowerCase()
             updateFileJob(job.id, {
                 status: 'success', endedAt: Date.now(), targetPath: newPath,
@@ -4922,6 +4930,8 @@ async function resolveConversionReview(choice: 'keep' | 'update') {
         if (!write?.success) throw new Error(write?.error || 'write failed')
         const now = Date.now()
         const oldRec = fileRegistry.value[kbFileKey(rv.targetPath)] || {}
+        recordFileRevision(rv.targetPath, rv.oldContent, zh ? '更新前备份' : 'Backup before update', rv.sourcePath)
+        recordFileRevision(rv.targetPath, rv.newContent, zh ? '从源文档更新' : 'Updated from source', rv.sourcePath)
         patchFileRegistry(rv.targetPath, {
             role: 'converted', derivedFrom: rv.sourcePath, sourceHash: rv.sourceHash,
             generatedHash: kbTextHash(rv.newContent), generatedAt: now, conversionStatus: 'current',
@@ -4940,7 +4950,7 @@ async function resolveConversionReview(choice: 'keep' | 'update') {
         try { await refreshFileListPreservingState({ selectPath: rv.targetPath }) } catch { /* 忽略元数据刷新失败 */ }
         markKbSelfWrite(1500)
         dismissConversionReview()
-        ElMessage.success(zh ? '转换稿已更新，旧稿已备份到 .kb；请运行增量更新以刷新切片/摘要' : 'Converted note updated; old draft backed up in .kb. Run incremental update to refresh slices/summary')
+        ElMessage.success(zh ? '转换稿已更新，旧稿已备份到 .kb；请在「处理」面板运行「处理知识库」刷新切片/摘要' : 'Converted note updated; old draft backed up in .kb. Run Process knowledge base from the Processing panel to refresh slices/summary')
     } catch (e: any) {
         ElMessage.error(String(e?.message || e || (zh ? '更新转换稿失败' : 'Failed to update converted note')))
     }
@@ -5823,6 +5833,403 @@ const checkFileChangesOnFileView = async () => {
     await detectFileChanges()
 }
 
+// ==================== 统一处理面板（问答 → 处理） ====================
+const wikiCompileRunning = ref(false)
+const wikiCompileDetail = ref('')
+const currentLiveProcessing = computed(() => getKbProcessingStatus(processingStatusPath.value))
+const processEffectiveState = computed(() => effectiveKbJobState(currentLiveProcessing.value, processingNoticeNow.value))
+
+/** 当前任务是否正在运行或暂停；有任务时处理面板禁用新的启动操作。 */
+const processingBusy = computed(() => {
+    const state = processEffectiveState.value
+    return !!(fullPipelineRunning.value || incrementalRunning.value || ingestRunning.value || questionReviewRunning.value || wikiCompileRunning.value
+        || normalizeState.value.converting
+        || extractProgress.value.isRunning || extractProgress.value.isPaused
+        || buildProgress.value.isRunning || buildProgress.value.isPaused
+        || reportProgress.value.isRunning || reportProgress.value.isPaused
+        || prepState.active
+        || state === 'queued' || state === 'running' || state === 'finalizing' || state === 'paused')
+})
+
+const processCanPause = computed(() =>
+    (extractProgress.value.isRunning && !extractProgress.value.isPaused)
+    || (buildProgress.value.isRunning && !buildProgress.value.isPaused)
+    || (reportProgress.value.isRunning && !reportProgress.value.isPaused))
+const processCanResume = computed(() =>
+    extractProgress.value.isPaused || buildProgress.value.isPaused || reportProgress.value.isPaused)
+const processCanStop = computed(() => processCanPause.value || processCanResume.value)
+
+/** 处理计划的静态部分：根据当前数据判断哪些阶段缺失或受变更影响。 */
+const processPanelStages = computed<KbProcessStageView[]>(() => {
+    const zh = store.locales === 'zh'
+    const mdFiles = files.value.filter((f: any) => (f.extension || '').toLowerCase() === '.md')
+    const hasChanges = fileChangeTotal.value > 0
+    const entityCount = globalEntities.value.size
+    const communityCount = communityResult.value
+        ? Number(communityResult.value.count) || 0
+        : Number(currentProcessingSummary.value.communityCount) || 0
+    const reportCount = communityReports.value.length
+    const activeQuestionCount = questionBank.value.filter((q: any) => q.status !== 'merged' && (q.text || q.question)).length
+    const missingVectors = Math.max(0, blocks.value.length - vectorCoverageCount.value)
+    const missingQuestions = missingQuestionBlockCount.value
+    const ontologyNeeded = blocks.value.length > 0 && (entityCount === 0 || hasChanges)
+    const communityNeeded = blocks.value.length > 0 && (entityCount === 0 || communityCount === 0 || hasChanges)
+    const reportNeeded = blocks.value.length > 0 && (entityCount === 0 || communityCount === 0 || hasChanges || reportCount < communityCount)
+    const base: KbProcessStageView[] = [
+        {
+            key: 'convert',
+            label: zh ? '文件转化' : 'Convert',
+            icon: 'fa-file-code-o',
+            state: normalizeState.value.converting ? 'running' : normalizeState.value.missing > 0 ? 'needed' : normalizeState.value.total > 0 ? 'done' : 'skipped',
+            detail: normalizeState.value.converting
+                ? (normalizeState.value.convertingText || (zh ? '正在转化…' : 'Converting…'))
+                : normalizeState.value.missing > 0
+                ? (zh ? `${normalizeState.value.missing} 个文件待转换` : `${normalizeState.value.missing} file(s) to convert`)
+                : normalizeState.value.total > 0
+                    ? (zh ? `${normalizeState.value.total} 个文件已规范化` : `${normalizeState.value.total} file(s) normalized`)
+                    : (zh ? '没有待转化的 PDF/Word/图片/音频' : 'No PDF/Word/image/audio to convert'),
+            view: 'file',
+            canRun: normalizeState.value.missing > 0,
+        },
+        {
+            key: 'slice',
+            label: zh ? '切片' : 'Slice',
+            icon: 'fa-scissors',
+            state: mdFiles.length === 0 && blocks.value.length === 0 ? 'skipped' : (!isSliced.value || hasChanges) ? 'needed' : 'done',
+            detail: mdFiles.length === 0 && blocks.value.length === 0
+                ? (zh ? '还没有可切片的 Markdown 文档' : 'No Markdown documents to slice')
+                : !isSliced.value
+                    ? (zh ? `${mdFiles.length} 个文档待切分` : `${mdFiles.length} document(s) to slice`)
+                    : hasChanges
+                        ? (zh ? `${fileChangeTotal.value} 个文件变更待处理` : `${fileChangeTotal.value} file change(s) pending`)
+                        : (zh ? `${blocks.value.length} 个切片` : `${blocks.value.length} slices`),
+            view: 'slice',
+            canRun: mdFiles.length > 0,
+        },
+        {
+            key: 'embed',
+            label: zh ? '向量化' : 'Embed',
+            icon: 'fa-cube',
+            state: blocks.value.length === 0 ? 'skipped' : missingVectors > 0 ? 'needed' : 'done',
+            detail: blocks.value.length === 0
+                ? (zh ? '先完成切片' : 'Slice first')
+                : missingVectors > 0
+                    ? (zh ? `${missingVectors} 个切片待向量化` : `${missingVectors} slice(s) need embedding`)
+                    : (zh ? `${blocks.value.length} 个切片已向量化` : `${blocks.value.length} slice(s) embedded`),
+            view: 'slice',
+            canRun: blocks.value.length > 0,
+        },
+        {
+            key: 'questions',
+            label: zh ? '题目推理' : 'Questions',
+            icon: 'fa-question-circle-o',
+            state: blocks.value.length === 0 ? 'skipped' : missingQuestions > 0 ? 'needed' : 'done',
+            detail: blocks.value.length === 0
+                ? (zh ? '先完成切片' : 'Slice first')
+                : missingQuestions > 0
+                    ? (zh ? `${missingQuestions} 个切片待抽题` : `${missingQuestions} slice(s) have no questions`)
+                    : (zh ? `${activeQuestionCount} 条问题` : `${activeQuestionCount} question(s)`),
+            view: 'question',
+            canRun: blocks.value.length > 0,
+        },
+        {
+            key: 'review',
+            label: zh ? '独立性审核' : 'Independence review',
+            icon: 'fa-balance-scale',
+            state: questionReviewRunning.value ? 'running' : questionReviewStatus.value ? 'done' : 'optional',
+            detail: questionReviewRunning.value
+                ? (questionReviewStatus.value || (zh ? '正在审核…' : 'Reviewing…'))
+                : questionReviewStatus.value
+                    ? questionReviewStatus.value
+                    : questionBadCount.value > 0
+                        ? (zh ? `${questionBadCount.value} 个问题被标记为不适合独立作答` : `${questionBadCount.value} question(s) flagged as not independently answerable`)
+                        : (zh ? '可选检查：在题库页运行，结果仅本次会话有效' : 'Optional check in Question bank; results are session-only'),
+            view: 'question',
+            canRun: false,
+        },
+        {
+            key: 'ontology',
+            label: zh ? '实体抽取' : 'Ontology',
+            icon: 'fa-eercast',
+            state: blocks.value.length === 0 ? 'skipped' : ontologyNeeded ? 'needed' : 'done',
+            detail: blocks.value.length === 0
+                ? (zh ? '先完成切片' : 'Slice first')
+                : entityCount === 0
+                    ? (zh ? '尚未构建实体与关系' : 'No entities or relations yet')
+                    : hasChanges
+                        ? (zh ? '随文件变更增量提取' : 'Incremental update for changed files')
+                        : (zh ? `${entityCount} 个实体` : `${entityCount} entities`),
+            view: 'ontology',
+            canRun: blocks.value.length > 0,
+        },
+        {
+            key: 'communities',
+            label: zh ? '社区检测' : 'Communities',
+            icon: 'fa-sitemap',
+            state: blocks.value.length === 0 ? 'skipped' : communityNeeded ? 'needed' : 'done',
+            detail: blocks.value.length === 0
+                ? (zh ? '先完成切片' : 'Slice first')
+                : entityCount === 0
+                    ? (zh ? '待实体构建完成后检测' : 'Runs after ontology')
+                    : communityCount === 0
+                        ? (zh ? '尚未检测社区' : 'Not detected yet')
+                        : hasChanges
+                            ? (zh ? '随变更重新检测' : 'Re-run for changed content')
+                            : (zh ? `${communityCount} 个社区` : `${communityCount} communities`),
+            view: 'ontology',
+            canRun: entityCount > 0,
+        },
+        {
+            key: 'reports',
+            label: zh ? '社区报告' : 'Community reports',
+            icon: 'fa-file-text-o',
+            state: blocks.value.length === 0 ? 'skipped' : reportNeeded ? 'needed' : 'done',
+            detail: blocks.value.length === 0
+                ? (zh ? '先完成切片' : 'Slice first')
+                : entityCount === 0 || communityCount === 0
+                    ? (zh ? '待社区检测完成后生成' : 'Runs after communities')
+                    : reportNeeded
+                        ? (zh ? `已生成 ${reportCount} / ${communityCount} 份；未变社区会复用` : `${reportCount} / ${communityCount} generated; unchanged communities are reused`)
+                        : (zh ? `${reportCount} 份报告` : `${reportCount} report(s)`),
+            view: 'ontology',
+            canRun: communityCount > 0,
+        },
+        {
+            key: 'wiki',
+            label: zh ? '知识 Wiki 编译' : 'Wiki compile',
+            icon: 'fa-wikipedia-w',
+            state: wikiCompileRunning.value
+                ? 'running'
+                : wikiMissingPages.value.length > 0
+                    ? 'optional'
+                    : (wikiAutoPages.value.some((page) => page.citations.length > 0) ? 'done' : 'skipped'),
+            detail: wikiCompileRunning.value
+                ? (wikiCompileDetail.value || (zh ? '正在编译 Wiki 页面…' : 'Compiling Wiki pages…'))
+                : wikiMissingPages.value.length > 0
+                    ? (zh
+                        ? `${wikiMissingPages.value.length} 页尚未生成，可单独编译；已有 Wiki 页不会重算`
+                        : `${wikiMissingPages.value.length} page(s) not generated yet; compile separately; existing pages are not regenerated`)
+                    : wikiAutoPages.value.some((page) => page.citations.length > 0)
+                        ? (zh
+                            ? `所有可编译的 Wiki 页面均已生成${wikiNoSourceCount.value ? `；另有 ${wikiNoSourceCount.value} 页没有可回查的原文依据` : ''}`
+                            : `All compilable Wiki pages are generated${wikiNoSourceCount.value ? `; ${wikiNoSourceCount.value} page(s) have no traceable source excerpts` : ''}`)
+                        : (zh ? '暂无可编译的引用页面' : 'No cited pages to compile'),
+            view: 'wiki',
+            canRun: wikiMissingPages.value.length > 0,
+            actionLabel: zh ? '编译未生成' : 'Compile missing',
+        },
+    ]
+
+    // 任务进行中：用实时阶段状态覆盖静态推断（暂停中的阶段也如实显示）
+    const live = currentLiveProcessing.value
+    const liveState = processEffectiveState.value
+    const useLive = !!live && !!liveState && !['completed', 'cancelled'].includes(liveState)
+    const pausedNow = processCanResume.value || liveState === 'paused'
+    return base.map((stage) => {
+        const item = { ...stage }
+        if (questionReviewRunning.value && item.key === 'review') item.state = 'running'
+        if (!useLive) return item
+        const liveStage = live?.stages?.find((s) => s.key === item.key)
+        if (!liveStage) return item
+        if (liveStage.state === 'running') item.state = pausedNow && live?.currentStage === item.key ? 'paused' : 'running'
+        else if (liveStage.state === 'failed') item.state = 'failed'
+        else if (liveStage.state === 'done' && item.state !== 'optional') item.state = 'done'
+        if (liveStage.detail && ['running', 'failed', 'paused'].includes(item.state)) item.detail = liveStage.detail
+        return item
+    })
+})
+
+const processPanelQueuedCount = computed(() => processPanelStages.value.filter((stage) => stage.state === 'needed').length)
+
+const processPanelStats = computed<KbProcessStatView[]>(() => {
+    const zh = store.locales === 'zh'
+    const activeQuestionCount = questionBank.value.filter((q: any) => q.status !== 'merged' && (q.text || q.question)).length
+    const communityCount = communityResult.value
+        ? Number(communityResult.value.count) || 0
+        : Number(currentProcessingSummary.value.communityCount) || 0
+    const missingVectors = Math.max(0, blocks.value.length - vectorCoverageCount.value)
+    const missingQuestions = missingQuestionBlockCount.value
+    return [
+        { key: 'files', icon: 'fa-folder-o', label: zh ? '文件' : 'Files', value: files.value.length, hint: zh ? '当前工作区文件数' : 'Files in the workspace' },
+        { key: 'slices', icon: 'fa-file-text-o', label: zh ? '切片' : 'Slices', value: blocks.value.length, hint: zh ? '当前知识库切片数' : 'Slices in the knowledge base' },
+        {
+            key: 'vectors', icon: 'fa-cube', label: zh ? '已向量化' : 'Embedded',
+            value: `${vectorCoverageCount.value}/${blocks.value.length}`,
+            tone: blocks.value.length > 0 && missingVectors > 0 ? 'warn' : blocks.value.length > 0 ? 'ok' : 'idle',
+            hint: zh ? `已向量化 ${vectorCoverageCount.value} 个切片` : `${vectorCoverageCount.value} embedded slices`,
+        },
+        {
+            key: 'questions', icon: 'fa-question-circle-o', label: zh ? '问题' : 'Questions',
+            value: activeQuestionCount,
+            tone: blocks.value.length > 0 && missingQuestions > 0 ? 'warn' : activeQuestionCount > 0 ? 'ok' : 'idle',
+            hint: zh ? `还有 ${missingQuestions} 个切片没有已推理问题` : `${missingQuestions} slice(s) without reasoned questions`,
+        },
+        { key: 'entities', icon: 'fa-cubes', label: zh ? '实体' : 'Entities', value: globalEntities.value.size, hint: zh ? '本体中的实体数量' : 'Entities in the ontology' },
+        { key: 'communities', icon: 'fa-sitemap', label: zh ? '社区' : 'Communities', value: communityCount, hint: zh ? '社区检测结果' : 'Detected communities' },
+        { key: 'reports', icon: 'fa-file-text-o', label: zh ? '报告' : 'Reports', value: communityReports.value.length, hint: zh ? '社区报告数量' : 'Community reports' },
+    ]
+})
+
+const processPanelJob = computed<KbProcessJobView | null>(() => {
+    const zh = store.locales === 'zh'
+    const live = currentLiveProcessing.value
+    const state = processEffectiveState.value
+    const label = (cn: string, en: string) => zh ? cn : en
+    // 以本地暂停标记为准：状态上报可能晚一拍，避免标题显示「处理中」而按钮已是「继续」。
+    if (processCanResume.value) {
+        return {
+            tone: 'warn', icon: 'fa-pause-circle',
+            title: label('已暂停', 'Paused'),
+            detail: live?.currentLabel || live?.detail || label('点击「继续」恢复处理', 'Resume to continue'),
+            at: live?.updatedAt,
+        }
+    }
+    if (questionReviewRunning.value && !incrementalRunning.value && !fullPipelineRunning.value && !prepState.active) {
+        return {
+            tone: 'busy', icon: 'fa-spinner fa-spin',
+            title: label('独立性审核', 'Independence review'),
+            detail: questionReviewStatus.value || label('正在审核题库…', 'Reviewing the question bank…'),
+            at: live?.updatedAt,
+        }
+    }
+    if (wikiCompileRunning.value && !incrementalRunning.value && !fullPipelineRunning.value) {
+        return {
+            tone: 'busy', icon: 'fa-spinner fa-spin',
+            title: label('Wiki 编译', 'Wiki compile'),
+            detail: wikiCompileDetail.value || label('正在编译 Wiki 页面…', 'Compiling Wiki pages…'),
+            at: live?.updatedAt,
+        }
+    }
+    if (live && state) {
+        const base = { progress: live.progress, at: live.finishedAt || live.updatedAt }
+        if (state === 'queued') return { ...base, tone: 'busy', icon: 'fa-clock-o', title: label('排队中', 'Queued'), detail: live.currentLabel || live.detail || '' }
+        if (state === 'running') return { ...base, tone: 'busy', icon: 'fa-spinner fa-spin', title: label('正在处理', 'Processing'), detail: live.currentLabel || live.detail || '' }
+        if (state === 'finalizing') return { ...base, tone: 'busy', icon: 'fa-spinner fa-spin', title: label('收尾中', 'Finalizing'), detail: live.currentLabel || live.detail || '' }
+        if (state === 'paused') return { ...base, tone: 'warn', icon: 'fa-pause-circle', title: label('已暂停', 'Paused'), detail: live.currentLabel || live.detail || '' }
+        if (state === 'failed') return { ...base, tone: 'error', icon: 'fa-exclamation-circle', title: label('处理失败', 'Processing failed'), detail: live.error || live.currentLabel || live.detail || '' }
+        if (state === 'stalled') return {
+            ...base, tone: 'error', icon: 'fa-exclamation-triangle',
+            title: label('疑似卡住', 'May be stuck'),
+            detail: live.error === 'INTERRUPTED' ? label('上次处理因页面刷新或应用重启而中断', 'The last run was interrupted by a refresh or restart') : (live.error || live.detail || ''),
+        }
+        if (state === 'cancelled') return { ...base, tone: 'warn', icon: 'fa-stop-circle', title: label('已停止', 'Stopped'), detail: live.currentLabel || live.detail || '' }
+        if (state === 'completed') {
+            return {
+                ...base, tone: 'ok', icon: 'fa-check-circle',
+                title: processPanelQueuedCount.value > 0 ? label('上次处理完成，仍有待处理内容', 'Last run completed, more work is pending') : label('已是最新', 'Up to date'),
+                detail: live.currentLabel ? `${live.currentLabel} · ${live.detail || ''}`.trim() : (live.detail || ''),
+            }
+        }
+    }
+    if (processingBusy.value) return { tone: 'busy', icon: 'fa-spinner fa-spin', title: label('正在处理', 'Processing'), detail: '' }
+    if (!store.root) return { tone: 'idle', icon: 'fa-folder-o', title: label('尚未选择知识库', 'No knowledge base selected'), detail: label('先在顶部选择工作区', 'Choose a workspace at the top') }
+    if (files.value.length === 0) return { tone: 'idle', icon: 'fa-folder-open-o', title: label('还没有文件', 'No files yet'), detail: label('导入或放入资料后再处理', 'Add documents before processing') }
+    if (processPanelQueuedCount.value > 0) {
+        return { tone: 'warn', icon: 'fa-info-circle', title: label('有待处理内容', 'Needs processing'), detail: label(`${processPanelQueuedCount.value} 个阶段需要处理`, `${processPanelQueuedCount.value} stage(s) need work`) }
+    }
+    return { tone: 'ok', icon: 'fa-check-circle', title: label('已是最新', 'Up to date'), detail: label('所有处理阶段均已完成', 'All processing stages are complete') }
+})
+
+/** 重新检测文件变更与规范化状态，只更新处理面板，不改变知识库数据。 */
+async function refreshProcessPlan(): Promise<void> {
+    if (!store.root) return
+    scanNormalizeStatus()
+    scanSummaryStatus()
+    if (incrementalRunning.value || prepState.active) return
+    if (!hasManifestUnderRoot()) {
+        fileChanges.value = { added: [], modified: [], deleted: [] }
+        return
+    }
+    await detectFileChanges()
+}
+
+watch(() => viewMode.value, (mode) => {
+    if (mode === 'process') void refreshProcessPlan()
+}, { immediate: true })
+
+async function runProcessKnowledge(): Promise<void> {
+    if (processingBusy.value) return
+    if (!store.root) { await openFolder(); return }
+    await runIncrementalUpdate()
+}
+
+async function runProcessRebuild(): Promise<void> {
+    if (processingBusy.value) return
+    const zh = store.locales === 'zh'
+    try {
+        await ElMessageBox.confirm(
+            zh
+                ? '全部重跑会重新转化、切片、向量化、抽题、抽取实体并重生成社区报告，可能耗时并调用模型。继续？'
+                : 'Rerunning all stages will re-run conversion, slicing, embeddings, questions, ontology and community reports, and may take time and model calls. Continue?',
+            zh ? '重跑全部阶段' : 'Rerun all stages',
+            { confirmButtonText: zh ? '开始重跑' : 'Rerun', cancelButtonText: zh ? '取消' : 'Cancel', type: 'warning' },
+        )
+    } catch { return }
+    await runFullPipeline()
+}
+
+function pauseProcessWork(): void {
+    if (extractProgress.value.isRunning && !extractProgress.value.isPaused) pauseExtract()
+    else if (buildProgress.value.isRunning && !buildProgress.value.isPaused) pauseBuildOntology()
+    else if (reportProgress.value.isRunning && !reportProgress.value.isPaused) pauseCommunityReports()
+}
+
+function resumeProcessWork(): void {
+    if (processCanResume.value) void continuePendingWork()
+}
+
+function stopProcessWork(): void {
+    if (extractProgress.value.isRunning || extractProgress.value.isPaused) stopExtract()
+    else if (buildProgress.value.isRunning || buildProgress.value.isPaused) stopBuildOntology()
+    else if (reportProgress.value.isRunning || reportProgress.value.isPaused) stopCommunityReports()
+}
+
+async function runProcessStage(key: string): Promise<void> {
+    if (processingBusy.value) return
+    try {
+        if (key === 'convert') await normalizeFiles()
+        else if (key === 'slice') await sliceOnly(true)
+        else if (key === 'embed') await embedBlocks()
+        else if (key === 'questions') await startExtract()
+        else if (key === 'ontology') await startBuildOntology()
+        else if (key === 'communities') detectCommunities()
+        else if (key === 'reports') await generateCommunityReportsAction()
+        else if (key === 'wiki') await compileMissingWikiPagesForProcessing()
+        else return
+        await refreshProcessPlan()
+    } catch (e: any) {
+        ElMessage.error(String(e?.message || e || (store.locales === 'zh' ? '处理失败' : 'Processing failed')))
+    }
+}
+
+/** 只编译还没有生成过内容的 Wiki 页；处理面板的 Wiki 编译按钮使用这里，已有页面不会重算。 */
+async function compileMissingWikiPagesForProcessing(onProgress?: (detail: string) => void) {
+    wikiCompileRunning.value = true
+    wikiCompileDetail.value = ''
+    try {
+        return await compileMissingKbWikiPages({
+            kbKey: processingStatusPath.value,
+            pages: wikiAutoPages.value,
+            generateText: wikiGenerateText,
+            zh: store.locales === 'zh',
+            onProgress: (p) => {
+                const msg = store.locales === 'zh'
+                    ? `Wiki 编译 ${p.index}/${p.total}：${p.page.title}`
+                    : `Wiki compile ${p.index}/${p.total}: ${p.page.title}`
+                wikiCompileDetail.value = msg
+                onProgress?.(msg)
+            },
+        })
+    } finally {
+        wikiCompileRunning.value = false
+        wikiCompileDetail.value = ''
+    }
+}
+
+function openProcessStageView(view: string): void {
+    if (view === 'file' || view === 'slice' || view === 'question' || view === 'ontology' || view === 'card' || view === 'wiki') viewMode.value = view
+}
+
 /** 去抖调度：同一批事件（如进入文件页 + 文件列表加载完成）只合并执行一次检测 */
 let fileViewCheckScheduled = false
 const scheduleFileViewChangeCheck = () => {
@@ -5965,47 +6372,123 @@ const incrementalCommunityReports = async (onProgress?: (d: string) => void): Pr
     return { generated, reused }
 }
 
-/** 增量更新主流程：检测 → 切片 → 文件摘要 → 本体 → 社区 → 报告（prep-status-panel 展示） */
+/**
+ * 统一处理主流程（原增量更新）：
+ * 转化 → 检测文件 → 切片 → 向量化 → 文件摘要 → 题库 → 本体 → 社区 → 报告。
+ * 只处理缺失或受影响的阶段；首次处理、文件变更与断点补齐都走这一条流程。
+ */
 const runIncrementalUpdate = async () => {
     if (incrementalRunning.value) return
     if (!store.root) { ElMessage.warning(store.locales === 'zh' ? '请先选择知识库文件夹' : 'Select a KB folder first'); return }
+    // 已加载的知识库来自其他文件夹时，不能拿当前工作区文件去重切，否则会误清空原切片。
+    if (blocks.value.length > 0 && buildManifest.value && Object.keys(buildManifest.value).length > 0 && !hasManifestUnderRoot()) {
+        const msg = store.locales === 'zh'
+            ? '当前知识库的记录属于另一个文件夹，已跳过处理；请先切换回原工作区，或使用「全部重跑」明确处理当前文件夹。'
+            : 'This knowledge base was built from another folder, so processing was skipped; switch back to its workspace or use Rerun all to process the current folder explicitly.'
+        kb_state.value = msg
+        ElMessage.warning(msg)
+        return
+    }
     incrementalRunning.value = true
     resetPrepState()
     prepState.active = true
     const zh = (s: string, e: string) => (store.locales === 'zh' ? s : e)
     prepState.steps = [
-        { step: zh('检测变更', 'Detect changes'), status: 'pending', detail: '' },
-        { step: zh('切片增量', 'Slice'), status: 'pending', detail: '' },
+        { step: zh('转化文件', 'Convert'), status: 'pending', detail: '' },
+        { step: zh('检测文件', 'Detect files'), status: 'pending', detail: '' },
+        { step: zh('切片', 'Slice'), status: 'pending', detail: '' },
+        { step: zh('向量化', 'Embed'), status: 'pending', detail: '' },
         { step: zh('文件摘要', 'File summary'), status: 'pending', detail: '' },
+        { step: zh('问题提取', 'Questions'), status: 'pending', detail: '' },
         { step: zh('本体增量', 'Ontology'), status: 'pending', detail: '' },
         { step: zh('社区', 'Communities'), status: 'pending', detail: '' },
         { step: zh('报告增量', 'Reports'), status: 'pending', detail: '' },
     ]
+    let currentStep = 0
+    const updateStep = (index: number, status: 'pending' | 'running' | 'done' | 'error', detail = '') => {
+        currentStep = index
+        setPrepStep(index, status, detail)
+    }
     try {
-        // 1. 检测变更
-        setPrepStep(0, 'running', zh('扫描文件...', 'Scanning files...'))
+        // 0. 文件转化：PDF/Word/图片/音频先规范化为 Markdown
+        updateStep(0, 'running', zh('正在检查需要规范化的文件…', 'Checking files to normalize…'))
+        scanNormalizeStatus()
+        const normalizeBefore = normalizeState.value.missing
+        if (normalizeBefore > 0) {
+            await normalizeFiles()
+            const normalizeAfter = normalizeState.value.missing
+            const converted = Math.max(0, normalizeBefore - normalizeAfter)
+            if (converted === 0) {
+                updateStep(0, 'error', zh('文件转化失败，请检查转换配置', 'Conversion failed; check the conversion settings'))
+                throw new Error(zh('文件转化失败', 'File conversion failed'))
+            }
+            updateStep(0, 'done', zh(`已转化 ${converted} 个，剩余 ${normalizeAfter} 个待转换`, `Converted ${converted}, ${normalizeAfter} still pending`))
+        } else {
+            updateStep(0, 'done', zh('无需转化', 'Nothing to convert'))
+        }
+
+        // 1. 检测文件变更
+        updateStep(1, 'running', zh('扫描文件...', 'Scanning files...'))
         const changes = await detectFileChanges()
         const changedFiles = [...changes.added, ...changes.modified]
-        const total = changedFiles.length + changes.deleted.length
-        if (total === 0) {
-            setPrepStep(0, 'done', zh('无文件变更', 'No changes'))
-            kb_state.value = zh('未检测到文件变更', 'No file changes detected')
+        const mdFiles = files.value.filter((f: any) => (f.extension || '').toLowerCase() === '.md')
+        const needsSlice = changedFiles.length > 0 || changes.deleted.length > 0 || (blocks.value.length === 0 && mdFiles.length > 0)
+        const needsEmbed = blocks.value.length > 0 && (
+            kbVectorStoreBacked.value
+                ? blocks.value.length > vectorCoverageCount.value
+                : blocks.value.some((b: any) => !(b.A_vector && b.A_vector.length))
+        )
+        const needsQuestions = blocks.value.length > 0 && missingQuestionBlockCount.value > 0
+        const needsOntologyBuild = blocks.value.length > 0 && globalEntities.value.size === 0
+        const knownCommunityCount = communityResult.value
+            ? Number(communityResult.value.count) || 0
+            : Number(currentProcessingSummary.value.communityCount) || 0
+        const needsCommunityDetection = blocks.value.length > 0 && globalEntities.value.size > 0 && !communityResult.value && knownCommunityCount === 0
+        const needsReports = knownCommunityCount > 0 && communityReports.value.length < knownCommunityCount
+        const hasWork = needsSlice || needsEmbed || needsQuestions || needsOntologyBuild || needsCommunityDetection || needsReports
+            || changedFiles.length > 0 || changes.deleted.length > 0
+        updateStep(1, 'done', zh(`新增 ${changes.added.length} / 修改 ${changes.modified.length} / 删除 ${changes.deleted.length}`, `+${changes.added.length} ~${changes.modified.length} -${changes.deleted.length}`))
+        if (!hasWork) {
+            kb_state.value = zh('知识库已是最新，无需处理', 'Knowledge base is already up to date')
             return
         }
-        setPrepStep(0, 'done', zh(`新增 ${changes.added.length} / 修改 ${changes.modified.length} / 删除 ${changes.deleted.length}`, `+${changes.added.length} ~${changes.modified.length} -${changes.deleted.length}`))
 
-        // 2. 切片（全量重切 + 向量/推理复用，增量体现在不重复计算）
-        if (changedFiles.length > 0) {
-            setPrepStep(1, 'running', zh('重切变更文件...', 'Re-slicing changed files...'))
-            await sliceOnly(true, (d) => setPrepStep(1, 'running', d))
-            setPrepStep(1, 'done', zh(`切片完成：${blocks.value.length} 个`, `Sliced: ${blocks.value.length}`))
+        // 2. 切片（重建全部 Markdown 切片，但复用内容未变切片的向量与问题）
+        if (needsSlice) {
+            updateStep(2, 'running', zh('重切变更文件...', 'Re-slicing changed files...'))
+            await sliceOnly(true, (d) => updateStep(2, 'running', d))
+            updateStep(2, 'done', zh(`切片完成：${blocks.value.length} 个`, `Sliced: ${blocks.value.length}`))
         } else {
-            setPrepStep(1, 'done', zh('无切片变更', 'No slice change'))
+            updateStep(2, 'done', zh('无切片变更', 'No slice change'))
         }
 
-        // 3. 文件摘要（summarize_file 原语，fileIndex 幂等增量）
+        // 3. 向量化：只补缺失切片；内容未变的切片沿用旧向量（切片后重新计算，首次构建同样适用）
+        const embedPendingNow = blocks.value.length > 0 && (
+            kbVectorStoreBacked.value
+                ? blocks.value.length > vectorCoverageCount.value
+                : blocks.value.some((b: any) => !(b.A_vector && b.A_vector.length))
+        )
+        if (embedPendingNow) {
+            updateStep(3, 'running', zh(`正在补齐 ${Math.max(0, blocks.value.length - vectorCoverageCount.value)} 个切片向量…`, `Embedding ${Math.max(0, blocks.value.length - vectorCoverageCount.value)} slice(s)…`))
+            await embedBlocks((d) => updateStep(3, 'running', d))
+            if (kbVectorStoreBacked.value && blocks.value.every((b: any) => b.A_vector && b.A_vector.length)) {
+                kbVectorStoreCount.value = blocks.value.length
+            }
+            const stillMissing = kbVectorStoreBacked.value
+                ? blocks.value.length - vectorCoverageCount.value
+                : blocks.value.filter((b: any) => !(b.A_vector && b.A_vector.length)).length
+            if (stillMissing > 0) {
+                updateStep(3, 'error', zh(`仍有 ${stillMissing} 个切片未向量化`, `${stillMissing} slice(s) still not embedded`))
+                throw new Error(zh('向量化未完成，请检查嵌入模型', 'Embedding did not finish; check the embed model'))
+            }
+            updateStep(3, 'done', zh(`向量化完成：共 ${blocks.value.length} 个切片`, `Embedding done: ${blocks.value.length} slices`))
+        } else {
+            updateStep(3, 'done', zh('向量均已就绪', 'Embeddings ready'))
+        }
+
+        // 4. 文件摘要（summarize_file 原语，fileIndex 幂等增量）
         if (changedFiles.length > 0) {
-            setPrepStep(2, 'running', zh('生成变更文件的摘要...', 'Summarizing changed files...'))
+            updateStep(4, 'running', zh('生成变更文件的摘要...', 'Summarizing changed files...'))
             const ingestCtx: IngestionContext = {
                 blocks: blocks.value as any,
                 config: { url: model.value.url, embed: model.value.embed, chat: model.value.chat, process: model.value.process, processPrompt: getConfiguredIngestPrompt('processPrompt') || model.value.processPrompt, fileSummaryPrompt: getConfiguredIngestPrompt('fileSummaryPrompt') || undefined, think: model.value.think },
@@ -6014,50 +6497,74 @@ const runIncrementalUpdate = async () => {
                     syncFileSummary: (fp: string, s: string) => syncFileSummaryToFrontmatter(fp, s),
                 }),
                 fileIndex: fileIndex.value as Map<string, any>,
-                onProgress: (msg) => setPrepStep(2, 'running', msg),
+                onProgress: (msg) => updateStep(4, 'running', msg),
                 isCancelled: () => !incrementalRunning.value,
             }
             const fs = await summarizeFile(ingestCtx, {})
-            setPrepStep(2, 'done', zh(`摘要：成功 ${fs.processed} / 失败 ${fs.failed}`, `Summary: ok ${fs.processed} / fail ${fs.failed}`))
+            updateStep(4, 'done', zh(`摘要：成功 ${fs.processed} / 失败 ${fs.failed}`, `Summary: ok ${fs.processed} / fail ${fs.failed}`))
         } else {
-            setPrepStep(2, 'done', zh('无摘要变更', 'No summary change'))
+            updateStep(4, 'done', zh('无摘要变更', 'No summary change'))
         }
 
-        // 4. 本体增量
-        if (changedFiles.length > 0 || changes.deleted.length > 0) {
-            setPrepStep(3, 'running', zh('本体增量抽取与清理...', 'Incremental ontology...'))
-            await incrementalExtractEntities(changedFiles, changes.deleted, (d) => setPrepStep(3, 'running', d))
-            setPrepStep(3, 'done', zh(`本体：${globalEntities.value.size} 实体`, `Ontology: ${globalEntities.value.size} entities`))
+        // 5. 题库：只抽取还没有问题的切片（内容未变且 ID 保留的切片会跳过）
+        if (blocks.value.length > 0 && missingQuestionBlockCount.value > 0) {
+            updateStep(5, 'running', zh(`正在提取问题：${missingQuestionBlockCount.value} 个切片待处理…`, `Extracting questions for ${missingQuestionBlockCount.value} slice(s)…`))
+            await startExtract()
+            const left = missingQuestionBlockCount.value
+            updateStep(5, 'done', left > 0
+                ? zh(`问题提取完成，仍有 ${left} 个切片未产出问题`, `Extraction done, ${left} slice(s) still have no questions`)
+                : zh(`题库已就绪：${questionBank.value.filter((q: any) => q.status !== 'merged' && (q.text || q.question)).length} 条`, `Question bank ready: ${questionBank.value.filter((q: any) => q.status !== 'merged' && (q.text || q.question)).length}`))
         } else {
-            setPrepStep(3, 'done', zh('无本体变更', 'No ontology change'))
+            updateStep(5, 'done', zh('题库无需变更', 'No question change'))
         }
 
-        // 5. 社区（全量重跑 Louvain，毫秒级）
-        setPrepStep(4, 'running', zh('重跑社区检测...', 'Re-running communities...'))
-        detectCommunities()
-        setPrepStep(4, 'done', zh(`社区：${communityResult.value?.count ?? 0} 个`, `Communities: ${communityResult.value?.count ?? 0}`))
+        // 6. 本体：空库构建；已有实体时只做变更文件的增量抽取与删除清理
+        if (blocks.value.length > 0 && globalEntities.value.size === 0) {
+            updateStep(6, 'running', zh('正在构建本体…', 'Building ontology…'))
+            await startBuildOntology((d) => updateStep(6, 'running', d))
+            updateStep(6, 'done', zh(`本体：${globalEntities.value.size} 实体`, `Ontology: ${globalEntities.value.size} entities`))
+        } else if (blocks.value.length > 0 && (changedFiles.length > 0 || changes.deleted.length > 0)) {
+            updateStep(6, 'running', zh('本体增量抽取与清理...', 'Incremental ontology...'))
+            await incrementalExtractEntities(changedFiles, changes.deleted, (d) => updateStep(6, 'running', d))
+            updateStep(6, 'done', zh(`本体：${globalEntities.value.size} 实体`, `Ontology: ${globalEntities.value.size} entities`))
+        } else {
+            updateStep(6, 'done', zh('无本体变更', 'No ontology change'))
+        }
 
-        // 6. 报告增量
+        // 7. 社区（全量重跑 Louvain，毫秒级）
+        if (blocks.value.length > 0) {
+            updateStep(7, 'running', zh('重跑社区检测...', 'Re-running communities...'))
+            detectCommunities()
+            updateStep(7, 'done', zh(`社区：${communityResult.value?.count ?? 0} 个`, `Communities: ${communityResult.value?.count ?? 0}`))
+        } else {
+            updateStep(7, 'done', zh('无切片，跳过社区', 'No slices; communities skipped'))
+        }
+
+        // 8. 报告增量
         if (communityResult.value && communityResult.value.count > 0) {
-            setPrepStep(5, 'running', zh('社区报告增量更新...', 'Updating community reports...'))
-            const r = await incrementalCommunityReports((d) => setPrepStep(5, 'running', d))
-            setPrepStep(5, 'done', zh(`报告：生成 ${r.generated} / 复用 ${r.reused}`, `Reports: gen ${r.generated} / reuse ${r.reused}`))
+            updateStep(8, 'running', zh('社区报告增量更新...', 'Updating community reports...'))
+            const r = await incrementalCommunityReports((d) => updateStep(8, 'running', d))
+            updateStep(8, 'done', zh(`报告：生成 ${r.generated} / 复用 ${r.reused}`, `Reports: gen ${r.generated} / reuse ${r.reused}`))
         } else {
-            setPrepStep(5, 'done', zh('无社区', 'No communities'))
+            updateStep(8, 'done', zh('无社区', 'No communities'))
         }
 
         await refreshBuildManifest()
-        // 增量处理已应用：清除文件标签页的变更标记（新增/修改/删除已同步到知识库）
+        // 处理已应用：清除文件标签页的变更标记（新增/修改/删除已同步到知识库）
         fileChanges.value = { added: [], modified: [], deleted: [] }
+        scanNormalizeStatus()
+        scanSummaryStatus()
         try { scheduleRefreshAtlas(120) } catch (e) {}
-        kb_state.value = zh('增量更新完成', 'Incremental update done')
-    } catch (error) {
-        console.error('增量更新失败:', error)
-        kb_state.value = zh('增量更新失败', 'Incremental update failed')
+        kb_state.value = zh('处理完成', 'Processing complete')
+    } catch (error: any) {
+        const message = String(error?.message || error || '')
+        updateStep(currentStep, 'error', message || zh('处理失败', 'Processing failed'))
+        console.error('知识库处理失败:', error)
+        kb_state.value = zh(`处理中断：${message || '处理失败'}`, `Processing stopped: ${message || 'failed'}`)
     } finally {
         prepState.active = false
         incrementalRunning.value = false
-        // 增量更新会重建切片/文件摘要，结束后刷新摘要状态
+        // 处理会重建切片/文件摘要，结束后刷新摘要状态
         scanSummaryStatus()
     }
 }
@@ -6097,20 +6604,20 @@ const autoCheckIncremental = async () => {
         )
         if (action !== 'confirm') {
             kb_state.value = store.locales === 'zh'
-                ? '已跳过知识库更新处理，可点击切片中的「增量更新」按钮手动处理'
-                : 'KB update skipped; use the "Incremental update" button to process manually'
+                ? '已跳过知识库更新处理，可在「问答 → 处理」面板中手动处理'
+                : 'KB update skipped; process it manually from QA → Processing'
             return
         }
     } catch {
         // 用户点击右上角 X 关闭对话框 → 同样视为跳过
         kb_state.value = store.locales === 'zh'
-            ? '已跳过知识库更新处理，可点击切片中的「增量更新」按钮手动处理'
-            : 'KB update skipped; use the "Incremental update" button to process manually'
+            ? '已跳过知识库更新处理，可在「问答 → 处理」面板中手动处理'
+            : 'KB update skipped; process it manually from QA → Processing'
         return
     }
     kb_state.value = store.locales === 'zh'
-        ? `检测到 ${total} 个文件变更，正在增量更新...`
-        : `${total} file changes detected, running incremental update...`
+        ? `检测到 ${total} 个文件变更，正在处理...`
+        : `${total} file changes detected, processing...`
     await runIncrementalUpdate()
 }
 
@@ -6512,61 +7019,18 @@ const migrateLegacyKb = async (pathOverride?: string) => {
     }
 }
 
-async function organizeKbFiles(): Promise<void> {    showKbMenu.value = false
-    if (!store.root) return
-    try {
-        await ElMessageBox.confirm(
-            store.locales === 'zh'
-                ? '把工作区根目录下的 .kb 及其 .learning 记录移动到「知识库/<库名>/」文件夹？原有文件会移动，不会复制。'
-                : 'Move root-level .kb files and their .learning records into “知识库/<name>/” folders? Files are moved, not copied.',
-            store.locales === 'zh' ? '整理知识库文件' : 'Organize KB files',
-            { confirmButtonText: store.locales === 'zh' ? '开始整理' : 'Organize', cancelButtonText: store.locales === 'zh' ? '取消' : 'Cancel' },
-        )
-    } catch { return }
-
-    const res: any = await aikmIpc.invoke('getFilesRelation', store.root, 1)
-    const kbs = (res?.fileList || []).filter((f: any) => f.type === 'file' && /\.kb$/i.test(String(f.label || f.path || '')))
-    if (!kbs.length) {
-        ElMessage.info(store.locales === 'zh' ? '根目录没有需要整理的 .kb' : 'No root-level .kb to organize')
-        return
-    }
-    const base = `${store.root}/知识库`
-    await getPlatform().fs.createFolder(store.root, '知识库')
-    let moved = 0
-    for (const f of kbs) {
-        const fileName = String(f.label || f.path.split(/[\\/]/).pop() || '')
-        const name = fileName.replace(/\.kb$/i, '')
-        const folder = await getPlatform().fs.createFolder(base, name) || `${base}/${name}`
-        const movedKb = await getPlatform().fs.moveFile(f.path, folder)
-        if (!movedKb.success) continue
-        moved++
-        const stem = f.path.replace(/\.kb$/i, '')
-        await closeVectorDbHandle(f.path)
-        await getPlatform().fs.moveFile(`${stem}.learning`, folder)
-        await getPlatform().fs.moveFile(`${stem}.learning.json`, folder)
-        // 测试结果侧车（3.1 起）跟着 .kb 一起走
-        await getPlatform().fs.moveFile(`${stem}.testdata.json`, folder)
-        // 向量库（.kbdb）也一起搬；-wal/-shm 是它的运行时文件
-        await getPlatform().fs.moveFile(`${stem}.kbdb`, folder)
-        await getPlatform().fs.moveFile(`${stem}.kbdb-wal`, folder)
-        await getPlatform().fs.moveFile(`${stem}.kbdb-shm`, folder)
-    }
-    await scanKnowledgeBases()
-    ElMessage.success(store.locales === 'zh' ? `已整理 ${moved} 个知识库` : `Organized ${moved} KB(s)`)
-}
-
 const save = async function(opts?: { targetPath?: string }){
     const now = new Date();
     const timestamp = `${now.getFullYear()}-${(now.getMonth()+1).toString().padStart(2, '0')}-${now.getDate().toString().padStart(2, '0')}_${now.getHours().toString().padStart(2, '0')}-${now.getMinutes().toString().padStart(2, '0')}-${now.getSeconds().toString().padStart(2, '0')}`;
     
-    // 精简模式：关闭「保存向量数据」时，不把向量写入 .kb（切片/文件摘要/问题向量），
-    // 首次问答用当前嵌入模型按需重新推导（模块内 ensureKbReady 与外部 kbRetrieval 均已支持懒补全）
-    const persistVectors = model.value.saveVectors !== false
+    // 向量默认存 .kbdb：保存时自动写库并让 .kb 瘦身。
+    // 只有用户明确关闭「自动写入向量库」时才回退为内联向量；保留显式旧配置的精简模式。
+    const autoVectorDb = model.value.autoVectorDb !== false
+    const persistVectors = model.value.saveVectors !== false || !autoVectorDb
     // 测试结果单独存侧车文件：<库名>.testdata.json（同一文件夹）。
     // 之前写进 .kb 会让一个 65 块的知识库膨胀到 68MB（实测 63% 是测试数据），
     // 打开/保存都变慢；分开后 .kb 只留切片与配置。
     const persistTestData = model.value.saveTestResults === true
-    const autoVectorDb = model.value.autoVectorDb !== false
     
     // 目标路径：传了 targetPath = 「保存当前版本」（覆盖，不弹命名框）；
     // 否则弹输入框（保存为新版本）。
@@ -6616,6 +7080,8 @@ const save = async function(opts?: { targetPath?: string }){
     // - 这一步也顺带解决了大库迁移：保存时直接从内存写 .kbdb，不需要先 JSON.parse 整个旧 .kb。
     const kbPath = explicitTarget || `${store.root}/知识库/${kbFolderName}/${kbFileName}`
     const kbDir = kbPath.slice(0, kbPath.lastIndexOf('/'))
+    const wikiSourceKey = processingStatusPath.value || normalizeKbProcessingPath(kbPath)
+    const wikiTargetKey = normalizeKbProcessingPath(kbPath)
     const kbdbName = kbdbPathOf(kbFileName)
     const sourceKbPath = String(lastLoadedKbPath || '')
     const isNewTarget = !!sourceKbPath && sourceKbPath.replace(/\\/g, '/') !== kbPath.replace(/\\/g, '/')
@@ -6629,7 +7095,7 @@ const save = async function(opts?: { targetPath?: string }){
     // 换过嵌入模型：旧库向量与当前模型不可比，直接写库会污染索引 → 要求先重建
     if (dbExists && vectorDbInfo?.stats.model && model.value.embed && vectorDbInfo.stats.model !== model.value.embed) {
         kb_state.value = store.locales === 'zh'
-            ? `嵌入模型已变更（库：${vectorDbInfo.stats.model}，当前：${model.value.embed}）：请先在「版本 → 向量库 → 重建向量库」后再保存`
+            ? `嵌入模型已变更（库：${vectorDbInfo.stats.model}，当前：${model.value.embed}）：请先在「处理」面板点击「重建向量库」后再保存`
             : `Embed model changed (DB: ${vectorDbInfo.stats.model}, current: ${model.value.embed}); rebuild the vector DB before saving`
         ElMessage.warning(kb_state.value)
         return
@@ -6880,6 +7346,8 @@ const save = async function(opts?: { targetPath?: string }){
         testCases: testCases.value,
         // 说明文字：在「版本管理」里编辑，随 .kb 保存（供同事/未来的自己识别这份库的用途）
         description: kbDescription.value,
+        // Wiki 的人工/AI 修订、规则、日志、问答沉淀与生成状态随 .kb 保存；自动页仍由切片/实体/报告实时装配。
+        wiki: exportKbWikiState(wikiSourceKey),
         // 测试页结果不再写进 .kb：另存 <库名>.testdata.json（见下方写盘顺序）
         testData: null,
         // 精简模式 / 3.2：问题向量(qVector)不写入 .kb（内存保留；首次问答按需补全）
@@ -6933,6 +7401,8 @@ const save = async function(opts?: { targetPath?: string }){
             }
             const success = await getPlatform().fs.saveText(kbPath, JSON.stringify(saveData))
             if (success) {
+                // 「保存为新版本」：把当前 Wiki 状态复制到新版本 key，版本下拉切到新版本后页面不丢失。
+                if (wikiTargetKey && wikiSourceKey !== wikiTargetKey) copyKbWikiState(wikiSourceKey, wikiTargetKey)
                 // 自愈：向量库已经完整（vectors ≥ 切片数），但本次仍写成了内联向量
                 // （旧渲染层代码/竞态/写库判断失败都可能造成）→ 立即重写成 3.2 瘦身版，
                 // 保证"库完整时 .kb 一定不含 A_vector"，不会出现保存后体积反而变大。
@@ -7037,8 +7507,8 @@ const saveCurrentVersion = async () => {
 const canSaveCurrentVersion = computed(() => !!(currentKbPath.value || lastLoadedKbPath || blocks.value.length > 0 || files.value.length > 0))
 
 /**
- * 重建向量库（版本管理 → 向量库 → 重建）：
- * 1) 3.2 的 .kb 没有内联向量 → 先重新向量化全部切片；
+ * 重建向量库（处理面板 → 重建向量库）：
+ * 1) 3.2 的 .kb 没有内联向量 → 缺少向量的切片先重新向量化；
  * 2) 再保存当前版本（保存流程会自动 upsert .kbdb + 瘦身 .kb）。
  */
 const handleRebuildVectorDb = async () => {
@@ -7051,6 +7521,15 @@ const handleRebuildVectorDb = async () => {
         ElMessage.warning(store.locales === 'zh' ? '请先保存一个知识库版本' : 'Save a KB version first')
         return
     }
+    try {
+        await ElMessageBox.confirm(
+            store.locales === 'zh'
+                ? '重建 .kbdb 并更新当前版本？缺少向量的切片会先重新向量化，已有向量直接写入新库（耗时取决于嵌入模型与切片数），完成后更新并保存当前知识库版本。'
+                : 'Rebuild .kbdb and update the current version? Slices missing vectors are re-embedded first; existing vectors are written to the new DB (time depends on the embed model and slice count), then the current knowledge base version is updated and saved.',
+            store.locales === 'zh' ? '重建向量库' : 'Rebuild vector DB',
+            { confirmButtonText: store.locales === 'zh' ? '开始重建' : 'Rebuild', cancelButtonText: store.locales === 'zh' ? '取消' : 'Cancel', type: 'warning' },
+        )
+    } catch { return }
     const missing = blocks.value.filter((b: any) => !Array.isArray(b.A_vector) || !b.A_vector.length).length
     if (missing > 0) {
         kb_state.value = store.locales === 'zh'
@@ -7129,6 +7608,9 @@ const loadKnowledgeBases = async function(index?: number) {
         if (!saveData.blocks || !saveData.config || !saveData.fileSummaries) {
             throw new Error('知识库文件格式错误')
         }
+
+        // 新版 .kb 携带 Wiki 状态；旧版本 .kb 没有该字段时保留本机原有数据。
+        importKbWikiState(normalizeKbProcessingPath(kbFile.path), (saveData as any).wiki)
         
         // 说明文字（版本管理页编辑）随 .kb 恢复
         kbDescription.value = String(saveData.description || '')
@@ -7439,7 +7921,7 @@ const loadKnowledgeBases = async function(index?: number) {
             }
             
             // 与「问题提取」一致：加载到未完成/进行中的本体构建进度时不自动继续，
-            // 统一恢复为「可恢复（暂停）」状态，等待用户在底部状态栏或「百科」页点击「继续」后再运行。
+            // 统一恢复为「可恢复（暂停）」状态，等待用户在「实体」或「图谱」页点击「继续」后再运行。
             const savedRun = saveData.buildProgress.isRunning === true || saveData.buildProgress.isPaused === true
             // 旧版 bug 残留：批次索引 ≥ 总批次数（已完成/越界如 20/19）→ 视为“已完成”，不再进入可恢复状态
             const staleDone = (saveData.buildProgress.totalBatches || 0) > 0
@@ -7461,8 +7943,8 @@ const loadKnowledgeBases = async function(index?: number) {
                 }
                 saveBuildProgress()
                 kb_state.value += (store.locales === 'zh'
-                    ? `，检测到未完成的本体构建进度 (${buildProgress.value.currentBatchIndex}/${buildProgress.value.totalBatches} 批次)，请在底部状态栏或「百科」页点击「继续」恢复`
-                    : `, unfinished ontology build progress detected (${buildProgress.value.currentBatchIndex}/${buildProgress.value.totalBatches} batches), click "Resume" in the status bar or the Encyclopedia tab to continue`)
+                    ? `，检测到未完成的本体构建进度 (${buildProgress.value.currentBatchIndex}/${buildProgress.value.totalBatches} 批次)，请在「实体」或「图谱」页点击「继续」恢复`
+                    : `, unfinished ontology build progress detected (${buildProgress.value.currentBatchIndex}/${buildProgress.value.totalBatches} batches), click "Resume" on the Entities or Graph tab to continue`)
             } else if (staleDone) {
                 // 忽略旧版遗留的“已完成/越界”进度记录，避免每次重读都提示 20/19
                 clearBuildProgress()
@@ -7748,6 +8230,56 @@ interface OntologyRelation {
 const globalEntities = ref<Map<string, OntologyEntity>>(new Map())
 const globalRelations = ref<Map<string, OntologyRelation>>(new Map())
 const entityToBlocksIndex = ref<Map<string, Set<string>>>(new Map())
+const wikiEntities = computed(() => Array.from(globalEntities.value.values()).map((entity) => ({
+    id: entity.id,
+    name: entity.name,
+    type: entity.type,
+    description: entity.description,
+    facts: entity.facts,
+    associatedBlocks: entity.associatedBlocks,
+    associatedFiles: entity.associatedFiles,
+    evidence: entity.evidence,
+})))
+const wikiRelations = computed(() => Array.from(globalRelations.value.values()).map((relation) => ({
+    id: relation.id,
+    source: relation.source,
+    target: relation.target,
+    type: relation.type,
+    description: relation.description,
+    sourceBlocks: relation.sourceBlocks,
+    evidence: relation.evidence,
+})))
+const wikiReports = computed(() => (communityReports.value || []).map((report: any) => ({
+    communityId: report.communityId,
+    title: report.title,
+    summary: report.summary,
+    findings: report.findings,
+    members: report.members,
+})))
+const wikiCommunityMembers = computed<Record<number, string[]>>(() => {
+    const out: Record<number, string[]> = {}
+    const communities: any = communityResult.value?.communities
+    if (communities && typeof communities.entries === 'function') {
+        for (const [id, members] of communities.entries()) {
+            out[Number(id)] = Array.isArray(members) ? members.map((x: any) => String(x)) : []
+        }
+    }
+    return out
+})
+const wikiAutoPages = computed(() => generateKbWikiPages({
+    kbName: currentKbDisplayName.value,
+    blocks: blocks.value || [],
+    entities: wikiEntities.value || [],
+    relations: wikiRelations.value || [],
+    reports: wikiReports.value || [],
+    communityMembers: wikiCommunityMembers.value || {},
+    zh: store.locales === 'zh',
+    relationTypesText: String(model.value?.ontologyRelationTypes || ''),
+}))
+/** 还没有 AI/人工生成内容的 Wiki 页；处理面板的编译按钮只处理这些页面。 */
+const wikiMissingPages = computed(() => wikiAutoPages.value.filter((page) =>
+    page.citations.length > 0 && !getWikiOverride(processingStatusPath.value, page.id)))
+const wikiNoSourceCount = computed(() => wikiAutoPages.value.filter((page) => !page.citations.length).length)
 
 // ==================== 卡片视图相关 ====================
 const entityCards = ref<Array<{
@@ -7825,7 +8357,7 @@ const batchReasoningAllCards = async () => {
     )
     
     if (batchReasoningQueue.value.length === 0) {
-        kb_state.value = store.locales === 'zh' ? '所有百科条目都已有描述' : 'All encyclopedia entries already have descriptions'
+        kb_state.value = store.locales === 'zh' ? '所有实体条目都已有描述' : 'All entities entries already have descriptions'
         return
     }
     
@@ -7833,7 +8365,7 @@ const batchReasoningAllCards = async () => {
     batchReasoningCurrentIndex.value = 0
     
     kb_state.value = store.locales === 'zh' ?
-        `开始批量推理 ${batchReasoningQueue.value.length} 个百科条目...` :
+        `开始批量推理 ${batchReasoningQueue.value.length} 个实体条目...` :
         `Starting batch reasoning for ${batchReasoningQueue.value.length} cards...`
     
     for (let i = 0; i < batchReasoningQueue.value.length; i++) {
@@ -7860,7 +8392,7 @@ const batchReasoningAllCards = async () => {
     handleCardSearch()
     
     kb_state.value = store.locales === 'zh' ?
-        `批量推理完成！共处理 ${batchReasoningCurrentIndex.value} 个百科条目` :
+        `批量推理完成！共处理 ${batchReasoningCurrentIndex.value} 个实体条目` :
         `Batch reasoning completed! Processed ${batchReasoningCurrentIndex.value} cards`
 }
 
@@ -8509,6 +9041,21 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
         for (const ref of evidenceResult.refs) {
             if (!matchedBlockIds.includes(ref.blockId)) matchedBlockIds.push(ref.blockId)
         }
+        // 模型有时没有返回可校验的 quote，但实体确实是从这个文件抽出的。
+        // 只要文件有原文，就从命中的切片（找不到命中时取该文件切片）补出可回查的证据。
+        let evidenceRefs = evidenceResult.refs
+        if (!evidenceRefs.length && fileBlocks.length) {
+            const matchedBlocks = fileBlocks.filter((b: any) => matchedBlockIds.includes(String(b.id)))
+            evidenceRefs = buildKbEvidenceRefsFromBlocks(matchedBlocks.length ? matchedBlocks : fileBlocks, newEntity.name, {
+                at: now,
+                idPrefix: 'ev-entity-file',
+                maxItems: matchedBlocks.length ? 4 : 2,
+                maxQuote: 240,
+            })
+        }
+        for (const ref of evidenceRefs) {
+            if (!matchedBlockIds.includes(ref.blockId)) matchedBlockIds.push(ref.blockId)
+        }
         
         if (matchedBlockIds.length === 0) {
             // 方案 A（更严）：字面零命中不再丢弃——保留该概念为孤立实体节点，避免推理出的概念凭空消失，便于后续手动补关联
@@ -8533,7 +9080,7 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
                     createdAt: now,
                     updatedAt: now,
                     descriptionAuthor: 'llm',
-                    evidence: evidenceResult.refs,
+                    evidence: evidenceRefs,
                     history: [{
                         at: now,
                         actor: 'llm',
@@ -8610,10 +9157,10 @@ const mergeEntitiesToGlobal = async (newEntities: ExtractedEntity[], filePath: s
             }
 
             // 未被保护时证据只增不减；同一 blockId+引文+版本自动去重。
-            if (!protectedDescription && evidenceResult.refs.length) {
+            if (!protectedDescription && evidenceRefs.length) {
                 const seen = new Set(existing.evidence.map((r) => `${r.blockId}\u0000${r.quote}\u0000${r.blockHash}`))
                 let addedEvidence = 0
-                for (const ref of evidenceResult.refs) {
+                for (const ref of evidenceRefs) {
                     const sig = `${ref.blockId}\u0000${ref.quote}\u0000${ref.blockHash}`
                     if (!seen.has(sig)) { existing.evidence.push(ref); seen.add(sig); addedEvidence++ }
                 }
@@ -8761,8 +9308,7 @@ const findEntityByIdInGlobal = (id: string): any => {
     return null
 }
 const relationZhLabel = (t: string): string => {
-    const map: Record<string, string> = { has_attribute: '拥有属性', is_a: '继承', part_of: '组成部分', depends_on: '依赖', related_to: '关联', contains: '包含', causes: '因果', uses: '使用', located_in: '位于', produce: '产出', influences: '影响' }
-    return map[t] || t
+    return getKbRelationDisplayName(t, store.locales === 'zh', String(model.value?.ontologyRelationTypes || ''))
 }
 const allowedRelationCodes = (): string[] => {
     return parseKbRelationCodes(String(model.value?.ontologyRelationTypes || ''))
@@ -8833,7 +9379,7 @@ const handleManualLink = async (payload: { source: any; target: any }) => {
         }),
     })
     updateOntologyViewer()
-    kb_state.value = store.locales == 'zh' ? `已连线：${A.name} → ${B.name}（${relationZhLabel(info.type)}${info.reversed ? ' · 反向' : ''}）` : `Linked: ${A.name} → ${B.name} (${info.type})`
+    kb_state.value = store.locales == 'zh' ? `已连线：${A.name} → ${B.name}（${relationZhLabel(info.type)}${info.reversed ? ' · 反向' : ''}）` : `Linked: ${A.name} → ${B.name} (${relationZhLabel(info.type)})`
 }
 
 const updateOntologyViewer = () => {
@@ -8963,7 +9509,12 @@ const backfillEntityEvidence = (entityId: string): boolean => {
         kb_state.value = store.locales === 'zh' ? '该实体已有证据引用，不重复追加' : 'This entity already has evidence references'
         return false
     }
-    const related = (entity.associatedBlocks || []).map((id: string) => blocks.value.find((b: any) => b.id === id)).filter(Boolean)
+    let related = (entity.associatedBlocks || []).map((id: string) => blocks.value.find((b: any) => b.id === id)).filter(Boolean)
+    if (!related.length && (entity.associatedFiles || []).length) {
+        // 旧数据或切片重新编号后，按实体记录的文件回查当前切片。
+        const files = new Set((entity.associatedFiles || []).map((path: string) => kbFileKey(path)))
+        related = blocks.value.filter((b: any) => files.has(kbFileKey(String(b.filePath || ''))))
+    }
     const refs = buildKbEvidenceRefsFromBlocks(related, entity.name, { idPrefix: 'ev-backfill' })
     if (!refs.length) {
         kb_state.value = store.locales === 'zh' ? '关联切片没有可用的原文片段' : 'No usable excerpts in associated blocks'
@@ -9066,7 +9617,7 @@ watch(
     () => { reconcileEntityTypesWithSchema() },
 )
 
-/** 清空本体/百科的实际动作（无确认框）：供 resetKbState 等内部状态重置复用，内部流程不应弹确认 */
+/** 清空本体/实体的实际动作（无确认框）：供 resetKbState 等内部状态重置复用，内部流程不应弹确认 */
 const doClearOntology = () => {
     // 清空构建进度（含断点 savedOntologyState）：清空后应从「开始」重新抽取，而非显示「继续」
     clearBuildProgress()
@@ -9091,13 +9642,13 @@ const doClearOntology = () => {
     kb_state.value = store.locales === 'zh' ? '本体已清空' : 'Ontology cleared'
 }
 
-/** 清空本体/百科：危险操作，二次确认，避免误触清空全部实体/关系/卡片/社区 */
+/** 清空本体/实体：危险操作，二次确认，避免误触清空全部实体/关系/卡片/社区 */
 const clearOntology = async () => {
     try {
         await ElMessageBox.confirm(
             store.locales === 'zh'
-        ? '确定要清空本体/百科吗？将删除全部实体（即百科条目）及其实体间的关系，并清除由此派生的社区与报告；切片内容不受影响。此操作无法撤销。'
-                : 'Clear the ontology/encyclopedia? This removes all entities (the encyclopedia cards), their relations, and the derived communities/reports. Slice content is unaffected. This cannot be undone.',
+        ? '确定要清空本体/实体吗？将删除全部实体（即实体条目）及其实体间的关系，并清除由此派生的社区与报告；切片内容不受影响。此操作无法撤销。'
+                : 'Clear the ontology/entities? This removes all entities (the entities cards), their relations, and the derived communities/reports. Slice content is unaffected. This cannot be undone.',
             store.locales === 'zh' ? '清空本体' : 'Clear Ontology',
             {
                 type: 'warning',
@@ -9324,7 +9875,7 @@ const generateCommunityReportsAction = async (onProgress?: (detail: string) => v
         // 断点续跑：该社区已有生成好的报告（按稳定签名匹配）→ 直接复用，跳过推理
         const reused = opts.resume ? reportResumeReports.get(signature) : undefined
         if (reused && reused.summary) {
-            reports.push({ ...reused, communityId: comId, signature })
+            reports.push({ ...reused, communityId: comId, signature, members: [...entityIds] })
             reusedCount++
             communityReports.value = [...reports]
             reportProgress.value.doneCommunities = completed
@@ -9342,7 +9893,7 @@ const generateCommunityReportsAction = async (onProgress?: (detail: string) => v
         if (!contextText) {
             console.warn(`社区 ${comId} 跳过: 无关联切片 (实体数=${entityIds.length}, 映射到名称=${entityNameKeys.length})`)
             // 占位报告，保持报告列表完整（供后续增量按签名复用）
-            reports.push({ communityId: comId, title: communityName, summary: '', findings: [], rating: 0, signature })
+            reports.push({ communityId: comId, title: communityName, summary: '', findings: [], rating: 0, signature, members: [...entityIds] })
             communityReports.value = [...reports]
             reportProgress.value.doneCommunities = completed
             saveReportProgress()
@@ -9374,6 +9925,7 @@ const generateCommunityReportsAction = async (onProgress?: (detail: string) => v
                     findings: parsed.findings || [],
                     rating: parsed.rating ?? 5,
                     signature,
+                    members: [...entityIds],
                 }
                 reports.push(newReport)
                 // 记入断点：暂停 / 界面重载后按签名复用，不再重复推理
@@ -9385,7 +9937,7 @@ const generateCommunityReportsAction = async (onProgress?: (detail: string) => v
                     console.error(`社区 ${comId} 报告生成失败:`, e)
                     failedCount++
                     // 占位报告，避免该社区缺失
-                    reports.push({ communityId: comId, title: communityName, summary: '', findings: [], rating: 0, signature })
+                    reports.push({ communityId: comId, title: communityName, summary: '', findings: [], rating: 0, signature, members: [...entityIds] })
                 }
             }
         }
@@ -9461,6 +10013,7 @@ const reReasonCommunity = async (comId: number | null) => {
                 findings: parsed.findings || [],
                 rating: parsed.rating ?? 5,
                 signature,
+                members: [...entityIds],
             }
             ok = true
         } catch (e) {
@@ -9786,15 +10339,6 @@ onBeforeUnmount(() => {
                         </button>
                         <div v-if="!knowledgeBases.length" class="mt-menu-empty">{{ zh ? '还没有保存的知识库' : 'No saved knowledge base yet' }}</div>
                         <div class="mt-menu-sep"></div>
-                        <button class="mt-menu-item" @click="organizeKbFiles">
-                            <i class="fa fa-folder-o"></i>{{ zh ? '整理为知识库文件夹' : 'Organize KB folders' }}
-                        </button>
-                        <button class="mt-menu-item" @click="migrateLegacyKb()">
-                            <i class="fa fa-magic"></i>{{ zh ? '迁移超大 .kb（流式）' : 'Migrate oversized .kb (streaming)' }}
-                        </button>
-                        <button class="mt-menu-item" @click="openFolderFromMenu">
-                            <i class="fa fa-folder-open-o"></i>{{ zh ? '打开文件夹' : 'Open folder' }}
-                        </button>
                         <button class="mt-menu-item" :disabled="!isSliced" @click="saveFromMenu">
                             <i class="fa fa-floppy-o"></i>{{ zh ? '保存为新版本' : 'Save as new version' }}
                         </button>
@@ -9804,11 +10348,6 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="mt-right">
-                <button v-if="isAutoKb && store.root && (!isNarrow || !showSectionList)" class="mt-secondary" :disabled="fullPipelineRunning" :title="zh ? '一键完成转化、切片、向量化、问题、本体、社区与报告' : 'Run conversion, slicing, embedding, questions, ontology, communities and reports in one go'" @click="runFullPipeline">
-                    <i class="fa" :class="fullPipelineRunning ? 'fa-spinner fa-spin' : 'fa-bolt'"></i>
-                    {{ fullPipelineRunning ? (zh ? '加工中…' : 'Processing…') : (zh ? '一键加工' : 'Full pipeline') }}
-                </button>
-                <button v-if="!isNarrow || !showSectionList" class="mt-primary" @click="runPrimaryAction">{{ primaryLabel }}</button>
                 <button
                     v-if="!isNarrow || !showSectionList"
                     class="mt-secondary mt-save-version"
@@ -9863,6 +10402,11 @@ onBeforeUnmount(() => {
                         />
                         <div v-else class="scoll qa-result-scroll">
                             <block_md :content="result" :fontSize="'12px'"/>
+                            <div v-if="!qaGenerating" class="qa-result-actions">
+                                <button class="qa-wiki-sediment-btn" type="button" @click="saveQaAnswerAsWiki">
+                                    <i class="fa fa-book"></i>{{ zh ? '沉淀为 Wiki 页' : 'Save as Wiki page' }}
+                                </button>
+                            </div>
                         </div>
                     </div>
                     <div v-if="qaAsked" class="qa-graph-side">
@@ -9968,14 +10512,6 @@ onBeforeUnmount(() => {
 
                 <!-- 输入区：复刻主页输入卡片（textarea + 左下角知识/策略 chips + 右下发送） -->
                 <div class="qa-composer-wrap">
-                    <div v-if="qaProcessingNotice" class="qa-processing-notice" :class="qaProcessingNotice.tone">
-                        <i class="fa" :class="qaProcessingNotice.icon"></i>
-                        <div class="qa-processing-notice-main">
-                            <span class="qa-processing-notice-title">{{ qaProcessingNotice.text }}</span>
-                            <span v-if="qaProcessingNotice.detail" class="qa-processing-notice-detail" :title="qaProcessingNotice.detail">{{ qaProcessingNotice.detail }}</span>
-                        </div>
-                        <button v-if="qaProcessingNotice.view" class="qa-processing-notice-btn" @click="viewMode = qaProcessingNotice.view">{{ qaProcessingNotice.action }}</button>
-                    </div>
                     <div class="qa-composer">
                         <textarea
                             v-model="prompt"
@@ -10033,9 +10569,46 @@ onBeforeUnmount(() => {
             />
         </KeepAlive>
 
-        <!-- ====== 其他视图（文件/切片/本体/百科/设置；问题页已独立为常驻容器） ====== -->
+        <!-- ====== 其他视图（文件/切片/本体/实体/设置；问题页已独立为常驻容器） ====== -->
         <div v-if="viewMode !== 'test' && viewMode !== 'question' && viewMode !== 'learn' && viewMode !== 'qa'" class="content-view">
             <div class="scoll" style="max-width: 100%;flex:2;height:100%;overflow-y: auto;overflow-x: hidden;">
+                    <KbWikiView
+                        v-if="viewMode=='wiki'"
+                        :store="store"
+                        :kb-key="processingStatusPath"
+                        :kb-name="currentKbDisplayName"
+                        :blocks="blocks"
+                        :entities="wikiEntities"
+                        :relations="wikiRelations"
+                        :reports="wikiReports"
+                        :community-members="wikiCommunityMembers"
+                        :relation-types-text="model.ontologyRelationTypes"
+                        :generate-text="wikiGenerateText"
+                        @open-file="openWikiCitationFile"
+                    />
+                    <KbProcessingPanel
+                        v-if="viewMode=='process'"
+                        :store="store"
+                        :kb-name="currentKbDisplayName"
+                        :stages="processPanelStages"
+                        :stats="processPanelStats"
+                        :job="processPanelJob"
+                        :queued-count="processPanelQueuedCount"
+                        :busy="processingBusy"
+                        :rebuilding="fullPipelineRunning"
+                        :can-pause="processCanPause"
+                        :can-resume="processCanResume"
+                        :can-stop="processCanStop"
+                        @refresh="refreshProcessPlan"
+                        @run="runProcessKnowledge"
+                        @rebuild="runProcessRebuild"
+                        @rebuild-vector-db="handleRebuildVectorDb"
+                        @run-stage="runProcessStage"
+                        @open-view="openProcessStageView"
+                        @pause="pauseProcessWork"
+                        @resume="resumeProcessWork"
+                        @stop="stopProcessWork"
+                    />
                     <!-- 文件视图（状态/规范化 + 文件列表 + 摘要 + 预览 + 悬浮提示） -->
                     <fileView
                         v-if="viewMode=='file'"
@@ -10052,6 +10625,10 @@ onBeforeUnmount(() => {
                         :file-watch-state="fileWatchState"
                         :on-cleanup-missing="cleanupMissingFiles"
                         :on-import-files="importFilesIntoWorkspace"
+                        :normalize-state="normalizeState"
+                        :summary-state="summaryState"
+                        :on-normalize-files="normalizeFiles"
+                        :on-generate-file-summaries="generateFileSummaries"
                         :on-retry-file-job="retryFileJob"
                         :on-dismiss-file-job="dismissFileJob"
                         :on-clear-file-jobs="clearFinishedFileJobs"
@@ -10063,6 +10640,8 @@ onBeforeUnmount(() => {
                         :on-batch-check="batchCheckConvertedFiles"
                         :on-rename-file="renameKbFile"
                         :on-resolve-conversion="resolveConversionReview"
+                        :on-rollback-revision="rollbackFileRevision"
+                        :on-save-file-content="saveEditableFileContent"
                         :on-dismiss-conversion="dismissConversionReview"
                         :current-file-summary="currentFileSummary"
                         :preview-content="previewContent"
@@ -10131,6 +10710,7 @@ onBeforeUnmount(() => {
                             :report-progress-text="reportProgressText"
                             :questions="questionBank"
                             :focus-node-id="ontologyFocusId"
+                            :relation-types-text="model.ontologyRelationTypes"
                             @node-click="handleNodeClick"
                             @block-click="handleBlockClick"
                             @start-build="startBuildOntology"
@@ -10161,11 +10741,12 @@ onBeforeUnmount(() => {
                         :on-review="(kind: 'entity' | 'relation', id: string, status: KbEvidenceVerification, note?: string) => reviewKnowledgeItem(kind, id, status, note)"
                         :on-backfill-evidence="backfillEntityEvidence"
                         :on-view-block="viewBlockContent"
+                        :relation-types-text="model.ontologyRelationTypes"
                         style="flex:1;min-height:0;"
                     />
 
                     <!-- 卡片视图 -->
-                    <!-- 百科视图（实体卡片；搜索/推理/描述编辑等逻辑由父壳注入） -->
+                    <!-- 实体视图（实体卡片；搜索/推理/描述编辑等逻辑由父壳注入） -->
                     <cardView
                         v-if="viewMode=='card'"
                         :store="store"
@@ -10214,6 +10795,7 @@ onBeforeUnmount(() => {
                             :model="model"
                             :entities="reviewEntities"
                             :relations="graphRelations"
+                            :wiki-kb-key="processingStatusPath"
                             :getModel="getModel"
                             :initial-group="configGroup"
                             @updateState="(state:any) => kb_state = state"
@@ -10222,7 +10804,6 @@ onBeforeUnmount(() => {
                             @kbRenamed="handleKbRenamed"
                             @strategiesChanged="refreshStrategies"
                             @embed-model-change="handleEmbedModelChange"
-                            @rebuildVectorDb="handleRebuildVectorDb"
                         />
                     </div>
 
@@ -10298,83 +10879,6 @@ onBeforeUnmount(() => {
         </div><!-- module-body -->
 
         <!-- 考试模块已迁移至「学习」主面板（components/learning/examView.vue） -->
-
-        <!-- 状态栏：只保留任务/进度与页面级操作；路径/版本已上移到工具栏 -->
-        <div v-if="!isNarrow || !showSectionList" class="prep-status-panel">
-            <!-- 有未完成处理进度时，左侧提供"继续"图标（仅 fa-icon） -->
-            <i v-if="hasUnfinishedProgress" class="fa fa-play-circle prep-continue-btn" :title="store.locales == 'zh' ? '继续处理知识库' : 'Resume processing'" @click="continuePendingWork"></i>
-            <!-- 知识库当前状态（文件/切片/向量化/语义增强/本体/社区/报告）始终显示，悬浮 title 显示完整说明 -->
-            <div v-for="(item, i) in prepStatusItems" :key="'kb-' + i" class="prep-status-step" :class="item.status" :title="item.title">
-                <i class="fa" :class="item.icon"></i>
-                <span class="prep-step-name">{{ item.text }}</span>
-            </div>
-            <!-- 行为状态：只显示最新一条（正在干什么 / 提示；悬浮 title 显示完整说明） -->
-            <div v-if="latestBehavior" class="prep-status-step prep-live" :class="latestBehavior.status" :title="latestBehavior.text + (latestBehavior.detail ? ' · ' + latestBehavior.detail : '')">
-                <i class="fa" :class="latestBehavior.icon"></i>
-                <span class="prep-step-name">{{ latestBehavior.text }}</span>
-                <span class="prep-step-detail" v-if="latestBehavior.detail">{{ latestBehavior.detail }}</span>
-            </div>
-            <!-- 文件标签页专属：规范化 + 摘要 状态与批量操作（仅 viewMode==file 显示；置于状态栏最右） -->
-            <template v-if="viewMode === 'file'">
-                <span class="prep-file-sep"></span>
-                <!-- 规范化（PDF/Word → Markdown） -->
-                <div v-if="normalizeState.total > 0" class="prep-file-opts" :title="store.locales=='zh' ? 'PDF/Word 规范化状态（可批量转为同名 .md）' : 'PDF/Word normalization status'">
-                    <i class="fa fa-file-code-o" :style="{color: normalizeState.missing > 0 ? '#FF9800' : '#4CAF50'}"></i>
-                    <span v-if="normalizeState.converting" class="prep-file-text">
-                        {{ normalizeState.convertingText || (store.locales == 'zh' ? '转换中…' : 'Converting…') }}
-                        <i class="fa fa-spinner fa-spin"></i>
-                    </span>
-                    <span v-else-if="normalizeState.missing > 0" class="prep-file-text">{{ normalizeState.missing }} {{ store.locales == 'zh' ? '待转 md' : 'to convert' }}</span>
-                    <span v-else class="prep-file-text"><i class="fa fa-check-circle"></i> {{ store.locales == 'zh' ? '均已规范化' : 'All normalized' }}</span>
-                    <button
-                        v-if="normalizeTargets.length > 0"
-                        class="prep-file-btn"
-                        :disabled="normalizeState.converting"
-                        :title="store.locales == 'zh' ? '批量将 PDF/Word 转为同名 .md' : 'Batch convert PDF/Word to .md'"
-                        @click="normalizeFiles()"
-                    >
-                        <i class="fa" :class="normalizeState.converting ? 'fa-spinner fa-spin' : 'fa-magic'"></i>
-                    </button>
-                </div>
-                <!-- 摘要批量生成（Markdown 文档缺摘要） -->
-                <div v-if="summaryState.total > 0" class="prep-file-opts" :title="store.locales=='zh' ? '文件摘要状态（可批量生成缺失摘要并回写 frontmatter）' : 'File summary status'">
-                    <i class="fa fa-file-text-o" :style="{color: summaryState.missing > 0 ? '#FF9800' : '#4CAF50'}"></i>
-                    <span v-if="summaryState.generating" class="prep-file-text">
-                        {{ summaryState.generatingText || (store.locales == 'zh' ? '生成中…' : 'Generating…') }}
-                        <i class="fa fa-spinner fa-spin"></i>
-                    </span>
-                    <span v-else-if="summaryState.missing > 0" class="prep-file-text">{{ summaryState.missing }} {{ store.locales == 'zh' ? '缺摘要' : 'missing summary' }}</span>
-                    <span v-else class="prep-file-text"><i class="fa fa-check-circle"></i> {{ store.locales == 'zh' ? '均有摘要' : 'All summarized' }}</span>
-                    <button
-                        v-if="summaryState.missing > 0"
-                        class="prep-file-btn"
-                        :disabled="summaryState.generating"
-                        :title="store.locales == 'zh' ? '为缺少摘要的文档批量生成摘要（LLM 并回写 frontmatter）' : 'Generate summaries for docs missing one'"
-                        @click="generateFileSummaries()"
-                    >
-                        <i class="fa" :class="summaryState.generating ? 'fa-spinner fa-spin' : 'fa-magic'"></i>
-                    </button>
-                </div>
-                <!-- 文件变更汇总（新增/修改/删除，仅提示非操作） -->
-                <div v-if="fileChangeTotal > 0" class="prep-file-opts" :title="store.locales=='zh' ? '最近一次检测到的文件变更' : 'Recent file changes'">
-                    <i class="fa fa-refresh"></i>
-                    <span class="prep-file-text">{{ store.locales == 'zh'
-                        ? `变更 新增 ${fileChanges.added.length} / 修改 ${fileChanges.modified.length} / 删除 ${fileChanges.deleted.length}`
-                        : `+${fileChanges.added.length} ~${fileChanges.modified.length} -${fileChanges.deleted.length}` }}</span>
-                </div>
-                <!-- 缺失文件（知识库记录但当前文件夹没有）：提示 + 一键清理（不自动执行） -->
-                <div v-if="missingFiles.length > 0" class="prep-file-opts" style="color:#F56C6C;"
-                     :title="store.locales=='zh' ? `缺失文件 ${missingFiles.length} 个（知识库记录但当前文件夹中没有；可在文件页清理其切片）：\n${missingFiles.map(p => p.split(/[\\\\/]/).pop()).join('\n')}` : `${missingFiles.length} missing file(s)`">
-                    <i class="fa fa-exclamation-triangle"></i>
-                    <span class="prep-file-text">{{ store.locales == 'zh' ? `缺失 ${missingFiles.length}` : `-${missingFiles.length} missing` }}</span>
-                </div>
-            </template>
-            <!-- 学习状态：与左侧 KB 状态同时显示（共用状态栏，不新增第二条） -->
-            <span v-if="viewMode === 'learn' && learningStatus" class="prep-status-step prep-learning-status">
-                <i class="fa fa-graduation-cap"></i>
-                <span class="prep-step-name">{{ learningStatus }}</span>
-            </span>
-        </div>
 
         <!-- 手动添加实体模态框 -->
         <div v-if="showAddEntityModal" class="modal-overlay" @click.self="closeAddEntityModal">
@@ -10669,24 +11173,7 @@ onBeforeUnmount(() => {
     }
     .mt-secondary:hover:not(:disabled) { background: var(--menuActiveColor); }
     .mt-secondary:disabled { opacity: .6; cursor: default; }
-    .mt-primary {
-        height: 26px;
-        padding: 0 10px;
-        box-sizing: border-box;
-        border: 1px solid var(--fontActiveColor);
-        border-radius: 5px;
-        background: var(--fontActiveColor);
-        color: var(--backgroundColor);
-        font: inherit;
-        font-size: 11px;
-        font-weight: 600;
-        white-space: nowrap;
-        cursor: pointer;
-    }
-    .mt-primary:hover {
-        opacity: .9;
-    }
-    /* 「保存当前版本」：与主按钮同高，但弱化成次级按钮（避免和"增量更新"抢主操作） */
+    /* 「保存当前版本」：次级按钮 */
     .mt-save-version {
         height: 26px;
     }
@@ -10809,17 +11296,6 @@ onBeforeUnmount(() => {
     .main.narrow .mt-path {
         display: none;
     }
-    .main.tall .prep-status-panel {
-        overflow-x: auto;
-        overflow-y: hidden;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
-        column-gap: 8px;
-    }
-    .main.tall .prep-status-panel::-webkit-scrollbar {
-        display: none;
-    }
-
     /* ====== 问答视图 ====== */
     .qa-view {
         display: flex;
@@ -10999,42 +11475,6 @@ onBeforeUnmount(() => {
         padding: 8px 10px 10px;
         background: var(--backgroundColor);
     }
-    .qa-processing-notice {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        margin-bottom: 6px;
-        padding: 5px 7px;
-        border: 1px solid var(--borderColor);
-        border-radius: 6px;
-        font-size: 10.5px;
-        line-height: 1.35;
-        color: var(--fontColor);
-        background: var(--menuColor);
-    }
-    .qa-processing-notice.warn { color: #b57a00; border-color: color-mix(in srgb, #E6A23C 45%, var(--borderColor)); background: color-mix(in srgb, #E6A23C 9%, var(--menuColor)); }
-    .qa-processing-notice.error { color: #d14343; border-color: color-mix(in srgb, #d14343 42%, var(--borderColor)); background: color-mix(in srgb, #d14343 8%, var(--menuColor)); }
-    .qa-processing-notice.busy { color: var(--fontActiveColor); border-color: color-mix(in srgb, var(--fontActiveColor) 36%, var(--borderColor)); background: var(--menuActiveColor); }
-    .qa-processing-notice > i { flex: 0 0 auto; font-size: 11px; }
-    .qa-processing-notice-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-    .qa-processing-notice-title,
-    .qa-processing-notice-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .qa-processing-notice-title { font-weight: 600; }
-    .qa-processing-notice-detail { font-size: 9.5px; opacity: .8; }
-    .qa-processing-notice-btn {
-        flex: 0 0 auto;
-        height: 22px;
-        padding: 0 7px;
-        border: 1px solid currentColor;
-        border-radius: 4px;
-        background: transparent;
-        color: inherit;
-        font: inherit;
-        font-size: 10px;
-        white-space: nowrap;
-        cursor: pointer;
-    }
-    .qa-processing-notice-btn:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
     .qa-composer {
         box-sizing: border-box;
         width: 100%;
@@ -11135,6 +11575,30 @@ onBeforeUnmount(() => {
         border: 1px solid var(--borderColor);
         margin: 0;
         border-radius: 6px;
+    }
+    .qa-result-actions {
+        display: flex;
+        justify-content: flex-end;
+        padding: 0 8px 8px;
+    }
+    .qa-wiki-sediment-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 25px;
+        padding: 0 8px;
+        border: 1px solid var(--borderColor);
+        border-radius: 4px;
+        background: var(--menuColor);
+        color: var(--fontColor);
+        font: inherit;
+        font-size: 10px;
+        cursor: pointer;
+    }
+    .qa-wiki-sediment-btn:hover {
+        border-color: var(--fontActiveColor);
+        color: var(--fontActiveColor);
+        background: var(--menuActiveColor);
     }
     /* 图谱 ↔ 文字：生成开始时替换，带淡入/位移 */
     .qa-swap-enter-active,
@@ -11290,158 +11754,6 @@ onBeforeUnmount(() => {
         min-height: 0;
         width: 100%;
         overflow: hidden;
-    }
-
-    /* ====== 自动准备知识库状态栏（输出内容下方，底部状态栏） ====== */
-    .prep-status-panel {
-        display: flex;
-        flex-direction: row;
-        align-items: center;
-        flex-wrap: nowrap;
-        column-gap: 12px;
-        padding: 6px 10px;
-        background: var(--menuColor);
-        border-top: 1px solid var(--borderColor);
-        border-radius: 0;
-        flex-shrink: 0;
-        overflow: hidden;
-        min-width: 0;
-    }
-    /* 文件标签页专属操作区（规范化/摘要/文件变更）：与行为状态用分隔线隔开，置最右 */
-    .prep-file-sep {
-        flex: 1;
-        min-width: 8px;
-        flex-shrink: 0;
-    }
-    .prep-file-opts {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        font-size: 11px;
-        color: var(--fontColor);
-        white-space: nowrap;
-        flex-shrink: 0;
-        min-width: 0;
-    }
-    .prep-file-opts > i.fa:first-child {
-        font-size: 11px;
-        flex-shrink: 0;
-    }
-    .prep-file-text {
-        font-weight: 500;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        min-width: 0;
-        max-width: 240px;
-    }
-    .prep-file-text .fa {
-        font-size: 11px;
-    }
-    .prep-file-btn {
-        flex-shrink: 0;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: auto;
-        height: auto;
-        padding: 0 2px;
-        border: none;
-        background: transparent;
-        color: var(--fontActiveColor);
-        font-size: 12px;
-        line-height: 1;
-        cursor: pointer;
-        border-radius: 3px;
-        transition: opacity 0.15s;
-    }
-    .prep-file-btn:hover:not(:disabled) {
-        opacity: 0.75;
-    }
-    .prep-file-btn:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-    }
-    /* 未完成处理进度时的"继续"图标（仅 fa-icon，无按钮） */
-    .prep-continue-btn {
-        font-size: 14px;
-        color: #409EFF;
-        cursor: pointer;
-        flex-shrink: 0;
-        user-select: none;
-    }
-    .prep-continue-btn:hover {
-        opacity: 0.7;
-    }
-    /* 实时状态（检索测试/批测进度等）：与知识库标题区分 */
-    .prep-live {
-        border-left: 1px solid var(--borderColor);
-        padding-left: 10px;
-        max-width: 340px;
-    }
-    /* 状态信息行（kb_state 显示于此）：可收缩 + 限制最大宽度，长文本省略 */
-    .prep-status-step.prep-msg {
-        flex-shrink: 1;
-        max-width: 420px;
-    }
-    .prep-status-step.prep-msg .prep-step-name {
-        max-width: 400px;
-    }
-    .prep-status-step.warning .fa {
-        color: #E6A23C;
-    }
-    .prep-status-step {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        font-size: 11px;
-        color: var(--fontColor);
-        white-space: nowrap;
-        min-width: 0;
-        overflow: hidden;
-    }
-    .prep-status-step .fa {
-        font-size: 11px;
-    }
-    /* 学习状态贴右：左侧是 KB 状态，右侧是练习/复习状态，同一条状态栏 */
-    .prep-status-step.prep-learning-status {
-        margin-left: auto;
-        flex: 0 0 auto;
-        color: var(--fontActiveColor);
-    }
-    .prep-status-step.prep-learning-status .fa {
-        color: var(--fontActiveColor);
-    }
-    .prep-status-step.pending {
-        opacity: 0.6;
-    }
-    .prep-status-step.running .fa {
-        color: #409EFF;
-    }
-    .prep-status-step.running .prep-step-detail {
-        color: #409EFF;
-    }
-    .prep-status-step.done .fa {
-        color: #67C23A;
-    }
-    .prep-status-step.error .fa {
-        color: #F56C6C;
-    }
-    .prep-step-name {
-        font-weight: 500;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        min-width: 0;
-        max-width: 200px;
-    }
-    .prep-step-detail {
-        color: var(--borderColor);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        flex: 1;
-        min-width: 0;
     }
 
     /* ====== 佐证条目样式（在右侧 tab 面板内复用） ====== */
@@ -11821,16 +12133,6 @@ onBeforeUnmount(() => {
             width: 46px;
             max-width: 46px;
         }
-    }
-    .main.narrow .prep-status-panel {
-        overflow-x: auto;
-        overflow-y: hidden;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
-        column-gap: 8px;
-    }
-    .main.narrow .prep-status-panel::-webkit-scrollbar {
-        display: none;
     }
     /* P0：问答证据可点击定位回原切片 */
     .evidence-clickable { cursor: pointer; transition: border-color .15s ease, background .15s ease; }

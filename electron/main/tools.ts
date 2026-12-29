@@ -4068,20 +4068,27 @@ function clampSubagentTimeout(v: unknown): number {
  * 由深度预算（subagentManager.maxDepth）兜住上限。
  */
 function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
-  if (Array.isArray(input?.tools)) return input.tools.map(String).filter(Boolean)
   const parentTools = (ctx as any).tools
-  if (Array.isArray(parentTools)) return parentTools.map(String).filter((t) => t !== 'run_subagent')
-  if (parentTools === null) {
+  let tools: string[] | undefined
+  if (Array.isArray(input?.tools)) tools = input.tools.map(String).filter(Boolean)
+  else if (Array.isArray(parentTools)) tools = parentTools.map(String).filter((t) => t !== 'run_subagent')
+  else if (parentTools === null) {
     // 父级 = 全部工具：按该作用域可见的工具清单物化（等价继承，且能去掉 run_subagent）
-    return toolRegistry.list(ctx.scope).map((d) => String(d.name)).filter((t) => t !== 'run_subagent')
+    tools = toolRegistry.list(ctx.scope).map((d) => String(d.name)).filter((t) => t !== 'run_subagent')
   }
-  return ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'cua_run_code', 'cua_get_api_reference', 'cua_reset', 'kb_search', 'kb_search_keyword', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
+  if (!tools) tools = ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'cua_run_code', 'cua_get_api_reference', 'cua_reset', 'kb_search', 'kb_search_keyword', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
+  // 子代理与父代理/同树成员通信的固定能力：不受调用方是否手动勾选新工具影响。
+  for (const extra of ['send_agent_message', 'wait_agent', 'interrupt_agent']) {
+    if (!tools.includes(extra)) tools.push(extra)
+  }
+  return tools
 }
 
 /** 子代理默认系统提示（无 systemPrompt / member 时用） */
 const SUBAGENT_DEFAULT_SYSTEM_PROMPT =
   '你是一个子代理（subagent），负责独立完成父任务分配给你的子任务：自己做调研、自己动手改文件，' +
-  '最后直接输出可被父代理采用的结果（结论 + 依据 + 涉及的文件路径）。不要反问父代理，信息不足时按最合理的假设推进并说明假设。'
+  '最后直接输出可被父代理采用的结果（结论 + 依据 + 涉及的文件路径）。' +
+  '遇到会影响父任务的关键进展或需要父代理配合时，可用 send_agent_message 给父代理或同树成员发消息；发送消息不等于结束任务，最终仍要输出完整结论。信息不足时按最合理的假设推进并说明假设。'
 
 /** 读取父会话下的子智能体树（右侧栏「子智能体」标签；只读投影，不触发冷恢复） */
 export function getSubagentCatalog(parentIdInput: string): SubagentCatalogSnapshot {
@@ -4093,18 +4100,31 @@ export async function disposeSubagentsForOwner(owner: string): Promise<number> {
   return subagentManager.disposeForOwner(String(owner || ''))
 }
 
-/** 右侧栏续聊：复用 resume_subagent 的同一套校验、容量与冷恢复 */
-export async function resumeSubagentForParent(parentId: string, childId: string, message: string): Promise<ToolResult> {
+/**
+ * 右侧栏续聊：复用 resume_subagent 的同一套校验、容量与冷恢复。
+ *
+ * options.runtime 是渲染层按当前聊天模型/全局模型配置解析出的连接参数：
+ * 应用重启或父代理不在内存时，主进程拿不到父 Agent 的 options，仍可用它冷恢复子会话。
+ * options.wait=false 时只等到“已受理”（运行时返回 steered/queued），不阻塞等整轮完成。
+ */
+export async function resumeSubagentForParent(
+  parentId: string,
+  childId: string,
+  message: string,
+  options?: { runtime?: any; wait?: boolean },
+): Promise<ToolResult> {
   const runtime: any = getAgent(parentId)
-  const options = runtime?.options || {}
+  const parentOptions = runtime?.options || {}
+  const override = options?.runtime || {}
   return resumeSubagent({ agent_id: childId, message }, {
     agentId: parentId,
-    chatId: options.chatId,
-    provider: options.provider,
-    config: options.config,
-    llmConfig: options.llmConfig,
-    mcpServerConfigs: options.mcpServerConfigs,
+    chatId: parentOptions.chatId || override.chatId,
+    provider: parentOptions.provider || override.provider,
+    config: parentOptions.config || override.config,
+    llmConfig: parentOptions.llmConfig || override.llmConfig,
+    mcpServerConfigs: parentOptions.mcpServerConfigs || override.mcpServerConfigs,
     approvalPolicy: 'never',
+    _subagentNonBlocking: options?.wait === false,
   } as ToolExecutionContext)
 }
 
@@ -4137,6 +4157,7 @@ async function resumeSubagent(input: any, ctx: ToolExecutionContext): Promise<To
           path: record.path,
           kind: 'steered',
           accepted: true,
+          messageId: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           message: '子代理正在运行：消息已排队到它的下一个 step 边界（不会打断当前执行），结果仍通过 job_output 或稍后 resume_subagent 获取。',
         },
       }
@@ -4213,24 +4234,54 @@ async function resumeSubagent(input: any, ctx: ToolExecutionContext): Promise<To
     owner: record.parentId, rootId: record.rootId, depth: record.depth,
     startedAt: Date.now(), background: false, resume: record.resume,
   })
+  const messageId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const timeoutMs = clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs)
+  const settleContinuation = async (): Promise<{ output: string; ok: boolean; error?: string }> => {
+    try {
+      const r = await awaitAgentTurn(record.id, message, {
+        timeoutMs,
+        // 非阻塞发送的调用方可能马上结束当前 turn；子代理这一轮不应被它的 signal 连带取消。
+        signal: (ctx as any)._subagentNonBlocking ? undefined : ctx.signal,
+        source: 'subagent',
+      })
+      const st: any = getAgentState(record.id)
+      subagentManager.settle(record.id, r.output || '', r.ok, {
+        promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
+        completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
+      })
+      subagentManager.notify(record.parentId)
+      if ((ctx as any)._subagentNonBlocking) {
+        notifyParentOfSubagentCompletion(record.id, { ok: r.ok, output: r.output, error: r.error })
+      }
+      return r
+    } catch (e: any) {
+      subagentManager.settle(record.id, '', false)
+      subagentManager.notify(record.parentId)
+      if ((ctx as any)._subagentNonBlocking) {
+        notifyParentOfSubagentCompletion(record.id, { ok: false, output: '', error: `子代理续聊失败：${e?.message || String(e)}` })
+      }
+      return { output: '', ok: false, error: `子代理续聊失败：${e?.message || String(e)}` }
+    }
+  }
+  if ((ctx as any)._subagentNonBlocking) {
+    // UI 的“继续对话”与代理间 send_agent_message 只等 inbox 受理，不阻塞等待整轮输出；
+    // 子代理的状态、步骤和最终输出通过目录/事件与实时会话视图继续投影。
+    void settleContinuation()
+    return {
+      ok: true,
+      value: {
+        agentId: record.id, label: record.label, name: record.name, path: record.path,
+        kind: 'queued', accepted: true, messageId, coldResumed,
+        message: '消息已发送，子代理已开始处理这一轮。',
+      },
+    }
+  }
   try {
-    const r = await awaitAgentTurn(record.id, message, {
-      timeoutMs: clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs),
-      signal: ctx.signal,
-      source: 'subagent',
-    })
-    const st: any = getAgentState(record.id)
-    subagentManager.settle(record.id, r.output || '', r.ok, {
-      promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
-      completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
-    })
+    const r = await settleContinuation()
     if (!r.ok) return { ok: false, error: `${r.error || '子代理未正常完成'}${r.output ? `\n\n部分输出：\n${r.output}` : ''}` }
     return { ok: true, value: { agentId: record.id, label: record.label, name: record.name, path: record.path, output: r.output, resumable: true, coldResumed } }
   } catch (e: any) {
-    subagentManager.settle(record.id, '', false)
     return { ok: false, error: `子代理续聊失败：${e?.message || String(e)}` }
-  } finally {
-    subagentManager.notify(record.parentId)
   }
 }
 
@@ -4245,12 +4296,190 @@ async function closeSubagent(input: any, ctx: ToolExecutionContext): Promise<Too
   return { ok: true, value: { closed: record.id, name: record.name, path: record.path } }
 }
 
-async function listActiveAgents(ctx?: ToolExecutionContext): Promise<ToolResult> {
-  const rootId = String((ctx as any)?.subagentRootId || (ctx as any)?.agentId || (ctx as any)?.sessionId || '')
+/**
+ * 子代理树内的异步消息：父代理、子代理、兄弟代理都可按名称 / 路径 / id 互发。
+ * - 运行中的目标：进入它的下一步 inbox（steer），不打断当前 step；
+ * - 空闲/冷的目标：复用 resumeSubagent 的非阻塞投递，立即返回 accepted；
+ * - 只返回受理凭据，不等待对方最终回复（符合 DSH send_message 语义）。
+ */
+async function sendAgentMessage(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const callerId = ctx.agentId || ctx.sessionId
+  if (!callerId) return { ok: false, error: 'send_agent_message 只能在智能体会话内使用' }
+  const ref = String(input?.agent ?? input?.to ?? input?.agent_id ?? input?.agentId ?? '').trim()
+  const content = String(input?.message ?? input?.content ?? '').trim()
+  if (!ref) return { ok: false, error: 'agent 参数必填：同树的名称 / 完整 path / agentId，或 parent / lead' }
+  if (!content) return { ok: false, error: 'message 参数必填：要传达给对方的完整内容' }
+  const callerRec = subagentManager.get(callerId)
+  const rootId = String((ctx as any).subagentRootId || callerRec?.rootId || callerId)
+  const senderName = callerRec?.path || callerRec?.name || 'lead'
+  const messageId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const framed = `Agent ${senderName} sent a message:\n${content}`
+  let targetRoot = false
+  let targetRec = null as ReturnType<typeof subagentManager.get> | null
+  if (/^(lead|root)$/i.test(ref) || ref === rootId) {
+    targetRoot = true
+  } else if (/^(parent|父代理|父级)$/i.test(ref)) {
+    if (!callerRec) return { ok: false, error: '根代理没有父代理；请用 name / path / id 指定同树成员' }
+    if (callerRec.parentId === rootId) targetRoot = true
+    else targetRec = subagentManager.get(callerRec.parentId) || null
+  } else {
+    targetRec = subagentManager.findTreeMember(ref, callerId)
+  }
+  if (targetRoot) {
+    if (rootId === callerId) return { ok: false, error: '不能给自己发消息' }
+    const live = getAgent(rootId)
+    if (!live) return { ok: false, error: '父代理当前不在运行，无法投递消息；请等待父代理启动后再试' }
+    try {
+      if (live.status === 'running' || live.status === 'stopping') {
+        live.steer(framed)
+        return {
+          ok: true,
+          value: {
+            agentId: rootId, name: 'lead', kind: 'steered', accepted: true, messageId,
+            message: '父代理正在运行：消息已排队到它的下一个 step 边界（不会打断当前执行）。',
+          },
+        }
+      }
+      // 根代理空闲时不能擅自开一个没有聊天 UI 挂接的幽灵 turn：先放进 inbox，等下一次运行消费。
+      live.inject(framed)
+      return {
+        ok: true,
+        value: {
+          agentId: rootId, name: 'lead', kind: 'queued', accepted: true, messageId,
+          message: '父代理当前空闲：消息已进入它的下一步 inbox，将在父代理下一次运行时收到。',
+        },
+      }
+    } catch (e: any) {
+      return { ok: false, error: `向父代理发送消息失败：${e?.message || String(e)}` }
+    }
+  }
+  if (!targetRec) return { ok: false, error: `未找到同树成员：${ref}（可用 name / 完整 path / id 或 parent / lead）` }
+  if (targetRec.id === callerId) return { ok: false, error: '不能给自己发消息' }
+  if (!targetRec.resume) return { ok: false, error: `成员 ${targetRec.path || targetRec.name} 是一次性执行，不能接收后续消息` }
+  const result = await resumeSubagent(
+    { agent_id: targetRec.id, message: framed },
+    { ...(ctx as any), agentId: callerId, _subagentNonBlocking: true } as ToolExecutionContext,
+  )
+  if (!result?.ok) return result
+  const val: any = result.value || {}
   return {
     ok: true,
     value: {
-      agents: subagentManager.listAgents().filter((a: any) => !rootId || a.rootId === rootId),
+      ...val,
+      agentId: targetRec.id,
+      name: targetRec.name,
+      path: targetRec.path,
+      kind: val.kind === 'steered' ? 'steered' : 'queued',
+      accepted: true,
+      messageId: val.messageId || messageId,
+      message: val.kind === 'steered'
+        ? `${targetRec.path || targetRec.name} 正在运行：消息已排队到它的下一个 step 边界。`
+        : `${targetRec.path || targetRec.name} 已受理消息，正在处理。`,
+    },
+  }
+}
+
+/**
+ * 子代理异步完成通知：把结果送回父代理的下一步 inbox。
+ * 父代理正在运行（含阻塞在 wait_agent / job_output 里）→ steer 唤醒；
+ * 父代理空闲 → inject 排队，等它下一次运行再消费（不制造没有聊天 UI 挂接的幽灵 turn）。
+ * 同步 run_subagent / resume_subagent 已经直接返回结果，不调用这里，避免重复。
+ */
+function notifyParentOfSubagentCompletion(
+  childId: string,
+  opts: { ok: boolean; output?: string; error?: string; jobId?: string } = { ok: true },
+): void {
+  try {
+    const rec = subagentManager.get(childId)
+    if (!rec) return
+    const parent = getAgent(rec.parentId)
+    if (!parent) return
+    const target = rec.path || rec.name || rec.id
+    // 失败时可能没有新输出；不能拿上一次成功结果冒充本次结果。
+    const exact = String(opts.output ?? rec.lastOutput ?? '').trim()
+    const output = exact.length > 6000 ? `${exact.slice(0, 6000)}\n…（已截断）` : exact
+    const lines = [
+      `Agent ${target} finished its run (${opts.ok ? 'completed' : 'failed'}).`,
+      ...(opts.jobId ? [`jobId: ${opts.jobId}`] : []),
+      ...(output ? [`Result:\n${output}`] : []),
+      ...(!opts.ok && opts.error ? [`Error: ${opts.error}`] : []),
+      ...(opts.jobId ? [`Collect the full result with job_output(job_id="${opts.jobId}") if needed.`] : []),
+      `Follow up with send_agent_message(agent="${target}", message="...").`,
+    ]
+    const framed = lines.join('\n\n')
+    if (parent.status === 'running' || parent.status === 'stopping') parent.steer(framed)
+    else parent.inject(framed)
+  } catch { /* 完成通知失败不影响子代理结果 */ }
+}
+
+/** 等待“当前调用者自己的下一步 inbox”收到消息；只返回是否被唤醒，不消费消息。 */
+async function waitAgent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const id = ctx.agentId || ctx.sessionId
+  if (!id) return { ok: false, error: 'wait_agent 只能在智能体会话内使用' }
+  const raw = Number(input?.timeout_ms ?? input?.timeoutMs ?? 30000)
+  const timeoutMs = Math.max(10000, Math.min(3600000, Number.isFinite(raw) ? Math.round(raw) : 30000))
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    if (ctx.signal?.aborted) return { ok: false, error: '等待被取消' }
+    if ((Number(getAgentState(id)?.pendingInbox) || 0) > 0) return { ok: true, value: { timedOut: false } }
+    const left = deadline - Date.now()
+    if (left <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(100, Math.max(1, left))))
+  }
+  return { ok: true, value: { timedOut: true } }
+}
+
+/** 中断一个后代当前 turn（不关闭它的持久会话，后续仍可续聊）。 */
+async function interruptAgent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const callerId = ctx.agentId || ctx.sessionId
+  if (!callerId) return { ok: false, error: 'interrupt_agent 只能在智能体会话内使用' }
+  const ref = String(input?.agent ?? input?.to ?? input?.agent_id ?? input?.agentId ?? '').trim()
+  if (!ref) return { ok: false, error: 'agent 参数必填：要中断的后代名称 / 完整 path / agentId' }
+  const callerRec = subagentManager.get(callerId)
+  const rootId = callerRec?.rootId || callerId
+  const rec = subagentManager.findTreeMember(ref, callerId)
+  if (!rec || rec.id === callerId) return { ok: false, error: `未找到后代：${ref}` }
+  let ancestor = rec
+  let allowed = callerId === rootId
+  for (let i = 0; i < 16 && !allowed && ancestor; i++) {
+    if (ancestor.parentId === callerId) { allowed = true; break }
+    if (ancestor.parentId === ancestor.id || ancestor.parentId === rootId && rootId !== callerId) break
+    ancestor = subagentManager.get(ancestor.parentId) || (null as any)
+  }
+  if (!allowed) return { ok: false, error: '只能中断自己的后代代理' }
+  const live = getAgent(rec.id)
+  if (live && (live.status === 'running' || live.status === 'stopping')) live.cancel('user')
+  return {
+    ok: true,
+    value: {
+      agent: rec.path || rec.name || rec.id,
+      accepted: true,
+      targetActive: !!live && (live.status === 'running' || live.status === 'stopping'),
+      message: `interrupt requested for agent ${rec.path || rec.name || rec.id}`,
+    },
+  }
+}
+
+async function listActiveAgents(ctx?: ToolExecutionContext): Promise<ToolResult> {
+  const rootId = String((ctx as any)?.subagentRootId || (ctx as any)?.agentId || (ctx as any)?.sessionId || '')
+  const agents = subagentManager.listAgents().filter((a: any) => !rootId || a.rootId === rootId)
+  if (rootId) {
+    const liveRoot = getAgent(rootId)
+    const rootRec = subagentManager.get(rootId)
+    agents.unshift({
+      id: rootId,
+      name: rootRec?.name || 'lead',
+      path: 'lead',
+      label: rootRec?.label || 'lead',
+      rootId,
+      status: liveRoot?.status === 'running' || liveRoot?.status === 'stopping' ? 'running' : 'idle',
+      running: liveRoot?.status === 'running' || liveRoot?.status === 'stopping',
+    })
+  }
+  return {
+    ok: true,
+    value: {
+      agents,
       maxActive: subagentManager.maxActive,
       ...(rootId ? { capacity: subagentManager.capacityOf(rootId) } : {}),
     },
@@ -4384,7 +4613,8 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
       try {
         const r = await awaitAgentTurn(child.id, prompt, { timeoutMs, source: 'subagent' })
         const st: any = getAgentState(child.id)
-        subagentManager.settle(child.id, r.output || '', r.ok && !!String(r.output || '').trim(), {
+        const succeeded = r.ok && !!String(r.output || '').trim()
+        subagentManager.settle(child.id, r.output || '', succeeded, {
           promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
           completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
         })
@@ -4393,9 +4623,16 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
         } else {
           jobRegistry.fail(job.id, [r.error, r.output ? `已产出的部分输出：\n${r.output}` : ''].filter(Boolean).join('\n'))
         }
+        notifyParentOfSubagentCompletion(child.id, {
+          ok: succeeded,
+          output: r.output,
+          error: r.error || (!succeeded ? '子代理没有产出任何文本结果' : undefined),
+          jobId: job.id,
+        })
       } catch (e: any) {
         subagentManager.settle(child.id, '', false)
         jobRegistry.fail(job.id, `子代理执行失败: ${e?.message || String(e)}`)
+        notifyParentOfSubagentCompletion(child.id, { ok: false, output: '', error: e?.message || String(e), jobId: job.id })
       } finally {
         subagentManager.deleteJob(job.id)
         subagentManager.notify(parentId)
@@ -5367,7 +5604,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('run_subagent', '派生子代理：一个独立的 agent 会话，在它自己的上下文里完成你交给它的子任务，你只拿到它的最终结果（看不到中间步骤），因此不会占用你的上下文。适合可独立完成、边界清晰的调研 / 实现 / 分析；彼此独立的子任务可以在同一条消息里发起多次调用。默认等待其完成后返回结果（run_in_background=true 则立即返回 jobId，用 job_output 收集、job_kill 停止；后台模式需已启用 job_output）。派单请写清：要它做什么、交付什么形态的结果、是只读调研还是可以改文件。子代理逐层继承你的工具白名单（默认不含 run_subagent；需要多层委派时在 tools 里显式列出），嵌套深度上限 3 层，超时会中止并返回已产出的部分输出。', runSubagent, {
+    defineTool('run_subagent', '派生子代理：一个独立的 agent 会话，在它自己的上下文里完成你交给它的子任务，最终结果会返回给你且不占用你的上下文；执行中的正文、思考和工具步骤可在右侧「子智能体」面板实时查看。适合可独立完成、边界清晰的调研 / 实现 / 分析；彼此独立的子任务可以在同一条消息里发起多次调用。默认等待其完成后返回结果（run_in_background=true 则立即返回 jobId，用 job_output 收集、job_kill 停止；后台模式需已启用 job_output）。派单请写清：要它做什么、交付什么形态的结果、是只读调研还是可以改文件。子代理逐层继承你的工具白名单（默认不含 run_subagent；需要多层委派时在 tools 里显式列出），嵌套深度上限 3 层，超时会中止并返回已产出的部分输出。', runSubagent, {
       inputSchema: {
         type: 'object',
         properties: {
@@ -5403,6 +5640,35 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
+    defineTool('send_agent_message', '向同一子代理树内的父代理、子代理或兄弟代理发送一条消息（按 name / 完整 path / agentId，或 parent / lead 寻址）。运行中的目标会在下一个 step 收到，空闲目标会恢复执行；只返回受理凭据，不等待对方回复。', sendAgentMessage, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', description: '接收方：同树成员 name / 完整 path / agentId，或 parent（父代理）/ lead（根代理）' },
+          message: { type: 'string', description: '要传达的完整内容（请自包含：对方只看到这条消息和它自己的上下文）' },
+        },
+        required: ['agent', 'message'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('wait_agent', '等待当前代理下一步 inbox 收到新消息（父/子/兄弟代理消息、用户引导等）。只判断是否被唤醒，不消费消息；超时返回 timedOut:true。', waitAgent, {
+      inputSchema: {
+        type: 'object',
+        properties: { timeout_ms: { type: 'number', description: '可选。等待毫秒数（10000–3600000，默认 30000）' } },
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('interrupt_agent', '中断一个后代代理当前正在执行的 turn；不关闭它的持久会话，之后仍可继续对话。', interruptAgent, {
+      inputSchema: {
+        type: 'object',
+        properties: { agent: { type: 'string', description: '后代代理的 name / 完整 path / agentId' } },
+        required: ['agent'],
+      },
+    }),
+  )
+  toolRegistry.register(
     defineTool('close_subagent', '关闭一个可续聊的子代理并释放它的上下文。确认不再需要它继续工作时使用。', closeSubagent, {
       inputSchema: {
         type: 'object',
@@ -5412,7 +5678,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('list_agents', '列出当前仍在运行的子代理（前台/后台）以及可续聊的空闲子代理。用于确认还有哪些子任务没结束，再决定继续派生还是先收结果。', listActiveAgents, { inputSchema: { type: 'object', properties: {} } }),
+    defineTool('list_agents', '列出当前子代理树的全部成员：根代理（lead）、仍在运行的子代理（前台/后台）以及可续聊的空闲子代理，含 name / 完整 path / 状态 / 归属与容量上限。用于发现同树成员、确认子任务进度，再决定消息、续聊或收结果。', listActiveAgents, { inputSchema: { type: 'object', properties: {} } }),
   )
 
   toolRegistry.register(
@@ -5736,6 +6002,7 @@ export function registerCoreTools(): void {
     shell: 130_000,
     run_subagent: 3_900_000,
     resume_subagent: 3_900_000,
+    wait_agent: 3_900_000,
     close_subagent: 30_000,
     job_output: 360_000,
     job_kill: 30_000,

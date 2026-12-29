@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { aikmIpc } from '@/lib/aikmIpc'
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
 import strategyConfig from '@/components/KnowledgeBase/knowledge/strategyConfig.vue'
 import KnowledgeSchemaManager from '@/components/KnowledgeBase/knowledge/knowledgeSchemaManager.vue'
@@ -10,6 +10,7 @@ import KbSharePanel from '@/components/KnowledgeBase/KbSharePanel.vue'
 import KbProcessingTimeline from '@/components/KnowledgeBase/KbProcessingTimeline.vue'
 import { getPlatform } from '@/platform'
 import { getKbProcessingStatus } from '@/services/kbProcessing'
+import { defaultWikiRules, getWikiRules, saveWikiRules } from '@/services/kbWiki'
 import {
   KB_STAGE_DEFS,
   deriveKbHealth,
@@ -26,12 +27,8 @@ import {
 import {
   isVectorDbAvailable,
   getVectorDbInfo,
-  migrateKbToVectorDb,
-  exportVectorDbPortable,
   deleteVectorDb,
   formatVectorBytes,
-  kbdbPathOf,
-  upsertFileVectorsToDb,
   closeVectorDbHandle,
   type KbVectorDbInfo,
 } from '@/lib/kbVectorDb'
@@ -47,6 +44,8 @@ interface Props {
   entities?: any[]
   /** 当前知识库关系实例：关系类型管理用于改名迁移与使用计数 */
   relations?: any[]
+  /** 当前知识库的加工状态 key；用于保存该库的 Wiki 生成规则 */
+  wikiKbKey?: string
 }
 
 const props = defineProps<Props>()
@@ -310,9 +309,6 @@ const vectorDbAvailable = ref<boolean | null>(null)
 const vectorDbError = ref('')
 const vectorDb = ref<KbVectorDbInfo | null>(null)
 const vectorDbLoading = ref(false)
-const vectorDbBusy = ref(false)
-/** 迁移进度文本（空 = 没在跑） */
-const vectorDbProgress = ref('')
 
 async function refreshVectorDb(): Promise<void> {
   const kb = selectedKb.value
@@ -359,174 +355,6 @@ async function retryVectorDbProbe(): Promise<void> {
     ? `当前环境不支持向量库：${err || '主进程未内置 node:sqlite'}`
     : `Vector DB is unavailable here: ${err || 'node:sqlite is not built into the main process'}`
 })
-
-/** 把 .kb 里已有的向量批量搬进 .kbdb（也在"重建"时用） */
-async function migrateVectors(): Promise<void> {
-  const kb = selectedKb.value
-  if (!kb || vectorDbBusy.value) return
-  const zh = props.store.locales === 'zh'
-  vectorDbBusy.value = true
-  vectorDbProgress.value = ''
-  try {
-    const desiredQuant = String((props.model as any)?.vectorQuant || 'float32') === 'int8' ? 'int8' : 'float32'
-    const existing = await getVectorDbInfo(kb.path).catch(() => null)
-    if (existing?.exists && existing.stats.quant && existing.stats.quant !== desiredQuant) {
-      emit('updateState', zh
-        ? `向量库精度是 ${existing.stats.quant}，与当前设置 ${desiredQuant} 不同：请用「重建向量库」按新精度重写`
-        : `Vector DB precision is ${existing.stats.quant} but current setting is ${desiredQuant}; use "Rebuild vector DB" to rewrite it`)
-      return
-    }
-    const text = await getPlatform().fs.readText(kb.path)
-    const data = JSON.parse(text)
-    const model = String(kb.config?.embedModel || data.config?.embedModel || '')
-    const res = await migrateKbToVectorDb(kb.path, data.blocks || [], {
-      model,
-      quant: String((props.model as any)?.vectorQuant || ''),
-      onProgress: (done, total) => {
-        vectorDbProgress.value = `${done}/${total}`
-        emit('updateState', zh ? `写入向量库 ${done}/${total}…` : `Writing vectors ${done}/${total}…`)
-      },
-    })
-    if (!res.total) {
-      emit('updateState', zh
-        ? '这个 .kb 没有可迁移的向量（精简模式未保存向量）：先开启「保存向量数据」并保存一次'
-        : 'No vectors to migrate (slim mode): enable "save vectors" and save the KB once first')
-      return
-    }
-    // 文件级摘要向量也迁移进库（3.2 下 .kb 会去掉它们）
-    try {
-      const items = Object.entries(data.fileIndex || {})
-        .filter(([, v]: any) => Array.isArray(v?.vector) && v.vector.length > 0)
-        .map(([file, v]: any) => ({ file: String(file), vector: v.vector as number[] }))
-      if (items.length) await upsertFileVectorsToDb(kb.path, items, String(selectedKb.value?.config?.vectorQuant || ''))
-    } catch (e) {
-      console.warn('[configManager] 迁移文件向量失败（检索时会按需重算）:', e)
-    }
-    // 迁移完成后立刻把 .kb 瘦身（3.2：去掉内联 A_vector，检索默认走向量库），
-    // 否则用户会看到"向量库建好了，但 .kb 还是原来那么大"。
-    const slim = await slimKbAfterMigration(kb, model)
-    await refreshVectorDb()
-    await refreshKbFiles()
-    emit('updateState', zh
-      ? `向量库完成：写入 ${res.written} 条、跳过 ${res.skipped} 条（共 ${res.total} 条，${res.dim} 维）${slim?.ok ? `；.kb 已瘦身 ${formatVectorBytes(slim.before)} → ${formatVectorBytes(slim.after)}` : '；库还不完整，暂未瘦身 .kb'}`
-      : `Vector DB ready: ${res.written} written, ${res.skipped} skipped (${res.total} total, ${res.dim}-dim)${slim?.ok ? `; .kb slimmed ${formatVectorBytes(slim.before)} → ${formatVectorBytes(slim.after)}` : '; DB incomplete, .kb not slimmed'}`)
-  } catch (e: any) {
-    console.error(t('写入向量库失败:', 'Failed to write vector DB:'), e)
-    emit('updateState', zh ? `写入向量库失败：${e?.message || e}` : `Failed to write vector DB: ${e?.message || e}`)
-  } finally {
-    vectorDbBusy.value = false
-    vectorDbProgress.value = ''
-  }
-}
-
-/**
- * 迁移成功后把 `.kb` 就地改成 3.2：删除 blocks[].A_vector、写入 config.vectorStore。
- * 只有「库向量数 ≥ 切片数」时才做，避免库不完整时把还没入库的向量弄丢。
- */
-async function slimKbAfterMigration(
-  kb: any,
-  model: string,
-): Promise<{ ok: boolean; before: number; after: number } | null> {
-  try {
-    const info = await getVectorDbInfo(kb.path)
-    if (!info?.exists) return null
-    const text = await getPlatform().fs.readText(kb.path)
-    const data = JSON.parse(text)
-    const blocks = Array.isArray(data.blocks) ? data.blocks : []
-    if (!blocks.length || info.stats.vectors < blocks.length) return null
-    for (const b of blocks) delete b.A_vector
-    data.config = {
-      ...(data.config || {}),
-      version: '3.2',
-      saveVectors: false,
-      vectorQuant: info.stats.quant === 'int8' ? 'int8' : 'float32',
-      vectorStore: {
-        kind: 'kbdb',
-        file: kbdbPathOf(kb.path).replace(/\\/g, '/').split('/').pop(),
-        dim: info.stats.dim,
-        model: model || String(data.config?.embedModel || ''),
-        metric: 'cosine',
-        vectors: info.stats.vectors,
-      },
-    }
-    const out = JSON.stringify(data)
-    const ok = await getPlatform().fs.saveText(kb.path, out)
-    if (ok) {
-      await scanKnowledgeBases()
-      // 重新选中当前库（扫描后列表对象是新的）
-      const idx = knowledgeBases.value.findIndex((x: any) => String(x.path).replace(/\\/g, '/') === String(kb.path).replace(/\\/g, '/'))
-      if (idx >= 0) {
-        selectedKbPath.value = knowledgeBases.value[idx].path
-      }
-    }
-    return { ok, before: text.length, after: out.length }
-  } catch (e) {
-    console.warn('[configManager] 瘦身 .kb 失败（向量库已写入，.kb 保持原样）:', e)
-    return null
-  }
-}
-
-/** 重建向量库：请求主模块重新向量化全部切片 → 写 .kbdb → 瘦身 .kb */
-async function rebuildVectors(): Promise<void> {
-  const kb = selectedKb.value
-  if (!kb || vectorDbBusy.value) return
-  const zh = props.store.locales === 'zh'
-  try {
-    await ElMessageBox.confirm(
-      zh ? `重新向量化「${kb.label}」的全部切片并重建 .kbdb？会先重新嵌入所有切片（耗时取决于嵌入模型与切片数），完成后 .kb 会瘦身。`
-        : `Re-embed all slices of "${kb.label}" and rebuild .kbdb? This re-embeds every slice (time depends on the embed model and slice count); the .kb is slimmed afterwards.`,
-      t('重建向量库', 'Rebuild vector DB'),
-      { confirmButtonText: t('开始重建', 'Rebuild'), cancelButtonText: t('取消', 'Cancel'), type: 'warning' },
-    )
-  } catch { return }
-  emit('updateState', zh ? '已请求重建向量库：重新向量化全部切片…' : 'Rebuild requested: re-embedding all slices…')
-  emit('rebuildVectorDb')
-}
-
-/** 导出干净单文件（xxx.portable.kbdb），用于拷贝/归档 */
-async function exportVectors(): Promise<void> {
-  const kb = selectedKb.value
-  if (!kb || vectorDbBusy.value) return
-  const zh = props.store.locales === 'zh'
-  vectorDbBusy.value = true
-  try {
-    const res = await exportVectorDbPortable(kb.path)
-    await refreshKbFiles()
-    emit('updateState', zh
-      ? `已导出便携包：${res.target}（${formatVectorBytes(res.bytes)}）`
-      : `Portable DB exported: ${res.target} (${formatVectorBytes(res.bytes)})`)
-  } catch (e: any) {
-    emit('updateState', zh ? `导出失败：${e?.message || e}` : `Export failed: ${e?.message || e}`)
-  } finally {
-    vectorDbBusy.value = false
-  }
-}
-
-/** 删除 `.kbdb`（索引可随时用 .kb 里的向量重建） */
-async function removeVectors(): Promise<void> {
-  const kb = selectedKb.value
-  if (!kb || vectorDbBusy.value) return
-  const zh = props.store.locales === 'zh'
-  try {
-    await ElMessageBox.confirm(
-      zh ? `删除「${kb.label}」的向量库（.kbdb）？删除后检索会退化为"按需重新计算全部切片向量"（首次很慢），直到重新构建向量库。`
-        : `Delete the vector DB (.kbdb) for "${kb.label}"? Retrieval will fall back to re-computing all slice vectors on demand (slow first time) until you rebuild it.`,
-      t('提示', 'Confirm'),
-      { confirmButtonText: t('删除', 'Delete'), cancelButtonText: t('取消', 'Cancel'), type: 'warning' },
-    )
-  } catch { return }
-  vectorDbBusy.value = true
-  try {
-    const res = await deleteVectorDb(kb.path)
-    await refreshVectorDb()
-    await refreshKbFiles()
-    emit('updateState', zh ? `已删除向量库（${res.removed} 个文件）` : `Vector DB deleted (${res.removed} files)`)
-  } catch (e: any) {
-    emit('updateState', zh ? `删除向量库失败：${e?.message || e}` : `Failed to delete vector DB: ${e?.message || e}`)
-  } finally {
-    vectorDbBusy.value = false
-  }
-}
 
 // ==================== 知识库相关文件（每个文件一张卡片，含大小） ====================
 interface KbSideFile {
@@ -1135,6 +963,32 @@ watch(() => props.initialGroup, (g) => {
   if (g) activeGroup.value = g
 })
 
+// ==================== Wiki 生成规则（知识库设置页） ====================
+const wikiRulesDraft = ref('')
+const wikiRulesLoaded = computed(() => !!props.wikiKbKey)
+const wikiRulesDirty = computed(() => wikiRulesLoaded.value && wikiRulesDraft.value !== getWikiRules(props.wikiKbKey || '').text)
+watch(() => props.wikiKbKey, (key) => {
+  wikiRulesDraft.value = key ? getWikiRules(key).text : ''
+}, { immediate: true })
+
+function saveWikiRulesFromSettings(): void {
+  const key = props.wikiKbKey || ''
+  if (!key) return
+  const text = wikiRulesDraft.value.trim()
+  if (!text) {
+    ElMessage.warning(t('Wiki 规则不能为空', 'Wiki rules cannot be empty'))
+    return
+  }
+  saveWikiRules(key, text)
+  wikiRulesDraft.value = text
+  ElMessage.success(t('Wiki 规则已保存，下一次生成生效', 'Wiki rules saved; used by the next generation'))
+}
+
+function resetWikiRulesFromSettings(): void {
+  wikiRulesDraft.value = defaultWikiRules()
+  ElMessage.info(t('已填入默认规则，点击「保存规则」后生效', 'Default rules restored in the editor; click Save rules to apply'))
+}
+
 // 获取当前组的配置项
 const currentConfigItems = computed(() => {
   return configItems.value.filter(item => {
@@ -1151,6 +1005,7 @@ const configCategoryMeta = computed<Record<string, { title: string; icon: string
   embedding: { title: t('嵌入、题库与保存', 'Embedding, questions & saving'), icon: 'fa fa-cube', description: t('嵌入模型、向量存储、问题提取与去重、测试集数量及测试结果落盘', 'Embedding model, vector storage, question extraction/dedupe, test-set limits and result persistence'), color: 'blue' },
   slicing: { title: t('切片与分段', 'Slicing & segmentation'), icon: 'fa fa-scissors', description: t('如何把原文切成可检索的知识片段', 'How source text becomes retrievable slices'), color: 'purple' },
   ontology: { title: t('本体、关系与知识类型', 'Ontology, relations & knowledge types'), icon: 'fa fa-eercast', description: t('知识类型 Schema、关系类型列表、批量抽取、描述提示词与实体链接兜底', 'Knowledge type schema, relation type list, batch size, description prompt and entity-link LLM fallback'), color: 'orange' },
+  wiki: { title: t('Wiki 生成规则', 'Wiki generation rules'), icon: 'fa fa-wikipedia-w', description: t('配置 Wiki 页面的 AI 生成规则；规则会进入每次 AI 重写、增量更新和处理面板编译的提示词', 'Configure AI rules for Wiki pages; they are included in every AI rewrite, incremental update and processing-panel compile prompt'), color: 'cyan' },
 }))
 
 // 切片策略说明：直接显示在「切片与分段」配置页，点击卡片即可切换策略。
@@ -1207,8 +1062,8 @@ const semanticMinChunkChars = computed(() => {
 
 
 // Agentic 的候选池/重排权重在「策略」里按智能路由策略单独配置；这里不再重复展示全局默认值。
-// 设置页只保留三个分类：嵌入/题库/保存合并，本体/关系/知识类型合并。
-const configCategoryOrder = ['embedding', 'slicing', 'ontology']
+// 设置页分类：嵌入/题库/保存合并，切片，本体/关系/知识类型合并，Wiki 生成规则。
+const configCategoryOrder = ['embedding', 'slicing', 'ontology', 'wiki']
 const configCategoryByKey: Record<string, string> = {
   embed: 'embedding', autoVectorDb: 'embedding', vectorQuant: 'embedding',
   sliceStrategy: 'slicing', sliceMaxChars: 'slicing', sliceOverlapChars: 'slicing', semanticSplitThreshold: 'slicing',
@@ -1222,13 +1077,18 @@ const configSections = computed(() => {
     key,
     ...meta[key],
     items: currentConfigItems.value.filter((item) => item.key !== 'ontologyEntityTypes' && item.key !== 'ontologyRelationTypes' && configCategoryByKey[item.key] === key),
-  })).filter((section) => section.items.length > 0)
+  })).filter((section) => section.key === 'wiki' ? !!props.wikiKbKey : section.items.length > 0)
 })
 const schemaManagerEntities = computed<any[]>(() => Array.isArray(props.entities) ? props.entities : [])
 /** 设置页内部按配置类型切换单面板标签（三类：嵌入/题库/保存、切片、本体/关系/类型）。 */
 const activeConfigCategory = ref<string>('embedding')
 const activeConfigSection = computed(() => configSections.value.find((section) => section.key === activeConfigCategory.value) || configSections.value[0] || null)
 const configScrollRef = ref<HTMLElement | null>(null)
+watch(configSections, (sections) => {
+  if (sections.length && !sections.some((section) => section.key === activeConfigCategory.value)) {
+    activeConfigCategory.value = sections[0].key
+  }
+})
 const selectConfigCategory = (key: string) => {
   activeConfigCategory.value = key
   if (configScrollRef.value) configScrollRef.value.scrollTop = 0
@@ -1670,8 +1530,6 @@ const emit = defineEmits<{
   embedModelChange: [model: string]
   /** 说明保存后通知主模块更新内存值，避免它下次保存时用旧说明覆盖 */
   kbDescriptionSaved: [payload: { path: string; description: string }]
-  /** 请求主模块重建向量库（重新向量化全部切片 + 写库 + 瘦身） */
-  rebuildVectorDb: []
   /** 知识库改名完成（主模块需要更新已加载路径并刷新版本列表） */
   kbRenamed: [payload: { oldPath: string; newPath: string; newName: string }]
 }>()
@@ -1870,7 +1728,6 @@ const handleStrategiesChanged = () => {
                       <span class="kb-card-role">{{ t('向量库', 'Vector DB') }}</span>
                       <span class="kb-card-size">{{ kbDbFile ? formatVectorBytes(kbDbFile.size) : '' }}</span>
                       <span v-if="vectorDbLoading" class="kb-card-hint">{{ t('读取中…', 'loading…') }}</span>
-                      <span v-if="vectorDbProgress" class="kb-card-hint" :title="vectorDbProgress"><i class="fa fa-spinner fa-spin"></i></span>
                     </div>
                     <template v-if="vectorDb?.exists">
                       <div class="kb-card-stats kb-card-metrics">
@@ -1892,42 +1749,13 @@ const handleStrategiesChanged = () => {
                         <span :title="t('更新时间', 'Updated') + ': ' + (fmtDbTime(vectorDb.stats.updatedAt) || '—')"><i class="fa fa-clock-o"></i><b>{{ fmtDbTime(vectorDb.stats.updatedAt) || '—' }}</b></span>
                         <span v-if="vectorDb.portable" class="kb-card-hint" :title="t('便携包回退', 'Portable fallback')"><i class="fa fa-file-archive-o"></i></span>
                       </div>
-                      <div class="kb-card-actions">
-                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="migrateVectors"
-                          :title="t('把 .kb 里已有的向量批量写入 .kbdb（内容未变的块会跳过）', 'Copy the .kb inline vectors into .kbdb (unchanged chunks are skipped)')"
-                          :aria-label="t('更新向量库', 'Update vectors')">
-                          <i class="fa" :class="vectorDbBusy && vectorDbProgress ? 'fa-spinner fa-spin' : 'fa-database'"></i>
-                        </button>
-                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="rebuildVectors"
-                          :title="t('重新向量化全部切片并重建 .kbdb（换过嵌入模型/库损坏时用）', 'Re-embed all slices and rebuild .kbdb (use after changing the embed model or if the DB is damaged)')"
-                          :aria-label="t('重建向量库', 'Rebuild')">
-                          <i class="fa fa-refresh"></i>
-                        </button>
-                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy || !vectorDb?.exists" @click="exportVectors"
-                          :title="t('导出单文件便携包（xxx.portable.kbdb），可随 .kb 一起拷给同事', 'Export a portable single-file DB (xxx.portable.kbdb) to copy alongside the .kb')"
-                          :aria-label="t('导出便携包', 'Export')">
-                          <i class="fa fa-file-archive-o"></i>
-                        </button>
-                        <button class="button kb-vec-btn kb-card-act danger" :disabled="vectorDbBusy || !vectorDb?.exists" @click="removeVectors"
-                          :title="t('删除 .kbdb（需要时可重新写入）', 'Delete the .kbdb (re-create it any time)')"
-                          :aria-label="t('删除向量库', 'Delete vector DB')">
-                          <i class="fa fa-trash"></i>
-                        </button>
+                      <div class="kb-card-meta kb-card-meta-compact kb-card-db-foot">
+                        <span :title="t('保存知识库时自动同步 .kbdb', 'The .kbdb is synced automatically when the knowledge base is saved')"><i class="fa fa-refresh"></i><b>{{ t('保存时自动同步', 'Synced on save') }}</b></span>
                       </div>
                     </template>
                     <template v-else>
                       <div class="kb-card-meta">
-                        <span :title="t('未创建向量库（.kb 内联向量仍可检索）', 'Vector DB not created (the .kb inline vectors still work)')"><i class="fa fa-info-circle"></i><b>{{ t('尚未创建', 'Not created') }}</b></span>
-                      </div>
-                      <div class="kb-card-actions">
-                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="migrateVectors"
-                          :title="t('把 .kb 内联向量写入 .kbdb', 'Write the .kb inline vectors into .kbdb')" :aria-label="t('写入向量库', 'Write vectors')">
-                          <i class="fa fa-database"></i>
-                        </button>
-                        <button class="button kb-vec-btn kb-card-act" :disabled="vectorDbBusy" @click="rebuildVectors"
-                          :title="t('重新向量化全部切片并重建 .kbdb', 'Re-embed all slices and rebuild .kbdb')" :aria-label="t('重建向量库', 'Rebuild')">
-                          <i class="fa fa-refresh"></i>
-                        </button>
+                        <span :title="t('下次保存时自动写入 .kbdb（需要已有向量）', 'On the next save, vectors are written to .kbdb automatically (when embeddings exist)')"><i class="fa fa-info-circle"></i><b>{{ t('下次保存时自动创建', 'Created automatically on save') }}</b></span>
                       </div>
                     </template>
                   </div>
@@ -1972,17 +1800,17 @@ const handleStrategiesChanged = () => {
           <div v-else class="config-section">
             <div class="config-scroll scoll" ref="configScrollRef">
               <!-- 按配置用途切换：一次只展示一个分类，避免长表单 -->
-              <div v-if="currentConfigItems.length > 0" class="config-category-tabs scoll" role="tablist">
+              <div v-if="configSections.length > 0" class="config-category-tabs scoll" role="tablist">
                 <button v-for="section in configSections" :key="section.key" type="button" role="tab" class="config-cat-tab" :class="['cat-' + section.color, { active: activeConfigCategory === section.key }]" :aria-selected="activeConfigCategory === section.key" @click="selectConfigCategory(section.key)">
-                  <i :class="section.icon"></i><span>{{ section.title }}</span><em>{{ section.items.length }}</em>
+                  <i :class="section.icon"></i><span>{{ section.title }}</span><em v-if="section.key !== 'wiki'">{{ section.items.length }}</em>
                 </button>
               </div>
-              <div v-if="currentConfigItems.length > 0" class="config-category-panels">
+              <div v-if="configSections.length > 0" class="config-category-panels">
                 <section v-if="activeConfigSection" class="config-category" :class="'cat-' + activeConfigSection.color">
                   <div class="config-category-head">
                     <span class="config-cat-icon"><i :class="activeConfigSection.icon"></i></span>
                     <div class="config-cat-text">
-                      <div class="config-cat-title">{{ activeConfigSection.title }} <span class="config-cat-count">{{ activeConfigSection.items.length }}</span></div>
+                      <div class="config-cat-title">{{ activeConfigSection.title }} <span v-if="activeConfigSection.key !== 'wiki'" class="config-cat-count">{{ activeConfigSection.items.length }}</span></div>
                       <div class="config-cat-desc">{{ activeConfigSection.description }}</div>
                     </div>
                   </div>
@@ -2029,7 +1857,7 @@ const handleStrategiesChanged = () => {
                       <span class="slice-guide-apply">{{ t('修改策略或参数后，需要重新切片才会生效。', 'Re-slice after changing the strategy or parameters.') }}</span>
                     </div>
                   </div>
-                  <div class="config-category-body">
+                  <div v-if="activeConfigSection.key !== 'wiki'" class="config-category-body">
                     <div class="config-items">
                       <div v-for="item in activeConfigSection.items" :key="item.key" class="config-item">
                         <div class="config-item-label" :title="t(item.description, item.descriptionEn)">
@@ -2095,10 +1923,26 @@ const handleStrategiesChanged = () => {
                       </div>
                     </div>
                   </div>
+                  <div v-if="activeConfigSection.key === 'wiki'" class="wiki-rules-body">
+                    <textarea
+                      v-model="wikiRulesDraft"
+                      class="wiki-rules-editor scoll"
+                      spellcheck="false"
+                      :placeholder="t('编写 Wiki 生成规则…', 'Write Wiki generation rules…')"
+                    ></textarea>
+                    <div class="wiki-rules-foot">
+                      <span class="wiki-rules-status" :class="{ dirty: wikiRulesDirty }">
+                        <i class="fa" :class="wikiRulesDirty ? 'fa-circle' : 'fa-check-circle'"></i>
+                        {{ wikiRulesDirty ? t('有未保存的修改', 'Unsaved changes') : t('规则已保存', 'Rules saved') }}
+                      </span>
+                      <button type="button" class="wiki-rules-btn" @click="resetWikiRulesFromSettings"><i class="fa fa-undo"></i>{{ t('恢复默认', 'Reset default') }}</button>
+                      <button type="button" class="wiki-rules-btn primary" :disabled="!wikiRulesDirty" @click="saveWikiRulesFromSettings"><i class="fa fa-save"></i>{{ t('保存规则', 'Save rules') }}</button>
+                    </div>
+                  </div>
                 </section>
               </div>
 
-              <div v-if="currentConfigItems.length === 0" class="empty-state">
+              <div v-if="configSections.length === 0" class="empty-state">
                 <i class="fa fa-sliders empty-state-icon"></i>
                 <div class="empty-state-text">{{ t('当前无可用配置项', 'No available configuration items') }}</div>
                 <div class="empty-state-hint">{{ t('请检查当前检索模式设置', 'Please check the current search mode settings') }}</div>
@@ -2424,7 +2268,6 @@ const handleStrategiesChanged = () => {
 .kb-card-desc-text.empty { opacity: .5; }
 .kb-card-path { font-size: 9.5px; opacity: .5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .kb-card-path:hover { color: var(--fontActiveColor); text-decoration: underline; }
-.kb-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 /* 详情顶部工具栏：加载 / 重命名 / 打开文件夹 / 删除 */
 .kb-detail-toolbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 3px 0 6px; margin-bottom: 2px; }
 /* 工具栏下方的说明面板（不塞进 .kb 卡片） */
@@ -2439,9 +2282,9 @@ const handleStrategiesChanged = () => {
 .kb-desc-panel .kb-card-desc-head { margin-bottom: 4px; }
 .kb-card-db { border-color: color-mix(in srgb, var(--fontActiveColor) 28%, var(--borderColor)); }
 .kb-card-db.empty { opacity: .85; }
+.kb-card-db-foot { margin-top: auto; }
 .kb-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(224px, 1fr)); grid-auto-rows: 108px; gap: 7px; align-items: stretch; }
 .kb-card-grid > .kb-card { height: 100%; min-height: 0; margin-bottom: 0; padding: 5px 8px; gap: 2px; overflow: hidden; }
-.kb-card-grid .kb-card-actions { flex-wrap: nowrap; align-items: center; gap: 4px; margin-top: auto; }
 .kb-card-grid .kb-card-act { flex: 0 0 auto; width: 24px; min-width: 24px; height: 23px; min-height: 23px; padding: 0; margin: 0; justify-content: center; line-height: 21px; }
 .kb-card-grid .kb-vec-note.kb-card-note { flex-wrap: nowrap; align-items: center; gap: 5px; min-width: 0; margin-top: 2px; }
 .kb-card-note-text { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; font-size: 10px; white-space: nowrap; }
@@ -2624,6 +2467,18 @@ const handleStrategiesChanged = () => {
 .relation-guide-foot { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--borderColor); font-size: 9px; line-height: 1.5; color: var(--fontColor); opacity: .75; word-break: break-word; }
 .relation-guide-foot .warn { color: #F56C6C; opacity: 1; }
 .relation-manager-wrap, .schema-manager-wrap { margin: 8px 9px 0; }
+/* ===== Wiki 生成规则（设置页） ===== */
+.wiki-rules-body { padding: 8px 9px; }
+.wiki-rules-editor { width: 100%; min-height: 230px; box-sizing: border-box; resize: vertical; border: 1px solid var(--borderColor); border-radius: 5px; background: var(--menuColor); color: var(--fontColor); padding: 8px; font: 11px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; outline: none; }
+.wiki-rules-editor:focus { border-color: var(--fontActiveColor); }
+.wiki-rules-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.wiki-rules-status { flex: 1; min-width: 110px; font-size: 9.5px; opacity: .58; }
+.wiki-rules-status.dirty { color: #b57a00; opacity: 1; }
+.wiki-rules-status i { margin-right: 3px; font-size: 8px; }
+.wiki-rules-btn { display: inline-flex; align-items: center; gap: 4px; height: 25px; padding: 0 8px; border: 1px solid var(--borderColor); border-radius: 4px; background: transparent; color: var(--fontColor); font: inherit; font-size: 10px; white-space: nowrap; cursor: pointer; }
+.wiki-rules-btn:hover:not(:disabled) { border-color: var(--fontActiveColor); color: var(--fontActiveColor); }
+.wiki-rules-btn.primary { border-color: var(--fontActiveColor); background: var(--fontActiveColor); color: var(--backgroundColor); font-weight: 600; }
+.wiki-rules-btn:disabled { opacity: .42; cursor: default; }
 @media (max-width: 720px) {
   .relation-guide-grid { grid-template-columns: minmax(0, 1fr); }
 }

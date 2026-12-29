@@ -358,8 +358,8 @@ async function approveContribution(item: LanKbContribution) {
     return
   }
   if (!await confirm(txt(
-    `批准并写入工作区？\n${file}\n\n写入后请在知识库中执行增量更新。`,
-    `Approve and write to the workspace?\n${file}\n\nRun incremental update in the knowledge base afterward.`,
+    `批准并写入工作区？\n${file}\n\n写入后请在知识库的「处理」面板运行「处理知识库」。`,
+    `Approve and write to the workspace?\n${file}\n\nRun Process knowledge base from the Processing panel afterward.`,
   ))) return
   try {
     const content = `# ${item.title}\n\n> 共享贡献：${item.memberName} · ${new Date(item.at).toLocaleString(zh.value ? 'zh-CN' : 'en-US')}\n\n${item.content}\n`
@@ -367,7 +367,7 @@ async function approveContribution(item: LanKbContribution) {
     if (!res?.success) throw new Error(res?.error || txt('写入失败', 'Write failed'))
     const saved = await getPlatform().host.lan.setContributionStatus({ id: item.id, status: 'approved', savedPath: res.path || file })
     if (!saved?.success) throw new Error(saved?.error || txt('状态更新失败（文件已写入）', 'Failed to update status (file was written)'))
-    ElMessage.success(txt('已写入工作区，请在知识库中执行增量更新', 'Written to the workspace. Run incremental update in the knowledge base.'))
+    ElMessage.success(txt('已写入工作区，请在知识库的「处理」面板运行「处理知识库」', 'Written to the workspace. Run Process knowledge base from the Processing panel.'))
     await Promise.all([refreshContributions(), refreshAudit()])
   } catch (e: any) {
     ElMessage.error((zh.value ? '批准失败：' : 'Approval failed: ') + (e?.message || String(e)))
@@ -615,7 +615,7 @@ watch(() => props.kbPath, async () => {
         <section class="kb-share-block">
           <div class="kb-share-block-head">
             <span class="kb-share-block-title">{{ txt('贡献审核', 'Contribution review') }}</span>
-            <span class="kb-share-muted">{{ txt('可贡献成员打开自己的成员链接后，在访客输入区点「贡献」提交；主机批准后写入当前工作区「共享贡献」文件夹，再执行知识库增量更新', 'Contributors open their member link and click Contribute in the guest composer; approval writes to the workspace Shared Contributions folder, then run an incremental update') }}</span>
+            <span class="kb-share-muted">{{ txt('可贡献成员打开自己的成员链接后，在访客输入区点「贡献」提交；主机批准后写入当前工作区「共享贡献」文件夹，再在「处理」面板运行「处理知识库」', 'Contributors open their member link and click Contribute in the guest composer; approval writes to the workspace Shared Contributions folder, then run Process knowledge base from the Processing panel') }}</span>
           </div>
           <div v-if="!contributions.length" class="kb-share-empty-inline">{{ txt('暂无共享贡献', 'No contributions yet') }}</div>
           <div v-else class="kb-share-contrib-list">

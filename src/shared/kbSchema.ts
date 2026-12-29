@@ -250,6 +250,53 @@ export function canonicalizeKbRelationType(text: string, raw: string): string {
   return ''
 }
 
+/** 内置关系 code 的中英文显示名；用户可见文本不得直接暴露内部 code。 */
+export const KB_RELATION_DISPLAY_NAMES: Record<string, { zh: string; en: string }> = {
+  is_a: { zh: '继承', en: 'is a' },
+  part_of: { zh: '组成部分', en: 'part of' },
+  depends_on: { zh: '依赖', en: 'depends on' },
+  related_to: { zh: '关联', en: 'related to' },
+  contains: { zh: '包含', en: 'contains' },
+  causes: { zh: '因果', en: 'causes' },
+  uses: { zh: '使用', en: 'uses' },
+  located_in: { zh: '位于', en: 'located in' },
+  produce: { zh: '产出', en: 'produces' },
+  influences: { zh: '影响', en: 'influences' },
+  has_attribute: { zh: '拥有属性', en: 'has attribute' },
+  associated_with: { zh: '关联切片', en: 'associated with' },
+  answered_by: { zh: '关联切片', en: 'answered by' },
+  belongs_to: { zh: '属于文件', en: 'belongs to' },
+  has_meta: { zh: '元信息', en: 'has metadata' },
+  references: { zh: '引用', en: 'references' },
+}
+
+/**
+ * 关系类型显示名：内置关系按当前系统语言显示，不再把 part_of / uses 等内部 code
+ * 暴露在 Wiki、图谱提示或核对列表中。自定义关系在中文下使用配置标签，英文下使用英文标签或 code。
+ */
+export function getKbRelationDisplayName(type: any, zh: boolean, relationTypesText = ''): string {
+  const raw = String(type ?? '').trim()
+  if (!raw) return zh ? '关联' : 'related to'
+  const definitions = parseKbRelationDefinitions(String(relationTypesText || '') || DEFAULT_KB_RELATION_TYPES_TEXT)
+  const normalized = normalizeKbRelationCode(raw)
+  let code = ''
+  let definition: KbRelationDefinition | undefined
+  for (const def of definitions) {
+    const candidates = [def.code, def.label, def.label.replace(/关系$/, ''), ...def.aliases]
+    if (candidates.some((item) => normalizeKbRelationCode(item) === normalized)) {
+      code = def.code
+      definition = def
+      break
+    }
+  }
+  if (!code && KB_RELATION_DISPLAY_NAMES[normalized]) code = normalized
+  const builtin = KB_RELATION_DISPLAY_NAMES[code]
+  if (builtin) return zh ? builtin.zh : builtin.en
+  if (zh && definition?.label) return definition.label.replace(/关系$/, '').trim() || definition.label
+  if (!zh && definition?.label && !/[\u3400-\u9fff]/.test(definition.label)) return definition.label
+  return raw
+}
+
 export function makeKbTypeDef(name: string, patch: Partial<KbEntityTypeDef> = {}): KbEntityTypeDef {
   const cleanName = String(name || '').trim()
   return {

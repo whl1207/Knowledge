@@ -11,6 +11,7 @@ import {
   knowledgeMetaOf,
 } from '@/shared/kbEvidence'
 import type { KbEvidenceRef, KbEvidenceVerification, KbTrustStatus } from '@/shared/kbEvidence'
+import { getKbRelationDisplayName } from '@/shared/kbSchema'
 
 defineOptions({ name: 'KbReviewView' })
 
@@ -22,6 +23,7 @@ interface Props {
   onReview?: (kind: 'entity' | 'relation', id: string, status: KbEvidenceVerification, note?: string) => boolean | void
   onBackfillEvidence?: (entityId: string) => void
   onViewBlock?: (block: any) => void
+  relationTypesText?: string
 }
 
 const props = defineProps<Props>()
@@ -61,7 +63,7 @@ const allItems = computed(() => {
     rows.push({
       key: `relation:${r.id}`, kind: 'relation', id: r.id, title: `${source} → ${target}`,
       description: r.description || (zh() ? '（无关系说明）' : '(No relation description)'),
-      kindLabel: `${zh() ? '关系' : 'Relation'} · ${r.type || 'related_to'}`,
+      kindLabel: `${zh() ? '关系' : 'Relation'} · ${getKbRelationDisplayName(r.type || 'related_to', zh(), props.relationTypesText || '')}`,
       meta: knowledgeMetaOf(r), trust, canVerify: canVerifyKbItem(r, props.blocks),
     })
   }
@@ -136,7 +138,7 @@ function openEvidence(item: any) {
 
 <template>
   <div class="rv-root">
-    <!-- 单行工具栏：与切片/题库/百科等知识页共用 kb-view.css 的 kt-* 样式 -->
+    <!-- 单行工具栏：与切片/题库/实体等知识页共用 kb-view.css 的 kt-* 样式 -->
     <div class="kt-toolbar rv-toolbar">
       <div class="kt-search" :title="zh() ? '搜索实体、关系、描述或证据原文' : 'Search entities, relations, descriptions or source excerpts'">
         <i class="fa fa-search"></i>
@@ -153,7 +155,7 @@ function openEvidence(item: any) {
       <div v-if="!allItems.length" class="rv-empty">
         <i class="fa fa-cubes"></i>
         <div>{{ zh() ? '还没有实体或关系可核对' : 'No entities or relations to review yet' }}</div>
-        <small>{{ zh() ? '先在「百科」中抽取本体，再回到这里查看证据。' : 'Build the ontology from Encyclopedia first.' }}</small>
+        <small>{{ zh() ? '先在「实体」中抽取本体，再回到这里查看证据。' : 'Build entities first.' }}</small>
       </div>
       <div v-else-if="!visibleItems.length" class="rv-empty">
         <i class="fa fa-check-circle-o"></i>

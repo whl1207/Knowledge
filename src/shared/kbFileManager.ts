@@ -8,6 +8,7 @@ export type KbFileHealthLevel = 'ok' | 'info' | 'warn' | 'error'
 export type KbFileHistoryType =
   | 'imported' | 'converted' | 'conversion-checked' | 'conversion-updated'
   | 'conversion-kept' | 'conversion-conflict' | 'renamed' | 'relinked'
+  | 'revision-restored'
   | 'links-repaired' | 'missing-ignored' | 'missing-restored'
   | 'external-modified' | 'discovered' | 'missing' | 'error'
 
@@ -23,6 +24,17 @@ export interface KbFileHistoryEvent {
   size?: number
   mtime?: number
   hash?: string
+}
+
+/** 文档级内容快照；用于版本差异与回滚，随 .kb 保存（限最近若干份）。 */
+export interface KbFileRevision {
+  id: string
+  at: number
+  content: string
+  hash?: string
+  reason: string
+  sourcePath?: string
+  size?: number
 }
 
 export interface KbFileRecord {
@@ -50,6 +62,8 @@ export interface KbFileRecord {
   ignoredMissing?: boolean
   /** 文件级时间线（最新在前，随 .kb 保存，只保留最近若干条）。 */
   history?: KbFileHistoryEvent[]
+  /** 文档内容修订（最新在前；与时间线互补，可预览差异并回滚）。 */
+  revisions?: KbFileRevision[]
 }
 
 export type KbFileRegistry = Record<string, KbFileRecord>
@@ -88,6 +102,7 @@ export const KB_FILE_HISTORY_META: Record<KbFileHistoryType, { zh: string; en: s
   'conversion-checked': { zh: '检查源文档', en: 'Source checked', icon: 'fa-refresh' },
   'conversion-updated': { zh: '更新转换稿', en: 'Converted note updated', icon: 'fa-save' },
   'conversion-kept': { zh: '保留当前笔记', en: 'Note kept', icon: 'fa-shield' },
+  'revision-restored': { zh: '回滚到历史版本', en: 'Restored revision', icon: 'fa-undo' },
   'conversion-conflict': { zh: '发现源文档差异', en: 'Source difference found', icon: 'fa-code-fork' },
   renamed: { zh: '重命名', en: 'Renamed', icon: 'fa-i-cursor' },
   relinked: { zh: '重新定位', en: 'Relinked', icon: 'fa-folder-open-o' },
@@ -120,6 +135,26 @@ export function appendKbFileHistory(
 ): KbFileHistoryEvent[] {
   const prev = Array.isArray(record?.history) ? record!.history! : []
   return [event, ...prev].slice(0, Math.max(1, maxEvents))
+}
+
+/** 追加内容快照：最多 8 份、总字符约 4M；至少保留最新一份。 */
+export function appendKbFileRevision(
+  record: KbFileRecord | null | undefined,
+  revision: KbFileRevision,
+  maxRevisions = 8,
+  maxTotalChars = 4_000_000,
+): KbFileRevision[] {
+  const next = [revision, ...(Array.isArray(record?.revisions) ? record!.revisions! : [])]
+  let total = 0
+  const out: KbFileRevision[] = []
+  for (const rev of next) {
+    const len = String(rev?.content || '').length
+    if (out.length >= maxRevisions) break
+    if (out.length > 0 && total + len > maxTotalChars) break
+    out.push(rev)
+    total += len
+  }
+  return out
 }
 
 export interface KbPathMapping {

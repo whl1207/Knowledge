@@ -29,3 +29,29 @@ export interface SubagentCatalogSnapshot {
   /** 读取失败时的错误（有缓存则仍返回缓存） */
   error?: string
 }
+
+/** 子智能体历史会话里的一条工具步骤（由 session log 投影而来）。 */
+export interface SubagentTranscriptUnit {
+  id: string
+  description?: string
+  args?: unknown
+  result?: unknown
+  error?: string
+  status?: string
+  stepType?: string
+  startTime?: number
+  endTime?: number
+}
+
+/** 子智能体会话记录（历史回放用；运行中的实时数据来自 agentBridge 的 session view）。 */
+export interface SubagentTranscriptMessage {
+  role: string
+  content: string
+  name?: string
+  timestamp?: number
+  reasoning?: string
+  executionUnits?: SubagentTranscriptUnit[]
+  agentTurn?: number
+  agentStep?: number
+  executionTime?: number
+}

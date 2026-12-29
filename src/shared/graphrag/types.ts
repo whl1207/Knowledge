@@ -65,6 +65,8 @@ export interface CommunityReport {
   rating: number
   /** 社区稳定签名（成员实体 ID 集合哈希，用于增量报告复用判定） */
   signature?: string
+  /** 社区成员实体 ID；持久化后重载也能恢复社区页的成员链接与切片引用。 */
+  members?: string[]
 }
 
 /** Map 阶段中间结果 */

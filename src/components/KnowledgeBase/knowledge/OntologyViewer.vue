@@ -1,7 +1,7 @@
 <template>
   <div class="ontology-viewer">
   
-    <!-- 顶部工具栏（类似问答/切片/百科上方的工具栏） -->
+    <!-- 顶部工具栏（类似问答/切片/实体上方的工具栏） -->
     <div class="ontology-toolbar">
       <!-- 搜索（左上角输入框 + 下拉结果） -->
       <div class="toolbar-search">
@@ -296,6 +296,7 @@ import {usestore} from '@/store'
 import block_md from '@/components/block_md.vue'
 import { checkKbEvidenceRef, kbEvidenceHealthLabel, kbTrustLabel, kbTrustStatus, knowledgeMetaOf } from '@/shared/kbEvidence'
 import type { KbEvidenceRef, KbEvidenceHealth, KbTrustStatus } from '@/shared/kbEvidence'
+import { getKbRelationDisplayName } from '@/shared/kbSchema'
 const store=usestore()
 // ==================== 类型定义 ====================
 interface OntologyNode {
@@ -374,6 +375,8 @@ interface Props {
   reportProgressText?: string
   /** 外部跳转：聚焦某个实体/切片/文件节点 */
   focusNodeId?: string
+  /** 当前知识库的关系类型配置文本，用于关系标签按语言显示。 */
+  relationTypesText?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -389,7 +392,8 @@ const props = withDefaults(defineProps<Props>(), {
   modelOntologyBatchSize: 8,
   reportProgress: () => ({ isRunning: false, isPaused: false, totalCommunities: 0, doneCommunities: 0 }),
   reportProgressText: '',
-  focusNodeId: ''
+  focusNodeId: '',
+  relationTypesText: ''
 })
 
 // ==================== Emits ====================
@@ -528,7 +532,7 @@ function selectCommunityItem(item: { id: number; entityCount: number; entityName
   selectedNode.value = null
   showReportPanel.value = true
   showAssociationPanel.value = false
-  renderGraph()
+  scheduleRenderGraph()
 }
 
 // 当前选中社区的相关切片（通过实体名称搜索匹配的 blocks）
@@ -661,20 +665,7 @@ const getNodeDisplayType = (node: any) => {
 
 // 获取关系显示名称
 const getRelationDisplayName = (type: string) => {
-  const names: Record<string, string> = {
-    'has_attribute': '拥有属性',
-    'is_a': '继承',
-    'part_of': '组成部分',
-    'depends_on': '依赖',
-    'related_to': '关联',
-    'contains': '包含',
-    'associated_with': '关联切片',
-    'answered_by': '问题 ↔ 切片',
-    'belongs_to': '属于文件',
-    'has_meta': '元信息',
-    'references': '引用'
-  }
-  return names[type] || type
+  return getKbRelationDisplayName(type, store.locales === 'zh', props.relationTypesText || '')
 }
 
 const getBlockLabel = (blockId: string) => {
@@ -781,6 +772,9 @@ let isLargeGraph = false        // 节点数超过阈值时启用大图优化
 let autoLayoutTimer: any = null
 let autoLayoutFitted = false
 const LARGE_GRAPH_THRESHOLD = 300
+let layoutRunId = 0
+let layoutPrecomputing = false
+let renderScheduled = false
 
 const nodes = ref<OntologyNode[]>([])
 const edges = ref<OntologyEdge[]>([])
@@ -836,7 +830,7 @@ function setAllMetaFilter(value: boolean) {
   Object.keys(metaFilter.value).forEach(k => {
     metaFilter.value[k] = value
   })
-  renderGraph()
+  scheduleRenderGraph()
 }
 
 // 社区过滤切换
@@ -846,14 +840,14 @@ function toggleCommunity(comId: number) {
     selectedNode.value = null
     showReportPanel.value = false
     showAssociationPanel.value = false
-    renderGraph()
+    scheduleRenderGraph()
     return
   }
   selectedCommunity.value = comId
   selectedNode.value = null // 清除实体节点选中状态
   showReportPanel.value = true
   showAssociationPanel.value = false
-  renderGraph()
+  scheduleRenderGraph()
 }
 
 // 工具栏社区筛选下拉（全部 / 指定社区）
@@ -870,7 +864,7 @@ function onCommunitySelect(e: Event) {
     showReportPanel.value = true
     showAssociationPanel.value = false
   }
-  renderGraph()
+  scheduleRenderGraph()
 }
 
 // ==================== 计算属性 ====================
@@ -1529,7 +1523,7 @@ const onGraphClick = () => {
 
 // ==================== 拖动函数 ====================
 const dragStarted = (event: d3.D3DragEvent<any, any, any>, d: any) => {
-  if (!event.active && simulation) simulation.alphaTarget(0.3).restart()
+  if (!layoutPrecomputing && !event.active && simulation) simulation.alphaTarget(0.3).restart()
   d.fx = d.x
   d.fy = d.y
   isDragging = true
@@ -1619,6 +1613,8 @@ let highlightTimeout: any = null
 // ==================== 渲染力导向图 ====================
 const renderGraph = () => {
   if (!svgRef.value || !g) return
+  layoutPrecomputing = false
+  const runId = ++layoutRunId
   
   if (visibleNodes.value.length === 0) {
     g.selectAll('*').remove()
@@ -1995,21 +1991,27 @@ const renderGraph = () => {
   const centripetalStrength = isLargeGraph ? 0.08 : 0.03
   const centerX = width / 2
   const centerY = height / 2
+  const chargeForce = d3.forceManyBody().strength((d: any) => {
+    if (d.type === 'entity') return -400
+    if (d.type === 'slice') return -30
+    if (d.type === 'file') return -50
+    if (d.type === 'meta') return -80
+    return -200
+  })
+  if (isLargeGraph) chargeForce.theta(1.15).distanceMax(1400)
+  const linkForce = d3.forceLink(linksData).id((d: any) => d.id)
+    .distance(isLargeGraph ? 65 : 100)
+    .strength(isLargeGraph ? 0.2 : 0.3)
 
   simulation = d3.forceSimulation(nodeData as any)
-    .force('link', d3.forceLink(linksData).id((d: any) => d.id).distance(100).strength(0.3))
-    .force('charge', d3.forceManyBody().strength((d: any) => {
-      if (d.type === 'entity') return -400
-      if (d.type === 'slice') return -30
-      if (d.type === 'file') return -50
-      if (d.type === 'meta') return -80
-      return -200
-    }))
+    .force('link', linkForce)
+    .force('charge', chargeForce)
     .force('center', d3.forceCenter(centerX, centerY))
-    .force('collision', d3.forceCollide().radius((d: any) => getNodeSize(d as OntologyNode) + 10))
+    .force('collision', d3.forceCollide().radius((d: any) => getNodeSize(d as OntologyNode) + 10).iterations(isLargeGraph ? 1 : 2))
     // 向心力：温和地拉向中心，社区结构不受破坏
     .force('x', d3.forceX(centerX).strength(centripetalStrength))
     .force('y', d3.forceY(centerY).strength(centripetalStrength))
+  simulation.alphaDecay(isLargeGraph ? 0.08 : 0.02)
   
   const ticked = () => {
     if (!g) return
@@ -2022,11 +2024,48 @@ const renderGraph = () => {
     updateNodePositions()
   }
   
-  simulation.on('tick', ticked)
-  simulation.alphaDecay(0.02)
+  // 大图不需要每帧刷新所有 SVG 属性；降低重绘频率，布局仍按固定轮数推进。
+  let lastLargePaint = 0
+  const onSimulationTick = () => {
+    if (!isLargeGraph) {
+      ticked()
+      return
+    }
+    const now = performance.now()
+    if (now - lastLargePaint < 70) return
+    lastLargePaint = now
+    ticked()
+  }
+  simulation.on('tick', onSimulationTick)
   if (layoutMode.value === 'hierarchy') {
     // 层次布局：节点固定到分层坐标，不再让力导向拉扯
     applyHierarchyLayout(true)
+  } else if (isLargeGraph) {
+    // 大图：停止 D3 的内部每帧调度，按时间片预计算固定轮数，每个时间片只重绘一次 DOM。
+    // 这样既避免持续占用 CPU，也保留拖拽和「自动布局」的后续交互能力。
+    const sim = simulation
+    simulation.stop()
+    layoutPrecomputing = true
+    const totalTicks = Math.min(120, Math.max(60, Math.round(60 + Math.sqrt(nodeData.length) * 1.2)))
+    let remaining = totalTicks
+    const runChunk = () => {
+      if (simulation !== sim || runId !== layoutRunId) return
+      const start = performance.now()
+      while (remaining > 0 && performance.now() - start < 12) {
+        sim.tick()
+        remaining--
+      }
+      ticked()
+      if (remaining > 0) {
+        requestAnimationFrame(runChunk)
+      } else {
+        layoutPrecomputing = false
+        // 保持 alpha 略高于 alphaMin，拖拽/自动布局可直接重启；不由 D3 定时器持续占用 CPU。
+        sim.alpha(0.12).stop()
+      }
+    }
+    sim.alpha(0.8)
+    requestAnimationFrame(runChunk)
   } else {
     // 有新增节点时正常布局（新增节点被链接力从外部拉入）；无新增（如切换社区/过滤）时几乎不动，避免整图重置闪烁
     simulation.alpha(addedNodeIds.size > 0 ? 0.7 : 0.2)
@@ -2043,6 +2082,16 @@ const renderGraph = () => {
       }
     }, 100)
   }
+}
+
+/** 合并同一帧内由多个响应式依赖触发的重复图谱重绘。 */
+const scheduleRenderGraph = () => {
+  if (renderScheduled) return
+  renderScheduled = true
+  requestAnimationFrame(() => {
+    renderScheduled = false
+    renderGraph()
+  })
 }
 
 function resetHighlight() {
@@ -2121,7 +2170,7 @@ const toggleNodeType = (nodeType: string) => {
   const index = visibleNodeTypes.value.indexOf(nodeType)
   if (index === -1) visibleNodeTypes.value.push(nodeType)
   else visibleNodeTypes.value.splice(index, 1)
-  renderGraph()
+  scheduleRenderGraph()
 }
 
 // 将当前图谱缩放平移，使节点包围盒居中并尽可能铺满 graph-container（contain 留边距）
@@ -2240,6 +2289,7 @@ const applyHierarchyLayout = (fit = true) => {
 const autoLayoutAndFit = () => {
   if (!svgRef.value || !g) return
   if (visibleNodes.value.length === 0) return
+  if (layoutPrecomputing) return
   if (layoutMode.value === 'hierarchy') {
     renderGraph()
     return
@@ -2272,7 +2322,7 @@ const autoLayoutAndFit = () => {
 
 // ==================== 监听器 ====================
 // 布局模式切换：重新渲染（力导向 / 层次）
-watch(layoutMode, () => renderGraph())
+watch(layoutMode, () => scheduleRenderGraph())
 
 // 右侧面板开合会改变图谱可用宽度：重新量尺寸，并把力导向中心移到新画布中心
 watch([showAssociationPanel, showReportPanel], async () => {
@@ -2292,22 +2342,22 @@ watch(() => props.ontologyData, (data) => {
     edges.value = JSON.parse(JSON.stringify(data.edges))
     nextTick(() => {
       initD3()
-      renderGraph()
+      scheduleRenderGraph()
     })
   }
 }, { deep: true, immediate: true })
 
 watch([visibleNodes, visibleEdges, () => props.blocks, showSliceNodes, showFileNodes, showMetaNodes, showQuestionNodes], () => {
-  renderGraph()
+  scheduleRenderGraph()
 }, { deep: true })
 
 watch(() => props.files, () => {
   scanMetadata()
-  nextTick(() => renderGraph())
+  nextTick(() => scheduleRenderGraph())
 }, { deep: true, immediate: true })
 
 watch(metaFilter, () => {
-  renderGraph()
+  scheduleRenderGraph()
 }, { deep: true })
 
 // ==================== 生命周期 ====================
@@ -2344,7 +2394,7 @@ onBeforeUnmount(() => {
   background-color: var(--backgroundColor);
 }
 
-/* 顶部工具栏（类似问答/切片/百科上方的工具栏） */
+/* 顶部工具栏（类似问答/切片/实体上方的工具栏） */
 .ontology-toolbar {
   display: flex;
   align-items: center;

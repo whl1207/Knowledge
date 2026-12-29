@@ -220,10 +220,10 @@ const showMoreFooter = computed(() => {
       <div class="kt-btn" :class="{ active: ingestRunning }" :title="store.locales == 'zh' ? '处理管线（按当前策略执行语义增强/本体推理等）' : 'Ingestion pipeline (run per current strategy)'" @click="doIngestion">
         <i class="fa fa-cogs" :class="{ 'fa-spin': ingestRunning }"></i>
       </div>
-      <div class="kt-btn" :class="{ active: incrementalRunning }" :title="store.locales == 'zh' ? '增量更新（检测文件变更并同步切片/摘要/本体/社区/报告）' : 'Incremental update (detect file changes and sync slices/summary/ontology/communities/reports)'" @click="doIncremental">
+      <div class="kt-btn" :class="{ active: incrementalRunning }" :title="store.locales == 'zh' ? '处理知识库（转化/切片/向量化/题库/本体/社区/报告，只补缺失与变更）' : 'Process knowledge base (convert, slice, embed, questions, ontology, communities, reports; missing or affected stages only)'" @click="doIncremental">
         <i class="fa fa-refresh" :class="{ 'fa-spin': incrementalRunning }"></i>
       </div>
-      <span v-if="incrementalRunning" class="kt-label warn"><i class="fa fa-spinner fa-spin"></i> {{ store.locales == 'zh' ? '增量更新中...' : 'Updating...' }}</span>
+      <span v-if="incrementalRunning" class="kt-label warn"><i class="fa fa-spinner fa-spin"></i> {{ store.locales == 'zh' ? '处理中...' : 'Processing...' }}</span>
       <span v-if="ingestRunning" class="kt-label warn"><i class="fa fa-spinner fa-spin"></i> {{ store.locales == 'zh' ? '处理中...' : 'Processing...' }}</span>
       <span class="kt-spacer"></span>
       <span v-if="isSearching" class="kt-label ok"

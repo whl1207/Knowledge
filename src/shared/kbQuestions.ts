@@ -67,6 +67,24 @@ export interface KbQuestion {
   answerChoices?: string[]
 }
 
+/**
+ * 重新切片后保留仍有效的问题：内容未变的切片会沿用旧 ID，其问题继续有效；
+ * 切片被删除或内容变化后，引用旧切片的源问题丢弃；没有切片来源的手动问题保留。
+ */
+export function keepQuestionsForBlocks<T extends { srcBlockId?: string; answerBlocks?: Array<{ blockId?: string }> }>(
+  questions: T[],
+  blockIds: Iterable<string>,
+): T[] {
+  const ids = new Set(Array.from(blockIds, (id) => String(id)))
+  return questions.filter((q) => {
+    if (q?.srcBlockId) return ids.has(String(q.srcBlockId))
+    if (Array.isArray(q?.answerBlocks) && q.answerBlocks.length) {
+      return q.answerBlocks.some((ref) => ref?.blockId && ids.has(String(ref.blockId)))
+    }
+    return true
+  })
+}
+
 /** 去重/合并过程产生的审核记录（供「审核与修改」面板逐条通过 / 撤销） */
 export interface DedupReviewEntry {
   /** 保留下来的主问题 */

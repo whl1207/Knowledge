@@ -15,6 +15,7 @@
 import type { AgentEvent, AgentOptions, AgentStateView, AgentStatus, AgentStepUsage, TodoItem, AgentCompactionKind, AskUserAnswer, AskUserQuestion, RunReport, AgentGoal } from '@/types/agent'
 import type { EditDiffPreview } from '@/shared/editDiff'
 import type { PtcRunPreview } from '@/types/tool'
+import type { SubagentTranscriptMessage } from '@/shared/subagentCatalog'
 import { lanAgentTransport } from '@/platform/lanAgentClient'
 import { rendererAgentTransport } from '@/platform/rendererAgent'
 import { isHostGuestRuntime } from '@/platform'
@@ -35,8 +36,8 @@ interface AgentTransport {
   setGoal?(id: string, patch: Record<string, unknown> | null): Promise<{ goal: AgentGoal | null }>
   setPlanMode?(id: string, enabled: boolean): Promise<{ enabled: boolean }>
   subagents?(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot>
-  subagentTranscript?(id: string): Promise<Array<{ role: string; content: string; name?: string }>>
-  resumeSubagent?(parentId: string, childId: string, message: string): Promise<any>
+  subagentTranscript?(id: string): Promise<SubagentTranscriptMessage[]>
+  resumeSubagent?(parentId: string, childId: string, message: string, options?: { runtime?: any; wait?: boolean }): Promise<any>
   closeSubagent?(parentId: string, childId: string): Promise<any>
   dispose(id: string): Promise<{ success: boolean }>
   list(): Promise<any[]>
@@ -503,16 +504,16 @@ class AgentBridge {
     return await t.subagents(id)
   }
 
-  async subagentTranscript(id: string): Promise<Array<{ role: string; content: string; name?: string }>> {
+  async subagentTranscript(id: string): Promise<SubagentTranscriptMessage[]> {
     const t = this.dshAgent()
     if (!t.subagentTranscript) throw new Error('当前运行方式不支持子智能体会话记录')
     return await t.subagentTranscript(id)
   }
 
-  async resumeSubagent(parentId: string, childId: string, message: string): Promise<any> {
+  async resumeSubagent(parentId: string, childId: string, message: string, options?: { runtime?: any; wait?: boolean }): Promise<any> {
     const t = this.dshAgent()
     if (!t.resumeSubagent) throw new Error('当前运行方式不支持续聊子智能体')
-    return await t.resumeSubagent(parentId, childId, message)
+    return await t.resumeSubagent(parentId, childId, message, options)
   }
 
   async closeSubagent(parentId: string, childId: string): Promise<any> {
@@ -561,6 +562,9 @@ class AgentBridge {
   // ---------------- 订阅 ----------------
 
   on(listener: Listener): () => void {
+    // 子智能体面板可能在主窗口尚未 create/send 过 agent 时打开；先订阅事件，
+    // 才能让被 UI/父智能体唤醒后的子会话持续投影出实时步骤。
+    this.ensureSubscribed()
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }

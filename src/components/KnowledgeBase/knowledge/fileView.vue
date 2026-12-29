@@ -2,10 +2,10 @@
 <script setup lang="ts">
 import PdfViewer from '@/components/knowFile/view/PdfViewer.vue'
 import md_read from '@/components/knowFile/view/md_read.vue'
-import { ref, computed, onBeforeUnmount } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { isPdfFile, isWordFile, isMissingMd, formatSize, formatTime } from '@/lib/kbFile'
-import { KB_FILE_HISTORY_META, KB_FILE_ROLE_LABELS, kbFileKey } from '@/shared/kbFileManager'
-import type { KbFileHealthState, KbFileHistoryEvent, KbFileHistoryType, KbFileJob, KbFileRegistry, KbFileRole } from '@/shared/kbFileManager'
+import { KB_FILE_HISTORY_META, KB_FILE_ROLE_LABELS, kbFileKey, textDiffStats } from '@/shared/kbFileManager'
+import type { KbFileHealthState, KbFileHistoryEvent, KbFileHistoryType, KbFileJob, KbFileRegistry, KbFileRevision, KbFileRole } from '@/shared/kbFileManager'
 
 defineOptions({ name: 'FileView' })
 
@@ -25,6 +25,11 @@ interface Props {
   conversionReview?: any
   fileWatchState?: { supported: boolean; active: boolean; lastEventAt?: number; lastEventFile?: string }
   onImportFiles?: () => void
+  /** 文件页工具栏：批量规范化与批量摘要状态（原底部状态栏操作） */
+  normalizeState?: { total: number; missing: number; converting: boolean; convertingText?: string }
+  summaryState?: { total: number; missing: number; generating: boolean; generatingText?: string }
+  onNormalizeFiles?: () => void
+  onGenerateFileSummaries?: () => void
   onRetryFileJob?: (job: KbFileJob) => void
   onDismissFileJob?: (id: string) => void
   onClearFileJobs?: () => void
@@ -37,6 +42,9 @@ interface Props {
   onBatchCheck?: (paths: string[]) => void | Promise<void>
   onResolveConversion?: (choice: 'keep' | 'update') => void
   onDismissConversion?: () => void
+  onRollbackRevision?: (revision: KbFileRevision, file: any) => void | Promise<void>
+  /** 保存代码/文本文件内容（父壳负责写盘、刷新元数据） */
+  onSaveFileContent?: (file: any, content: string) => void | Promise<void>
   currentFileSummary?: string
   previewContent: string
   /** 正文读取中（切换文件时显示骨架，不闪旧内容） */
@@ -193,6 +201,59 @@ const jobSummary = computed(() => {
 })
 const jobStatusIcon = (s: string) => s === 'failed' ? 'fa-exclamation-circle' : s === 'running' ? 'fa-spinner fa-spin' : s === 'skipped' ? 'fa-forward' : s === 'success' ? 'fa-check-circle' : 'fa-clock-o'
 const currentFile = computed(() => props.files[props.selectedFileIndex] || null)
+const editableCodeExtensions = new Set([
+  'json', 'jsonc', 'json5', 'py', 'pyw', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'vue',
+  'css', 'scss', 'sass', 'less', 'html', 'htm', 'xml', 'svg', 'yaml', 'yml', 'toml',
+  'ini', 'cfg', 'conf', 'env', 'properties', 'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1',
+  'sql', 'java', 'kt', 'kts', 'go', 'rs', 'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'cs',
+  'php', 'rb', 'swift', 'lua', 'r', 'dart', 'tex', 'txt', 'log', 'csv', 'tsv', 'diff', 'patch',
+])
+function isCodeFile(file: any): boolean {
+  const ext = String(file?.extension || '').toLowerCase().replace(/^\./, '')
+  return editableCodeExtensions.has(ext)
+}
+const codeEditMode = ref(false)
+const codeDraft = ref('')
+const codeSaving = ref(false)
+const codeError = ref('')
+const codeDirty = computed(() => codeDraft.value !== (props.previewContent || ''))
+const canToggleCodeEdit = computed(() => isCodeFile(currentFile.value))
+
+watch(() => currentFile.value?.path, () => {
+  codeError.value = ''
+  codeEditMode.value = isCodeFile(currentFile.value)
+  codeDraft.value = props.previewContent || ''
+}, { immediate: true })
+watch(() => props.previewContent, (value) => {
+  if (!codeSaving.value) codeDraft.value = value || ''
+})
+
+function toggleCodeEdit(): void {
+  if (!canToggleCodeEdit.value) return
+  codeError.value = ''
+  if (codeEditMode.value) {
+    codeEditMode.value = false
+  } else {
+    codeEditMode.value = true
+    codeDraft.value = props.previewContent || ''
+  }
+}
+function cancelCodeEdit(): void {
+  codeDraft.value = props.previewContent || ''
+  codeError.value = ''
+}
+async function saveCodeEdit(): Promise<void> {
+  if (!props.onSaveFileContent || !currentFile.value || codeSaving.value || !codeDirty.value) return
+  codeSaving.value = true
+  codeError.value = ''
+  try {
+    await props.onSaveFileContent(currentFile.value, codeDraft.value)
+  } catch (e: any) {
+    codeError.value = String(e?.message || e || (props.store.locales === 'zh' ? '保存失败' : 'Save failed'))
+  } finally {
+    codeSaving.value = false
+  }
+}
 const currentStats = computed(() => currentFile.value ? props.sliceStats?.[currentFile.value.path] : undefined)
 const currentHistory = computed<KbFileHistoryEvent[]>(() => {
   const f = currentFile.value
@@ -200,6 +261,19 @@ const currentHistory = computed<KbFileHistoryEvent[]>(() => {
   const list = props.fileRegistry?.[kbFileKey(f.path)]?.history || []
   return [...list].sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
 })
+const currentRevisions = computed<KbFileRevision[]>(() => {
+  const f = currentFile.value
+  if (!f?.path) return []
+  const list = props.fileRegistry?.[kbFileKey(f.path)]?.revisions || []
+  return [...list].sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+})
+const selectedRevisionId = ref('')
+const selectedRevision = computed(() => currentRevisions.value.find((rev) => rev.id === selectedRevisionId.value) || null)
+const revisionStats = (rev: KbFileRevision) => textDiffStats(rev.content || '', props.previewContent || '')
+const revisionSize = (rev: KbFileRevision) => {
+  const n = Number(rev.size ?? String(rev.content || '').length) || 0
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`
+}
 const historyMeta = (type: KbFileHistoryType) => KB_FILE_HISTORY_META[type] || { zh: '记录', en: 'Event', icon: 'fa-circle-o' }
 const historyTypeLabel = (type: KbFileHistoryType) => props.store.locales === 'zh' ? historyMeta(type).zh : historyMeta(type).en
 const watchLabel = computed(() => {
@@ -243,6 +317,30 @@ onBeforeUnmount(() => {
         </div>
         <button class="file-import-btn" :title="store.locales=='zh' ? '选择文件复制到知识库（同名保留原文件，不覆盖）' : 'Copy files into the knowledge base (never overwrites existing files)'" @click="onImportFiles && onImportFiles()">
           <i class="fa fa-plus-circle"></i> {{ store.locales=='zh' ? '导入' : 'Import' }}
+        </button>
+        <button
+          v-if="normalizeState && (normalizeState.missing > 0 || normalizeState.converting)"
+          class="file-quick-btn"
+          :disabled="normalizeState.converting"
+          :title="normalizeState.converting
+            ? (normalizeState.convertingText || (store.locales=='zh' ? '正在规范化…' : 'Normalizing…'))
+            : (store.locales=='zh' ? `批量将 ${normalizeState.missing} 个 PDF/Word 转为同名 Markdown` : `Convert ${normalizeState.missing} PDF/Word file(s) to Markdown`)"
+          @click="onNormalizeFiles && onNormalizeFiles()"
+        >
+          <i class="fa" :class="normalizeState.converting ? 'fa-spinner fa-spin' : 'fa-file-code-o'"></i>
+          <b v-if="normalizeState.missing > 0 && !normalizeState.converting">{{ normalizeState.missing }}</b>
+        </button>
+        <button
+          v-if="summaryState && (summaryState.missing > 0 || summaryState.generating)"
+          class="file-quick-btn"
+          :disabled="summaryState.generating"
+          :title="summaryState.generating
+            ? (summaryState.generatingText || (store.locales=='zh' ? '正在生成摘要…' : 'Generating summaries…'))
+            : (store.locales=='zh' ? `为 ${summaryState.missing} 个缺少摘要的文档批量生成摘要` : `Generate summaries for ${summaryState.missing} document(s) missing one`)"
+          @click="onGenerateFileSummaries && onGenerateFileSummaries()"
+        >
+          <i class="fa" :class="summaryState.generating ? 'fa-spinner fa-spin' : 'fa-file-text-o'"></i>
+          <b v-if="summaryState.missing > 0 && !summaryState.generating">{{ summaryState.missing }}</b>
         </button>
       </div>
       <div class="file-filter-row">
@@ -390,6 +488,15 @@ onBeforeUnmount(() => {
           <span v-if="currentStats" :class="currentStats.ready >= currentStats.total ? 'meta-ok' : 'meta-warn'">{{ currentStats.ready }}/{{ currentStats.total }} {{ store.locales=='zh' ? '向量化' : 'embedded' }}</span>
           <button class="file-preview-action" :title="store.locales=='zh' ? '查看该文件的导入、转换、重命名与链接修复记录' : 'View import, conversion, rename and link-repair history'" @click="historyOpen = true"><i class="fa fa-history"></i> {{ store.locales=='zh' ? '历史' : 'History' }}</button>
           <button class="file-preview-action" :title="store.locales=='zh' ? '重命名并自动修复内部链接' : 'Rename and automatically repair internal links'" @click="onRenameFile && onRenameFile(currentFile.path)"><i class="fa fa-i-cursor"></i> {{ store.locales=='zh' ? '重命名' : 'Rename' }}</button>
+          <button
+            v-if="canToggleCodeEdit"
+            class="file-preview-action"
+            :title="codeEditMode ? (store.locales=='zh' ? '切换到只读浏览' : 'Switch to read-only view') : (store.locales=='zh' ? '切换到代码编辑视图' : 'Switch to code editor')"
+            @click="toggleCodeEdit"
+          >
+            <i class="fa" :class="codeEditMode ? 'fa-eye' : 'fa-pencil'"></i>
+            {{ codeEditMode ? (store.locales=='zh' ? '浏览' : 'View') : (store.locales=='zh' ? '编辑' : 'Edit') }}
+          </button>
         </div>
       </div>
       <!-- 文件摘要：可折叠，长摘要不挤压预览 -->
@@ -408,6 +515,31 @@ onBeforeUnmount(() => {
           <div class="file-skeleton"></div>
           <span>{{ store.locales=='zh' ? '正在读取文件…' : 'Loading file…' }}</span>
         </div>
+        <div v-else-if="codeEditMode" class="file-code-edit">
+          <div class="file-code-bar">
+            <span class="file-code-bar-name" :title="currentFile?.path"><i class="fa fa-code"></i>{{ currentFile?.label || '' }}</span>
+            <span v-if="codeDirty" class="file-code-dirty">{{ store.locales=='zh' ? '未保存' : 'Unsaved' }}</span>
+            <span class="file-code-bar-actions">
+              <button class="file-code-btn" :disabled="!codeDirty || codeSaving" @click="cancelCodeEdit">{{ store.locales=='zh' ? '取消' : 'Cancel' }}</button>
+              <button class="file-code-btn primary" :disabled="!codeDirty || codeSaving" @click="saveCodeEdit">
+                <i class="fa" :class="codeSaving ? 'fa-spinner fa-spin' : 'fa-save'"></i>{{ codeSaving ? (store.locales=='zh' ? '保存中…' : 'Saving…') : (store.locales=='zh' ? '保存' : 'Save') }}
+              </button>
+            </span>
+          </div>
+          <textarea
+            v-model="codeDraft"
+            class="file-code-textarea scoll"
+            wrap="off"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            :disabled="codeSaving"
+            @keydown.ctrl.s.prevent="saveCodeEdit"
+            @keydown.meta.s.prevent="saveCodeEdit"
+          ></textarea>
+          <div v-if="codeError" class="file-code-error"><i class="fa fa-exclamation-triangle"></i>{{ codeError }}</div>
+        </div>
+        <pre v-else-if="isCodeFile(currentFile)" class="file-code-preview scoll">{{ previewContent }}</pre>
         <PdfViewer
             v-else-if="isPdfFile(currentFile?.extension)"
             :path="currentFile?.path"
@@ -469,7 +601,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="file-diff-foot">
-          <span class="file-diff-hint">{{ store.locales=='zh' ? '写入新稿后请运行「增量更新」刷新切片、摘要和本体。' : 'After updating, run Incremental update to refresh slices, summaries and ontology.' }}</span>
+        <span class="file-diff-hint">{{ store.locales=='zh' ? '写入新稿后请在「处理」面板运行「处理知识库」刷新切片、摘要和本体。' : 'After updating, run Process knowledge base from the Processing panel to refresh slices, summaries and ontology.' }}</span>
           <span class="file-diff-spacer"></span>
           <button class="file-diff-btn" @click="onResolveConversion && onResolveConversion('keep')"><i class="fa fa-shield"></i> {{ store.locales=='zh' ? '保留当前笔记' : 'Keep current note' }}</button>
           <button class="file-diff-btn primary" @click="onResolveConversion && onResolveConversion('update')"><i class="fa fa-save"></i> {{ store.locales=='zh' ? '备份旧稿并更新' : 'Back up & update' }}</button>
@@ -488,6 +620,25 @@ onBeforeUnmount(() => {
         <div class="file-history-sub">
           <i class="fa fa-clock-o"></i>
           {{ store.locales=='zh' ? '导入、转换、重命名、链接修复和外部修改都会记录在这里；时间线随知识库保存。' : 'Imports, conversions, renames, link repairs and external edits are recorded here and saved with the knowledge base.' }}
+        </div>
+        <div v-if="currentRevisions.length" class="file-revision-section">
+          <div class="file-revision-title">
+            <i class="fa fa-files-o"></i>
+            <span>{{ store.locales=='zh' ? '文档修订' : 'Document revisions' }}</span>
+            <span class="file-revision-count">{{ currentRevisions.length }} {{ store.locales=='zh' ? '份快照' : 'snapshots' }}</span>
+          </div>
+          <div class="file-revision-list">
+            <div v-for="rev in currentRevisions" :key="rev.id" class="file-revision-row" :class="{ active: selectedRevisionId === rev.id }">
+              <i class="fa fa-file-text-o"></i>
+              <div class="file-revision-main">
+                <b>{{ rev.reason }}</b>
+                <span>{{ formatTime(rev.at) }} · {{ revisionSize(rev) }} · {{ revisionStats(rev).oldLines }} → {{ revisionStats(rev).newLines }} {{ store.locales=='zh' ? '行' : 'lines' }}</span>
+              </div>
+              <button class="file-job-btn" @click="selectedRevisionId = selectedRevisionId === rev.id ? '' : rev.id">{{ selectedRevisionId === rev.id ? (store.locales=='zh' ? '收起' : 'Hide') : (store.locales=='zh' ? '预览' : 'Preview') }}</button>
+              <button class="file-job-btn" :disabled="!revisionStats(rev).changed" :title="store.locales=='zh' ? '把文件内容恢复为这份快照（当前内容会先备份为新快照）' : 'Restore the file to this snapshot (current content is backed up first)'" @click="onRollbackRevision?.(rev, currentFile)">{{ store.locales=='zh' ? '恢复' : 'Restore' }}</button>
+            </div>
+          </div>
+          <pre v-if="selectedRevision" class="file-revision-preview scoll">{{ selectedRevision.content }}</pre>
         </div>
         <div class="file-history-body scoll">
           <div v-if="!currentHistory.length" class="file-history-empty">
@@ -636,6 +787,21 @@ onBeforeUnmount(() => {
 .meta-ok { color: #3fb950; opacity: .95; }
 .meta-warn { color: #d29922; opacity: .95; }
 .file-preview-body { flex: 1; min-height: 0; border: 1px solid var(--borderColor); border-radius: 5px; overflow: auto; box-sizing: border-box; position: relative; }
+.file-code-edit { height: 100%; min-height: 0; display: flex; flex-direction: column; background: var(--backgroundColor); }
+.file-code-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; min-width: 0; padding: 5px 8px; border-bottom: 1px solid var(--borderColor); background: var(--menuColor); font-size: 10px; }
+.file-code-bar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-code-bar-name i { margin-right: 4px; opacity: .6; }
+.file-code-dirty { flex: 0 0 auto; color: #E6A23C; font-size: 9px; }
+.file-code-bar-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.file-code-btn { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid var(--borderColor); border-radius: 4px; background: transparent; color: var(--fontColor); font: inherit; font-size: 10px; cursor: pointer; }
+.file-code-btn:hover:not(:disabled) { border-color: var(--fontActiveColor); color: var(--fontActiveColor); }
+.file-code-btn.primary { border-color: var(--fontActiveColor); background: var(--fontActiveColor); color: var(--backgroundColor); }
+.file-code-btn.primary:hover:not(:disabled) { color: var(--backgroundColor); opacity: .9; }
+.file-code-btn:disabled { opacity: .42; cursor: not-allowed; }
+.file-code-textarea { flex: 1; min-height: 0; width: 100%; box-sizing: border-box; resize: none; border: 0; outline: none; padding: 9px 10px; background: var(--backgroundColor); color: var(--fontColor); font: 12px/1.55 Consolas, "Cascadia Mono", Menlo, monospace; white-space: pre; tab-size: 2; overflow: auto; }
+.file-code-preview { margin: 0; padding: 10px; min-height: 0; white-space: pre; overflow: auto; background: var(--backgroundColor); color: var(--fontColor); font: 12px/1.55 Consolas, "Cascadia Mono", Menlo, monospace; }
+.file-code-error { flex: 0 0 auto; padding: 5px 8px; border-top: 1px solid color-mix(in srgb, #d14343 35%, var(--borderColor)); background: color-mix(in srgb, #d14343 7%, transparent); color: #d14343; font-size: 10px; }
+.file-code-error i { margin-right: 4px; }
 .file-preview-loading {
   display: flex;
   flex-direction: column;
@@ -748,8 +914,12 @@ onBeforeUnmount(() => {
 .file-search-row { display: flex; align-items: center; gap: 4px; min-width: 190px; flex: 1 1 180px; max-width: 320px; }
 .file-search-row .file-search { flex: 1; min-width: 0; }
 .file-top-toolbar .file-sort { margin-left: 0; }
-.file-import-btn { flex: 0 0 auto; height: 29px; margin: 0; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 42%, var(--borderColor)); border-radius: 5px; background: color-mix(in srgb, var(--fontActiveColor) 9%, transparent); color: var(--fontActiveColor); font-size: 10.5px; cursor: pointer; white-space: nowrap; }
-.file-import-btn:hover { background: color-mix(in srgb, var(--fontActiveColor) 16%, transparent); }
+  .file-import-btn { flex: 0 0 auto; height: 29px; margin: 0; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 42%, var(--borderColor)); border-radius: 5px; background: color-mix(in srgb, var(--fontActiveColor) 9%, transparent); color: var(--fontActiveColor); font-size: 10.5px; cursor: pointer; white-space: nowrap; }
+  .file-import-btn:hover { background: color-mix(in srgb, var(--fontActiveColor) 16%, transparent); }
+  .file-quick-btn { flex: 0 0 auto; height: 29px; margin: 0; padding: 0 6px; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--borderColor); border-radius: 5px; background: transparent; color: var(--fontColor); font-size: 10px; cursor: pointer; white-space: nowrap; }
+  .file-quick-btn:hover:not(:disabled) { border-color: var(--fontActiveColor); color: var(--fontActiveColor); }
+  .file-quick-btn:disabled { opacity: .5; cursor: default; }
+  .file-quick-btn b { font-weight: 600; opacity: .75; }
 .file-role-select { max-width: 105px; margin-left: 0; }
 .file-jobs-panel { flex-shrink: 0; border: 1px solid color-mix(in srgb, var(--fontActiveColor) 28%, var(--borderColor)); border-radius: 5px; padding: 4px 6px; margin-bottom: 5px; font-size: 10px; background: color-mix(in srgb, var(--fontActiveColor) 4%, var(--backgroundColor)); }
 .file-jobs-panel.hasFailed { border-color: color-mix(in srgb, #F56C6C 45%, var(--borderColor)); }
@@ -839,6 +1009,18 @@ onBeforeUnmount(() => {
 .file-preview-action { display: inline-flex; align-items: center; gap: 3px; height: 20px; margin: 0; padding: 0 5px; border: 1px solid var(--borderColor); border-radius: 3px; background: transparent; color: var(--fontColor); font-size: 9px; cursor: pointer; opacity: .75; white-space: nowrap; }
 .file-preview-action:hover { opacity: 1; color: var(--fontActiveColor); border-color: var(--fontActiveColor); }
 .file-history-dialog { width: min(680px, 92vw); max-height: min(700px, 86vh); }
+.file-revision-section { flex: 0 0 auto; padding: 7px 10px; border-bottom: 1px solid var(--borderColor); background: color-mix(in srgb, var(--menuColor) 70%, transparent); }
+.file-revision-title { display: flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 650; }
+.file-revision-title i { opacity: .7; }
+.file-revision-count { margin-left: auto; font-size: 9px; font-weight: 400; opacity: .55; }
+.file-revision-list { display: flex; flex-direction: column; gap: 3px; margin-top: 5px; max-height: 120px; overflow-y: auto; }
+.file-revision-row { display: flex; align-items: center; gap: 5px; padding: 4px 5px; border: 1px solid transparent; border-radius: 4px; }
+.file-revision-row.active { border-color: color-mix(in srgb, var(--fontActiveColor) 35%, var(--borderColor)); background: var(--menuActiveColor); }
+.file-revision-row > i { flex: 0 0 auto; opacity: .55; }
+.file-revision-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.file-revision-main b { font-size: 10px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-revision-main span { font-size: 9px; opacity: .55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-revision-preview { margin: 5px 0 0; padding: 6px 7px; max-height: 150px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--borderColor); border-radius: 4px; background: var(--backgroundColor); font: 9.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .file-history-sub { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 5px; padding: 6px 10px; border-bottom: 1px dashed var(--borderColor); font-size: 9px; line-height: 1.5; opacity: .6; }
 .file-history-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 12px; }
 .file-history-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 32px 8px; font-size: 11px; color: var(--borderColor); }

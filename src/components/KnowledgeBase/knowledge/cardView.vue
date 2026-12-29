@@ -1,4 +1,4 @@
-<!-- /cardView.vue - 百科（实体卡片）视图；搜索/推理/描述编辑等逻辑由父壳注入 -->
+<!-- /cardView.vue - 实体（实体卡片）视图；搜索/推理/描述编辑等逻辑由父壳注入 -->
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
@@ -44,7 +44,7 @@ interface Props {
   onViewBlock?: (block: any) => void
   onGetFileIcon?: (ext: string) => string
   onGetBlockFileInfo?: (block: any) => { extension: string; name: string }
-  // 百科构建（抽取切片实体概念 = 本体构建）：由百科页发起并显示进度
+  // 实体构建（抽取切片实体概念 = 本体构建）：由实体页发起并显示进度
   buildProgress?: { isRunning: boolean; isPaused: boolean; currentBatchIndex: number; totalBatches: number; savedOntologyState?: any | null }
   buildProgressPercent?: number
   buildProgressText?: string
@@ -61,6 +61,14 @@ const zh = () => props.store?.locales === 'zh'
 const blocksOf = () => props.blocks || []
 const cardInfo = (entity: any) => kbTrustStatus(entity || {}, blocksOf())
 const cardLabel = (entity: any) => kbTrustLabel(cardInfo(entity).status, zh())
+const trustIcon = (status: KbTrustStatus): string => ({
+  verified: 'fa-check-circle',
+  unverified: 'fa-clock-o',
+  disputed: 'fa-exclamation-triangle',
+  'needs-review': 'fa-search',
+  'no-evidence': 'fa-unlink',
+  legacy: 'fa-history',
+} as Record<KbTrustStatus, string>)[status] || 'fa-circle-o'
 const statusFilter = ref<'all' | 'pending' | KbTrustStatus>('all')
 const visibleCards = computed(() => {
   const cards = props.filteredEntityCards || []
@@ -122,7 +130,7 @@ const historyLabel = (action: string) => {
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; box-sizing: border-box;">
+  <div style="display: flex; flex-direction: column; height: 100%; min-height: 0; width: 100%; overflow: hidden; box-sizing: border-box;">
     <!-- 搜索和操作栏（kt-* 统一） -->
     <div class="kt-toolbar">
       <div class="kt-search">
@@ -131,7 +139,7 @@ const historyLabel = (action: string) => {
           :placeholder="store.locales == 'zh' ? '搜索实体名称或描述...' : 'Search entity name or description...'"
           @input="onSearch && onSearch(($event.target as any).value)" />
       </div>
-      <!-- 抽取实体概念（百科构建 = 本体构建；由此发起；进度显示在底部状态栏） -->
+      <!-- 抽取实体概念（实体构建 = 本体构建；由此发起；进度显示在底部状态栏） -->
       <template v-if="buildProgress && buildProgress.isRunning && !buildProgress.isPaused">
         <div class="kt-btn" :title="store.locales == 'zh' ? '暂停抽取实体' : 'Pause extract'" @click="onPauseBuild && onPauseBuild()"><i class="fa fa-pause"></i></div>
         <div class="kt-btn" :title="store.locales == 'zh' ? '停止抽取实体' : 'Stop extract'" @click="onStopBuild && onStopBuild()"><i class="fa fa-stop"></i></div>
@@ -145,12 +153,12 @@ const historyLabel = (action: string) => {
         </template>
       </template>
       <template v-else>
-        <div class="kt-btn" :title="store.locales == 'zh' ? '开始构建：抽取切片中的实体概念，生成百科条目（实体/关系/描述推理）；进度显示在底部状态栏' : 'Start build: extract entity concepts from slices to build the encyclopedia (entities/relations/descriptions); progress shows in the bottom status bar'" @click="onStartBuild && onStartBuild()"><i class="fa fa-play"></i></div>
+        <div class="kt-btn" :title="store.locales == 'zh' ? '开始构建：抽取切片中的实体概念，生成实体条目（实体/关系/描述推理）；进度显示在底部状态栏' : 'Start build: extract entity concepts from slices to build entities (entities/relations/descriptions); progress shows in the bottom status bar'" @click="onStartBuild && onStartBuild()"><i class="fa fa-play"></i></div>
       </template>
       <div class="kt-btn" :title="store.locales == 'zh' ? '手动添加实体' : 'Add Entity Manually'" @click="onAddEntity && onAddEntity()"><i class="fa fa-plus"></i></div>
-      <div class="kt-btn" :title="store.locales == 'zh' ? '批量推理所有百科条目' : 'Batch reasoning for all encyclopedia entries'" @click="onBatchReason && onBatchReason()"><i class="fa fa-certificate"></i></div>
+      <div class="kt-btn" :title="store.locales == 'zh' ? '批量推理所有实体条目' : 'Batch reasoning for all entity entries'" @click="onBatchReason && onBatchReason()"><i class="fa fa-certificate"></i></div>
       <div class="kt-btn" v-if="isBatchReasoning" :title="store.locales == 'zh' ? '停止批量推理' : 'Stop batch reasoning'" @click="onStopBatch && onStopBatch()"><i class="fa fa-stop"></i></div>
-      <div class="kt-btn" style="color:#F56C6C;" :title="store.locales == 'zh' ? '清空本体/百科：删除全部实体（即百科条目）及其实体间关系与派生的社区（无法撤销）' : 'Clear ontology/encyclopedia: remove all entities, their relations and derived communities (cannot be undone)'" @click="onClearOntology && onClearOntology()"><i class="fa fa-trash"></i></div>
+      <div class="kt-btn" style="color:#F56C6C;" :title="store.locales == 'zh' ? '清空本体/实体：删除全部实体条目及其关系与派生的社区（无法撤销）' : 'Clear ontology/entities: remove all entities, their relations and derived communities (cannot be undone)'" @click="onClearOntology && onClearOntology()"><i class="fa fa-trash"></i></div>
       <span class="kt-spacer"></span>
       <div class="cv-filterbar">
         <button v-for="f in filterItems" :key="f.key" class="cv-filter" :class="{ active: statusFilter === f.key }" @click="statusFilter = f.key">
@@ -182,11 +190,13 @@ const historyLabel = (action: string) => {
             <div class="card-header">
               <i class="fa fa-cube"></i>
               <span class="card-title">{{ entity.name }}</span>
-              <span class="card-status" :class="'st-' + cardInfo(entity).status">{{ cardLabel(entity) }}</span>
-            </div>
-            <div class="card-type-row" :title="typeTitle(entity)">
-              <span class="card-type-chip" :class="{ candidate: isTypeCandidate(entity) }"><i class="fa fa-tag"></i> {{ entity.type || (store.locales == 'zh' ? '未分类' : 'Unclassified') }}</span>
-              <span v-if="entity.typeCandidate" class="card-candidate-chip"><i class="fa fa-question-circle"></i> {{ store.locales == 'zh' ? '候选' : 'Candidate' }}：{{ entity.typeCandidate }}</span>
+              <span class="card-type-chip" :class="{ candidate: isTypeCandidate(entity) }" :title="typeTitle(entity)">
+                <i class="fa fa-tag"></i> {{ entity.type || (store.locales == 'zh' ? '未分类' : 'Unclassified') }}
+              </span>
+              <i v-if="isTypeCandidate(entity)" class="fa fa-question-circle card-candidate-icon" :title="typeTitle(entity)"></i>
+              <span class="card-status" :class="'st-' + cardInfo(entity).status" :title="cardLabel(entity)" :aria-label="cardLabel(entity)">
+                <i class="fa" :class="trustIcon(cardInfo(entity).status)"></i>
+              </span>
             </div>
             <div class="card-description" :class="{ 'reasoning-pulse': reasoningCardsSet.has(entity.id) }">
               <div v-if="reasoningCardsSet.has(entity.id)" class="reasoning-indicator">
@@ -197,14 +207,20 @@ const historyLabel = (action: string) => {
               </div>
             </div>
             <div class="card-footer">
-              <span class="card-stat">
-                <i class="fa fa-file-text-o"></i> {{ entity.associatedBlocks?.length || 0 }} {{ store.locales == 'zh' ? "个切片" : "blocks" }}
+              <span class="card-stat" :title="store.locales == 'zh' ? `关联切片 ${entity.associatedBlocks?.length || 0} 个` : `${entity.associatedBlocks?.length || 0} related blocks`">
+                <i class="fa fa-file-text-o"></i>{{ entity.associatedBlocks?.length || 0 }}
               </span>
-              <span class="card-stat">
-                <i class="fa fa-file-o"></i> {{ entity.associatedFiles?.length || 0 }} {{ store.locales == 'zh' ? "个文件" : "files" }}
+              <span class="card-stat" :title="store.locales == 'zh' ? `关联文件 ${entity.associatedFiles?.length || 0} 个` : `${entity.associatedFiles?.length || 0} related files`">
+                <i class="fa fa-file-o"></i>{{ entity.associatedFiles?.length || 0 }}
               </span>
-              <span v-if="cardInfo(entity).evidenceCount" class="card-stat card-evidence-count">
-                <i class="fa fa-quote-left"></i> {{ cardInfo(entity).validCount }}/{{ cardInfo(entity).evidenceCount }} {{ store.locales == 'zh' ? '条依据有效' : 'excerpts valid' }}
+              <span
+                v-if="cardInfo(entity).evidenceCount"
+                class="card-stat card-evidence-count"
+                :title="store.locales == 'zh'
+                  ? `原文依据 ${cardInfo(entity).validCount}/${cardInfo(entity).evidenceCount} 条有效`
+                  : `${cardInfo(entity).validCount}/${cardInfo(entity).evidenceCount} source excerpts valid`"
+              >
+                <i class="fa fa-quote-left"></i>{{ cardInfo(entity).validCount }}/{{ cardInfo(entity).evidenceCount }}
               </span>
             </div>
           </div>
@@ -213,8 +229,8 @@ const historyLabel = (action: string) => {
         <div v-if="visibleCards.length === 0" class="cards-empty">
           <i class="fa fa-cubes empty-icon"></i>
           <div>{{ store.locales == 'zh' ? "暂无本体数据" : "No Ontology Data Available" }}</div>
-          <div class="empty-hint">{{ store.locales == 'zh' ? "请先点击上方「开始构建」抽取切片中的实体概念来生成百科；或加载已含本体的知识库" : "Click \"Start build\" above to extract entity concepts from slices; or load a KB that already contains an ontology" }}</div>
-        <div v-if="searchKeyword || statusFilter !== 'all'" class="empty-hint">{{ store.locales == 'zh' ? '当前搜索或核对筛选没有匹配的百科条目，可切换为「全部」' : 'No encyclopedia entries match the current search or verification filter' }}</div>
+          <div class="empty-hint">{{ store.locales == 'zh' ? "请先点击上方「开始构建」抽取切片中的实体概念来生成实体；或加载已含本体的知识库" : "Click \"Start build\" above to extract entity concepts from slices; or load a KB that already contains an ontology" }}</div>
+        <div v-if="searchKeyword || statusFilter !== 'all'" class="empty-hint">{{ store.locales == 'zh' ? '当前搜索或核对筛选没有匹配的实体条目，可切换为「全部」' : 'No entity entries match the current search or verification filter' }}</div>
         </div>
       </div>
 
@@ -224,7 +240,9 @@ const historyLabel = (action: string) => {
           <div class="cv-head">
             <i class="fa fa-cube"></i>
             <span class="cv-title">{{ selected.name }}</span>
-            <span class="card-status" :class="'st-' + selectedInfo.status">{{ kbTrustLabel(selectedInfo.status, zh()) }}</span>
+            <span class="card-status" :class="'st-' + selectedInfo.status" :title="kbTrustLabel(selectedInfo.status, zh())" :aria-label="kbTrustLabel(selectedInfo.status, zh())">
+              <i class="fa" :class="trustIcon(selectedInfo.status)"></i>
+            </span>
             <span class="cv-flex"></span>
             <div class="kt-btn" :title="store.locales == 'zh' ? '删除实体' : 'Delete Entity'" @click="onDelete && onDelete(selected)">
               <i class="fa fa-trash-o"></i>
@@ -356,10 +374,12 @@ const historyLabel = (action: string) => {
               </div>
             </div>
 
-            <div class="detail-section" v-if="entityCardDetailBlocks.length > 0">
-              <div class="section-title">
-                <i class="fa fa-file-text-o"></i> {{ store.locales == 'zh' ? "关联切片" : "Associated Blocks" }}
-              </div>
+            <details class="cv-refs" v-if="entityCardDetailBlocks.length > 0">
+              <summary>
+                <i class="fa fa-file-text-o"></i>
+                <span>{{ store.locales == 'zh' ? "关联切片" : "Associated Blocks" }}</span>
+                <b>{{ entityCardDetailBlocks.length }}</b>
+              </summary>
               <div class="blocks-list">
                 <div
                   v-for="block in entityCardDetailBlocks"
@@ -378,7 +398,7 @@ const historyLabel = (action: string) => {
                   </div>
                 </div>
               </div>
-            </div>
+            </details>
 
             <details class="cv-history" v-if="selectedMeta.history.length">
               <summary><i class="fa fa-history"></i> {{ store.locales === 'zh' ? '变更记录' : 'Change history' }} ({{ selectedMeta.history.length }})</summary>
@@ -408,18 +428,18 @@ const historyLabel = (action: string) => {
 </template>
 
 <style scoped>
-/* 卡片视图样式（由 knowRAG 迁出，随百科视图维护） */
+/* 卡片视图样式（由 knowRAG 迁出，随实体视图维护） */
 .cards-container { height: 100%; overflow-y: auto; display: block; flex: 1; position: relative; }
 .cards-grid { display: grid; flex: 1; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 5px; padding: 4px; align-content: start; }
 .entity-card { background: var(--backgroundColor); border: 1px solid var(--borderColor); border-radius: 5px; padding: 5px; cursor: pointer; transition: all 0.2s ease; }
 .entity-card:hover { border-color: #2196F3; transform: translateY(-2px); box-shadow: 0 4px 12px rgba(33, 150, 243, 0.1); }
-.card-header { display: flex; align-items: center; gap: 5px; margin-bottom: 5px; }
-.card-header i { color: var(--fontActiveColor); font-size: 14px; }
-.card-title { font-weight: 500; font-size: 13px; color: var(--fontActiveColor); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-header { display: flex; align-items: center; gap: 4px; min-width: 0; margin-bottom: 3px; }
+.card-header > i:first-child { flex: 0 0 auto; color: var(--fontActiveColor); font-size: 14px; }
+.card-title { min-width: 0; font-weight: 500; font-size: 13px; color: var(--fontActiveColor); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-layer { font-size: 9px; padding: 2px 4px; border-radius: 5px; background: rgba(33, 150, 243, 0.1); color: var(--fontActiveColor); }
 .card-description { font-size: 10px; color: var(--fontColor); line-height: 1.4; min-height: 30px; }
-.card-footer { display: flex; gap: 5px; padding-top: 5px; border-top: 1px solid var(--borderColor); }
-.card-stat { font-size: 9px; color: var(--borderColor); display: flex; align-items: center; gap: 4px; }
+.card-footer { display: flex; align-items: center; gap: 6px; padding-top: 5px; border-top: 1px solid var(--borderColor); min-width: 0; overflow: hidden; flex-wrap: nowrap; }
+.card-stat { font-size: 9px; color: var(--borderColor); display: flex; align-items: center; gap: 3px; flex: 0 0 auto; white-space: nowrap; }
 .card-stat i { font-size: 9px; }
 .cards-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--borderColor); text-align: center; }
 .empty-icon { font-size: 40px; margin-bottom: 10px; }
@@ -430,9 +450,11 @@ const historyLabel = (action: string) => {
 @keyframes cspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 /* ===== 卡片详情右侧面板（与卡片列表并排） ===== */
 .cv-side {
-  width: clamp(300px, 32vw, 420px);
-  flex: 0 0 clamp(300px, 32vw, 420px);
-  height: 100%;
+  width: clamp(260px, 26vw, 340px);
+  flex: 0 0 clamp(260px, 26vw, 340px);
+  align-self: stretch;
+  height: auto;
+  max-height: 100%;
   min-height: 0;
   border-left: 1px solid var(--borderColor);
   background: var(--backgroundColor);
@@ -449,36 +471,52 @@ const historyLabel = (action: string) => {
 /* 右侧面板内：占满侧栏，去掉弹窗边框和阴影 */
 .cv-side .cv-dialog {
   width: 100%;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
   max-height: none;
-  height: 100%;
   border: none;
   border-radius: 0;
   box-shadow: none;
 }
-.cv-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--borderColor); font-size: 12px; flex-shrink: 0; }
-.cv-head > i { color: #2196F3; }
+.cv-head { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--borderColor); font-size: 12.5px; flex-shrink: 0; }
+.cv-head > i { color: var(--fontActiveColor); }
 .cv-title { font-weight: 600; color: var(--fontColor); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cv-flex { flex: 1; }
-.cv-body { display: flex; flex-direction: column; gap: 6px; padding: 8px; overflow: auto; min-height: 0; flex: 1; }
-.cv-foot { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--borderColor); flex-shrink: 0; }
+.cv-body { display: flex; flex-direction: column; gap: 7px; padding: 6px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; min-height: 0; flex: 1 1 0; }
+/* 详情内容高度由内容本身决定，不能被 flex 压缩；超出时由 .cv-body 滚动。 */
+.cv-body > * { flex: 0 0 auto; }
+.cv-foot { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-top: 1px solid var(--borderColor); flex-shrink: 0; }
 .cv-foot .kt-btn { padding: 0 12px; }
 .cv-note { font-size: 9px; color: var(--borderColor); }
 .cv-note > i { margin-right: 3px; }
-.detail-section { margin-bottom: 5px; }
-.section-title { font-size: 11px; font-weight: 500; color: #2196F3; margin-bottom: 5px; display: flex; align-items: center; gap: 5px; padding-bottom: 4px; border-bottom: 1px solid var(--borderColor); }
-.section-content { font-size: 10px; color: var(--fontColor); line-height: 1.5; padding: 5px; background: var(--backgroundColor); border-radius: 5px; }
-.meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
-.meta-item { display: flex; flex-direction: row; gap: 2px; padding: 2px; background: var(--backgroundColor); border-radius: 5px; }
-.meta-label { font-size: 8px; color: var(--borderColor); }
-.meta-value { font-size: 8px; color: var(--fontColor); }
-.meta-value.mono { font-family: monospace; font-size: 9px; }
+.detail-section { margin-bottom: 0; min-width: 0; }
+.section-title { font-size: 10.5px; font-weight: 600; color: var(--fontActiveColor); margin-bottom: 5px; display: flex; align-items: center; gap: 5px; padding-bottom: 4px; border-bottom: 1px solid var(--borderColor); }
+.section-title > i { opacity: .8; }
+.section-title > div { display: inline-flex; align-items: center; gap: 3px; padding: 1px 4px; border-radius: 4px; font-size: 9.5px; font-weight: 400; white-space: nowrap; opacity: .78; cursor: pointer; }
+.section-title > div:hover { color: var(--fontActiveColor); background: var(--menuActiveColor); opacity: 1; }
+.section-content { font-size: 11px; color: var(--fontColor); line-height: 1.65; padding: 8px 10px; background: var(--menuColor); border: 1px solid var(--borderColor); border-radius: 7px; }
+.meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.meta-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 8px; background: var(--backgroundColor); border: 1px solid var(--borderColor); border-radius: 7px; }
+.meta-label { font-size: 8.5px; color: var(--fontColor); opacity: .5; letter-spacing: .02em; }
+.meta-value { font-size: 10.5px; color: var(--fontColor); line-height: 1.35; overflow-wrap: anywhere; }
+.meta-value.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9.5px; }
 .blocks-list { display: flex; flex-direction: column; gap: 5px; }
-.detail-block-card { background: var(--backgroundColor); border: 1px solid var(--borderColor); border-radius: 6px; padding: 8px; cursor: pointer; transition: all 0.2s; }
-.detail-block-card:hover { border-color: #2196F3; background: rgba(33, 150, 243, 0.05); }
+.cv-refs { border: 1px solid var(--borderColor); border-radius: 8px; background: var(--backgroundColor); overflow: hidden; }
+.cv-refs > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 11px; color: var(--fontColor); user-select: none; }
+.cv-refs > summary::-webkit-details-marker { display: none; }
+.cv-refs > summary::after { content: '▾'; margin-left: auto; opacity: .5; transition: transform .15s; }
+.cv-refs[open] > summary::after { transform: rotate(180deg); }
+.cv-refs > summary:hover { background: var(--menuActiveColor); }
+.cv-refs[open] > summary { border-bottom: 1px solid var(--borderColor); }
+.cv-refs > summary b { font-weight: 500; opacity: .55; font-size: 9.5px; }
+.cv-refs .blocks-list { padding: 7px; }
+.detail-block-card { background: var(--menuColor); border: 1px solid var(--borderColor); border-radius: 6px; padding: 7px; cursor: pointer; transition: all 0.2s; }
+.detail-block-card:hover { border-color: var(--fontActiveColor); background: var(--menuActiveColor); }
 .detail-block-card .block-header { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 10px; font-weight: 500; color: #FF5722; }
 .detail-block-card .block-preview { font-size: 9px; color: var(--fontColor); line-height: 1.3; margin-bottom: 6px; overflow: hidden; display: -webkit-box; line-clamp: 4; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
 .detail-block-card .block-footer { display: flex; justify-content: space-between; align-items: center; font-size: 8px; color: var(--borderColor); }
-.view-link { color: #2196F3; }
+.view-link { color: var(--fontActiveColor); }
 
 /* P0：证据、核对状态与变更记录 */
 .kt-toolbar > .kt-search { flex: 1 1 180px; min-width: 110px; max-width: 320px; }
@@ -486,7 +524,8 @@ const historyLabel = (action: string) => {
 .cv-filter { display: inline-flex; align-items: center; height: 29px; border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 5px; padding: 0 8px; font-size: 10.5px; white-space: nowrap; flex: 0 0 auto; cursor: pointer; }
 .cv-filter b { margin-left: 3px; font-weight: 600; opacity: .8; }
 .cv-filter.active { color: var(--fontActiveColor); border-color: var(--fontActiveColor); background: var(--menuActiveColor); }
-.card-status { display: inline-flex; align-items: center; font-size: 9px; line-height: 1.5; padding: 1px 6px; border-radius: 8px; border: 1px solid transparent; white-space: nowrap; }
+.card-status { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid transparent; white-space: nowrap; }
+.card-status > i { font-size: 9px; line-height: 1; }
 .st-verified { color: #4CAF50; background: rgba(76, 175, 80, .12); border-color: rgba(76, 175, 80, .45); }
 .st-unverified { color: #2196F3; background: rgba(33, 150, 243, .1); border-color: rgba(33, 150, 243, .4); }
 .st-disputed { color: #F44336; background: rgba(244, 67, 54, .1); border-color: rgba(244, 67, 54, .45); }
@@ -495,13 +534,13 @@ const historyLabel = (action: string) => {
 .card-evidence-count { color: #2196F3; margin-left: auto; }
 .cv-review-row { display: flex; flex-wrap: wrap; gap: 5px; }
 .cv-review-btn { border: 1px solid var(--borderColor); background: transparent; color: var(--fontColor); border-radius: 4px; padding: 3px 8px; font-size: 10px; cursor: pointer; }
-.cv-review-btn:hover:not(:disabled) { border-color: #2196F3; color: #2196F3; }
+.cv-review-btn:hover:not(:disabled) { border-color: var(--fontActiveColor); color: var(--fontActiveColor); }
 .cv-review-btn.ok:not(:disabled) { color: #4CAF50; border-color: rgba(76, 175, 80, .5); }
 .cv-review-btn.warn:not(:disabled) { color: #FF9800; border-color: rgba(255, 152, 0, .5); }
 .cv-review-btn:disabled { opacity: .4; cursor: not-allowed; }
 .cv-author-note, .cv-review-note { font-size: 10px; color: #FF9800; padding: 3px 6px; background: rgba(255, 152, 0, .08); border-radius: 4px; }
 .cv-evidence-empty { font-size: 10px; color: #FF9800; padding: 6px; border: 1px dashed rgba(255, 152, 0, .5); border-radius: 5px; line-height: 1.5; }
-.cv-evidence-item { padding: 6px 7px; margin-bottom: 5px; border-radius: 5px; background: var(--backgroundColor); border-left: 2px solid #4CAF50; border-top: 1px solid var(--borderColor); border-right: 1px solid var(--borderColor); border-bottom: 1px solid var(--borderColor); }
+.cv-evidence-item { padding: 7px 8px; margin-bottom: 5px; border-radius: 6px; background: var(--menuColor); border-left: 2px solid #4CAF50; border-top: 1px solid var(--borderColor); border-right: 1px solid var(--borderColor); border-bottom: 1px solid var(--borderColor); }
 .cv-evidence-item.ev-stale, .cv-evidence-item.ev-quote-missing, .cv-evidence-item.ev-missing-block { border-left-color: #FF9800; }
 .cv-evidence-quote { font-size: 11px; line-height: 1.6; color: var(--fontColor); white-space: pre-wrap; word-break: break-word; }
 .cv-evidence-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 9px; color: var(--fontColor); opacity: .8; }
@@ -510,18 +549,23 @@ const historyLabel = (action: string) => {
 .ev-health { font-size: 9px; font-weight: 400; }
 .ev-valid .ev-health, .ev-health.ev-valid { color: #4CAF50; }
 .ev-health:not(.ev-valid) { color: #FF9800; }
-.cv-evidence-open { border: none; background: transparent; color: #2196F3; font-size: 9px; cursor: pointer; padding: 0; }
-.cv-history { font-size: 10px; border-top: 1px solid var(--borderColor); padding-top: 5px; }
-.cv-history summary { cursor: pointer; color: #2196F3; }
-.cv-history-row { margin-top: 5px; padding: 3px 5px; border-left: 2px solid var(--borderColor); }
+.cv-evidence-open { border: none; background: transparent; color: var(--fontActiveColor); font-size: 9px; cursor: pointer; padding: 0; }
+.cv-history { border: 1px solid var(--borderColor); border-radius: 8px; background: var(--backgroundColor); overflow: hidden; font-size: 10px; }
+.cv-history > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 11px; color: var(--fontColor); user-select: none; }
+.cv-history > summary::-webkit-details-marker { display: none; }
+.cv-history > summary::after { content: '▾'; margin-left: auto; opacity: .5; transition: transform .15s; }
+.cv-history[open] > summary::after { transform: rotate(180deg); }
+.cv-history > summary:hover { background: var(--menuActiveColor); }
+.cv-history[open] > summary { border-bottom: 1px solid var(--borderColor); }
+.cv-history-row { margin: 0; padding: 6px 10px; border-left: 2px solid var(--borderColor); border-top: 1px solid var(--borderColor); }
+.cv-history-row:first-of-type { border-top: 0; }
 .cv-history-action { color: var(--fontColor); font-weight: 500; }
 .cv-history-time { color: var(--fontColor); opacity: .55; margin-left: 6px; font-size: 9px; }
 .cv-history-note { color: var(--fontColor); opacity: .75; font-size: 9px; margin-top: 2px; }
-/* 语义类型：正式类型与待确认候选分开显示 */
-.card-type-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: -1px 0 4px; }
-.card-type-chip { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; padding: 0 5px; border-radius: 4px; font-size: 9px; line-height: 16px; color: var(--fontActiveColor); background: rgba(33, 150, 243, .1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 语义类型：放在标题行内；候选类型只保留一个可悬停的提示图标 */
+.card-type-chip { display: inline-flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; max-width: 38%; padding: 0 4px; border-radius: 4px; font-size: 8.5px; line-height: 15px; color: var(--fontActiveColor); background: rgba(33, 150, 243, .1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-type-chip.candidate { color: #FF9800; background: rgba(255, 152, 0, .12); }
-.card-candidate-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 4px; border-radius: 4px; font-size: 9px; line-height: 16px; color: #FF9800; border: 1px dashed rgba(255, 152, 0, .5); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-candidate-icon { flex: 0 0 auto; color: #FF9800; font-size: 11px; opacity: .85; cursor: help; }
 .cv-type-candidate { margin-top: 6px; padding: 5px 6px; border-radius: 4px; font-size: 10px; line-height: 1.5; color: #FF9800; background: rgba(255, 152, 0, .08); }
 .cv-facts { display: flex; flex-direction: column; gap: 4px; }
 .cv-fact { display: flex; align-items: baseline; gap: 8px; padding: 4px 6px; border-radius: 4px; background: rgba(127, 127, 127, .07); font-size: 10px; }

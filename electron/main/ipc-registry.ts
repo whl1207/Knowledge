@@ -35,6 +35,7 @@ import { cuaService } from './cua-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
 import { streamSlimLegacyKb } from './kb-stream-slim'
 import { getSubagentCatalog, resumeSubagentForParent, closeSubagentForParent, disposeSubagentsForOwner } from './tools'
+import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
 
 type IpcHandler = (payload: any, event: IpcMainInvokeEvent) => Promise<any> | any
 
@@ -448,11 +449,7 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
   registerIpc('agent:subagent-transcript', (payload) => {
     const id = String(payload?.id || payload?.childId || '')
     if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
-    return sessionLog.deriveEntries(id).map(({ msg }: any) => ({
-      role: msg.role,
-      content: typeof msg.content === 'string' ? msg.content : '',
-      ...(msg.name ? { name: msg.name } : {}),
-    })).filter((m: any) => m.content)
+    return projectSessionEvents(sessionLog.readAll(id))
   })
   registerIpc('agent:subagents', (payload) => {
     const id = String(payload?.id || payload?.parentId || '')
@@ -464,7 +461,10 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
     const childId = String(payload?.childId || '')
     const message = String(payload?.message || '')
     if (!parentId || !childId || !message.trim()) throw new IPCError('INVALID_ARGUMENT', '缺少 parentId/childId/message')
-    return resumeSubagentForParent(parentId, childId, message)
+    return resumeSubagentForParent(parentId, childId, message, {
+      runtime: payload?.runtime,
+      wait: payload?.wait,
+    })
   })
   registerIpc('agent:close-subagent', async (payload) => {
     const parentId = String(payload?.parentId || payload?.id || '')

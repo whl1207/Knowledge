@@ -260,6 +260,23 @@ export class SubagentManager {
     )) || null
   }
 
+  /**
+   * 全树成员查找（用于代理间消息：不限运行状态，由调用方决定 steer / 唤醒 / 拒绝）。
+   * 名称只在父级内唯一；跨层路由同时支持完整 path，与 DSH 的树内寻址保持一致。
+   */
+  findTreeMember(ref: string, callerId: string): SubagentRecord | null {
+    this.load()
+    const key = String(ref || '').trim()
+    if (!key) return null
+    const caller = this.records.get(callerId)
+    const callerRoot = caller?.rootId || callerId
+    const candidates = [...this.records.values()].filter((r) => r.rootId === callerRoot || r.parentId === callerId || r.rootId === callerId)
+    return candidates.find((r) => r.id === key) || candidates.find((r) => (
+      r.name === key || r.path === key || r.label === key
+      || r.label.replace(/^subagent:/, '') === key || r.label.endsWith(`:${key}`)
+    )) || null
+  }
+
   close(id: string): void {
     this.load()
     const r = this.records.get(id)

@@ -776,10 +776,21 @@ export function useAgentRun(deps: AgentRunDeps) {
   const stopAgentsInChat = (chat: any): boolean => {
     if (!chat || !Array.isArray(chat.messages)) return false
     const targets = new Set<string>()
+    // 只清理本次停止时已经存在的执行中消息，并记住它们对应的监听器。
+    // 5 秒兜底定时器绝不能扫描整个聊天：用户可能已发起下一轮（同一会话 id 会复用），
+    // 否则会把新一轮的第一条步骤清掉并退订它的监听，界面就停在第一条工具调用。
+    const stoppedMessages: any[] = []
+    const stoppedUnsubs = new Map<string, () => void>()
     let cleared = false
     for (const m of chat.messages as any[]) {
       if (!m || m.role !== 'assistant' || m.executionType !== 'skill' || m.isExecuting !== true) continue
-      if (m.agentViewId) targets.add(m.agentViewId)
+      stoppedMessages.push(m)
+      if (m.agentViewId) {
+        const vid = String(m.agentViewId)
+        targets.add(vid)
+        const unsub = agentChatUnsubs.get(vid)
+        if (unsub) stoppedUnsubs.set(vid, unsub)
+      }
       cleared = true
     }
     for (const vid of targets) {
@@ -789,8 +800,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       agentBridge.cancel(vid, 'user').catch(() => {})
     }
     if (!cleared) return false
-    for (const m of chat.messages as any[]) {
-      if (!m || m.role !== 'assistant' || m.executionType !== 'skill' || m.isExecuting !== true) continue
+    for (const m of stoppedMessages) {
       m.stopping = true
       // 立刻把仍在跑的工具单元标成已取消，界面不必等到下一帧才知道停止已生效。
       if (Array.isArray(m.executionUnits)) {
@@ -803,18 +813,28 @@ export function useAgentRun(deps: AgentRunDeps) {
     }
     // 兜底：主进程若因异常没有发出收口事件，5 秒后强制清理，避免永久“停止中”。
     const fallbackTimer = setTimeout(() => {
-      for (const m of chat.messages as any[]) {
-        if (!m || m.executionType !== 'skill' || m.isExecuting !== true) continue
-        const vid = String(m.agentViewId || '')
-        const unsub = vid ? agentChatUnsubs.get(vid) : undefined
-        if (unsub) { unsub(); agentChatUnsubs.delete(vid) }
+      for (const m of stoppedMessages) {
+        if (!m || m.isExecuting !== true) continue
         m.isExecuting = false
         m.streaming = false
         m.stopping = false
         if (!m.content) m.content = store.locales == 'zh' ? '（已手动停止）' : '(Stopped by user)'
       }
-      if (chat.isGenerating) chat.isGenerating = false
-      clearStepIndicator?.()
+      // 同一 viewId 可能已被新一轮接管（agentChatUnsubs 中已换成新的退订函数）：
+      // 只有还是停止时那一个订阅才退订，避免误杀新一轮的实时投影。
+      for (const [vid, unsub] of stoppedUnsubs) {
+        if (agentChatUnsubs.get(vid) === unsub) {
+          unsub()
+          agentChatUnsubs.delete(vid)
+        }
+      }
+      const hasNewerActive = (chat.messages || []).some((m: any) =>
+        m && !stoppedMessages.includes(m) && m.isExecuting === true,
+      )
+      if (!hasNewerActive) {
+        if (chat.isGenerating) chat.isGenerating = false
+        clearStepIndicator?.()
+      }
       saveChats()
     }, 5000)
     if (chat.isGenerating) chat.isGenerating = false

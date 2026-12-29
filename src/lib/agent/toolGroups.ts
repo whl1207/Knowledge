@@ -83,7 +83,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     labelZh: '子代理',
     labelEn: 'Subagents',
     icon: 'fa-sitemap',
-    tools: ['run_subagent', 'resume_subagent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'],
+    tools: ['run_subagent', 'resume_subagent', 'send_agent_message', 'wait_agent', 'interrupt_agent', 'close_subagent', 'job_output', 'job_kill', 'job_list', 'list_agents'],
   },
   {
     id: 'team',
