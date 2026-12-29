@@ -1,13 +1,23 @@
 <script setup lang="ts">
 import { aikmIpc } from '@/lib/aikmIpc'
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
 import strategyConfig from '@/components/KnowledgeBase/knowledge/strategyConfig.vue'
 import KnowledgeSchemaManager from '@/components/KnowledgeBase/knowledge/knowledgeSchemaManager.vue'
 import RelationSchemaManager from '@/components/KnowledgeBase/knowledge/relationSchemaManager.vue'
 import KbSharePanel from '@/components/KnowledgeBase/KbSharePanel.vue'
+import KbProcessingTimeline from '@/components/KnowledgeBase/KbProcessingTimeline.vue'
 import { getPlatform } from '@/platform'
+import { getKbProcessingStatus } from '@/services/kbProcessing'
+import {
+  KB_STAGE_DEFS,
+  deriveKbHealth,
+  emptyKbSavedSummary,
+  normalizeKbProcessingPath,
+  type KbHealth,
+  type KbSavedSummary,
+} from '@/shared/kbProcessing'
 import {
   effectiveLanKbPermission,
   normalizeLanKbPath,
@@ -193,6 +203,106 @@ const kbShareBadges = computed<Record<string, KbShareBadge>>(() => {
 })
 
 const kbShareBadge = (path: string): KbShareBadge | undefined => kbShareBadges.value[normalizeLanKbPath(path)]
+
+// ==================== 知识库加工健康状态（版本列表 + 详情时间线） ====================
+function kbSummaryOf(kb: KnowledgeBaseFile): KbSavedSummary {
+  const ts = kb.config?.timestamp ? new Date(kb.config.timestamp).getTime() : 0
+  return {
+    path: kb.path,
+    fileCount: Number(kb.metadata?.fileCount ?? 0) || 0,
+    blockCount: Number(kb.metadata?.blockCount ?? kb.config?.blockCount ?? 0) || 0,
+    hasEmbeddings: !!kb.metadata?.hasEmbeddings,
+    questionCount: Number(kb.metadata?.questionCount ?? 0) || 0,
+    entityCount: Number(kb.ontology?.entities ?? 0) || 0,
+    communityCount: Number(kb.ontology?.communityCount ?? 0) || 0,
+    reportCount: Number(kb.ontology?.communityReportCount ?? 0) || 0,
+    ...(ts ? { saveTime: ts } : {}),
+  }
+}
+
+const processingNow = ref(Date.now())
+let processingClock: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+  processingClock = setInterval(() => { processingNow.value = Date.now() }, 30_000)
+})
+onBeforeUnmount(() => {
+  if (processingClock) clearInterval(processingClock)
+})
+
+const kbHealthBadges = computed<Record<string, KbHealth>>(() => {
+  const out: Record<string, KbHealth> = {}
+  for (const kb of knowledgeBases.value) {
+    const key = normalizeKbProcessingPath(kb.path)
+    if (!key) continue
+    out[key] = deriveKbHealth(kbSummaryOf(kb), getKbProcessingStatus(kb.path), processingNow.value)
+  }
+  return out
+})
+
+const kbHealthBadge = (path: string): KbHealth | undefined => kbHealthBadges.value[normalizeKbProcessingPath(path)]
+
+function kbHealthIcon(health?: KbHealth): string {
+  switch (health?.kind) {
+    case 'ready': return 'fa-check-circle'
+    case 'processing':
+    case 'finalizing': return 'fa-spinner fa-spin'
+    case 'queued': return 'fa-clock-o'
+    case 'paused': return 'fa-pause-circle'
+    case 'failed': return 'fa-exclamation-circle'
+    case 'stalled': return 'fa-exclamation-triangle'
+    case 'cancelled': return 'fa-stop-circle'
+    case 'needs-embedding': return 'fa-cube'
+    default: return 'fa-exclamation-circle'
+  }
+}
+
+function kbHealthBadgeText(health?: KbHealth): string {
+  if (!health) return ''
+  if (health.kind === 'needs-embedding') return '0%'
+  if ((health.kind === 'processing' || health.kind === 'queued' || health.kind === 'finalizing' || health.kind === 'paused') && health.progress !== undefined) {
+    return `${health.progress}%`
+  }
+  return ''
+}
+
+function kbHealthTitle(kb: KnowledgeBaseFile, health?: KbHealth): string {
+  if (!health) return ''
+  const stage = KB_STAGE_DEFS.find((def) => def.key === health.currentStage)
+  const stageText = stage ? t(stage.zh, stage.en) : ''
+  const progress = health.progress !== undefined ? ` · ${health.progress}%` : ''
+  const live = getKbProcessingStatus(kb.path)
+  const detail = live?.error === 'INTERRUPTED'
+    ? t('上次加工因页面刷新或应用重启而中断', 'The last run was interrupted by a page refresh or restart')
+    : (live?.error && live.error !== 'FAILED' ? live.error : (live?.detail || ''))
+  const suffix = detail ? ` · ${detail}` : ''
+  switch (health.kind) {
+    case 'ready':
+      return t(`已就绪 · 向量覆盖 ${health.coverage}% · ${kb.metadata?.fileCount ?? 0} 个文件 / ${kb.metadata?.blockCount ?? kb.config?.blockCount ?? 0} 个切片`,
+        `Ready · ${health.coverage}% embedded · ${kb.metadata?.fileCount ?? 0} files / ${kb.metadata?.blockCount ?? kb.config?.blockCount ?? 0} slices`)
+    case 'needs-slicing':
+      return t(`未切片 · ${kb.metadata?.fileCount ?? 0} 个文件`, `Not sliced · ${kb.metadata?.fileCount ?? 0} file(s)`)
+    case 'needs-embedding':
+      return t(`待向量化 · ${health.pendingSlices} 个切片`, `${health.pendingSlices} slice(s) need embedding`)
+    case 'queued':
+      return t(`排队中${stageText ? ` · ${stageText}` : ''}${suffix}`, `Queued${stageText ? ` · ${stageText}` : ''}${suffix}`)
+    case 'processing':
+      return t(`加工中${stageText ? ` · ${stageText}` : ''}${progress}${suffix}`, `Processing${stageText ? ` · ${stageText}` : ''}${progress}${suffix}`)
+    case 'finalizing':
+      return t(`收尾中${progress}${suffix}`, `Finalizing${progress}${suffix}`)
+    case 'paused':
+      return t(`已暂停${stageText ? ` · ${stageText}` : ''}${progress}${suffix}`, `Paused${stageText ? ` · ${stageText}` : ''}${progress}${suffix}`)
+    case 'failed':
+      return t(`加工失败${stageText ? ` · ${stageText}` : ''}${suffix}`, `Failed${stageText ? ` · ${stageText}` : ''}${suffix}`)
+    case 'stalled':
+      return t(`疑似卡住${stageText ? ` · ${stageText}` : ''}${suffix}`, `May be stuck${stageText ? ` · ${stageText}` : ''}${suffix}`)
+    default:
+      return t(`已停止${stageText ? ` · ${stageText}` : ''}${suffix}`, `Stopped${stageText ? ` · ${stageText}` : ''}${suffix}`)
+  }
+}
+
+const selectedKbProcessingSummary = computed<KbSavedSummary>(() => (
+  selectedKb.value ? kbSummaryOf(selectedKb.value) : emptyKbSavedSummary()
+))
 
 // ==================== 向量库（.kbdb）状态与操作 ====================
 const vectorDbAvailable = ref<boolean | null>(null)
@@ -1626,7 +1736,15 @@ const handleStrategiesChanged = () => {
                           <i class="fa" :class="kbShareBadge(kb.path)?.isPublic ? 'fa-globe' : 'fa-users'"></i>
                           <span v-if="(kbShareBadge(kb.path)?.memberCount || 0) > 0" class="kb-nav-share-count">{{ kbShareBadge(kb.path)?.memberCount }}</span>
                         </span>
-                        <i v-if="kb.metadata?.hasEmbeddings" class="fa fa-check-circle kb-nav-ok" :title="t('已向量化', 'Embedded')"></i>
+                        <span
+                          v-if="kbHealthBadge(kb.path)"
+                          class="kb-nav-health"
+                          :class="kbHealthBadge(kb.path)?.tone"
+                          :title="kbHealthTitle(kb, kbHealthBadge(kb.path))"
+                        >
+                          <i class="fa" :class="kbHealthIcon(kbHealthBadge(kb.path))"></i>
+                          <span v-if="kbHealthBadgeText(kbHealthBadge(kb.path))" class="kb-nav-health-text">{{ kbHealthBadgeText(kbHealthBadge(kb.path)) }}</span>
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1696,6 +1814,9 @@ const handleStrategiesChanged = () => {
                       </div>
                     </div>
                   </div>
+
+                  <!-- 加工状态：阶段时间线 + 当前状态/失败原因 -->
+                  <KbProcessingTimeline :path="selectedKb.path" :summary="selectedKbProcessingSummary" />
 
                   <!-- 文件卡统一网格：.kb 主卡、.kbdb 向量库与附属文件保持同等宽高 -->
                   <div class="kb-card-grid kb-card-grid-files">
@@ -2159,7 +2280,12 @@ const handleStrategiesChanged = () => {
 .kb-nav-share { display: inline-flex; align-items: center; gap: 2px; font-size: 10px; line-height: 1.2; color: var(--fontActiveColor); white-space: nowrap; }
 .kb-nav-share.public { color: #3aa675; }
 .kb-nav-share-count { font-variant-numeric: tabular-nums; }
-.kb-nav-ok { flex: 0 0 auto; font-size: 10px; color: #4CAF50; padding-top: 1px; }
+.kb-nav-health { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 2px; padding-top: 1px; font-size: 9px; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kb-nav-health.ok { color: #4CAF50; }
+.kb-nav-health.warn { color: #c58a00; }
+.kb-nav-health.error { color: #d14343; }
+.kb-nav-health.busy { color: var(--fontActiveColor); }
+.kb-nav-health-text { opacity: .85; }
 
 .kb-detail { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .kb-detail-empty {

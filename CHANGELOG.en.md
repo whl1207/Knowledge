@@ -14,6 +14,7 @@
 - **Knowledge base sharing**: Versions & sharing now lets each saved version have independent member grants (read-only or contributor), expiry and per-member access links.
 - **Everyone can read**: each version can be opened read-only to anyone who can reach the terminal address without a member share link; other versions still require member identity.
 - **Share badges in the version list**: each version now shows its sharing state at a glance: a globe for public versions and a member count beside the members icon for member-shared versions.
+- **Knowledge processing status**: stages and progress are recorded per knowledge base path; the version list shows health badges, version details show a stage timeline, and the QA view only warns when not ready or in error; runs with no progress for 20 minutes or interrupted by refresh are clearly flagged.
 - **Contribution review**: contributors now get a Contribute button in the guest composer after selecting a shared version; the host approves or rejects submissions, and approved content is written to a Shared Contributions folder in the workspace for the next incremental update.
 
 ### Changed
@@ -26,6 +27,7 @@
 - **Unified knowledge base member management**: granted members and the member directory are merged into one list with permission, role, expiry and link controls per row; existing-member and new-member controls share one row on wide screens.
 - **Uniform knowledge base file cards**: .kb, .kbdb and side files now share one grid with equal, more compact card widths and heights; the embedding model gets its own line, test results, learning records and exam papers show summaries such as result counts and accuracy, while long labels and actions use icons with hover titles.
 - **Knowledge base description entry**: the Add/Edit description button now lives in the detail toolbar, and the description panel appears only when a description exists or is being edited.
+- **Background shell concurrency**: each session can now run up to 10 concurrent background shell jobs; finished jobs no longer consume slots, and the latest 64 finished records are retained as history.
 
 ### Security
 

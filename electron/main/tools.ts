@@ -1627,8 +1627,13 @@ async function listDir(input: any, ctx: ToolExecutionContext): Promise<ToolResul
 
 /** 单个后台 shell 任务最多保留多少字符输出（超出丢最旧的） */
 const SHELL_JOB_OUTPUT_MAX = 512 * 1024
-/** 同时最多保留几个后台 shell 任务（防止模型无限开进程） */
-const SHELL_MAX_LIVE_JOBS = 8
+/**
+ * 每个 owner（agent / 会话）同时最多运行几个后台 shell 任务。
+ * 对齐 DSH `dsh-jobs-local` 的默认上限（10）；结束的任务不占并发名额。
+ */
+const SHELL_MAX_LIVE_JOBS_PER_OWNER = 10
+/** 已结束任务作为历史保留的条数上限（不参与并发判断，仅限制内存） */
+const SHELL_MAX_FINISHED_JOBS = 64
 
 /** 消费式输出环：`job_output` 读到的就是"上次之后的新输出"（DSH 同语义） */
 class ShellOutputRing {
@@ -1686,6 +1691,14 @@ interface ShellJob {
 
 const shellJobs = new Map<string, ShellJob>()
 
+/** 清理过旧的历史任务记录；只删已结束任务，不影响运行中的进程 */
+function pruneFinishedShellJobs(): void {
+  const finished = Array.from(shellJobs.entries())
+    .filter(([, job]) => job.finished)
+    .sort((a, b) => b[1].startedAt - a[1].startedAt)
+  for (const [id] of finished.slice(SHELL_MAX_FINISHED_JOBS)) shellJobs.delete(id)
+}
+
 /** 界面用：列出当前后台 shell 任务（含尾部输出；不影响 job_output 的消费游标） */
 export function listShellJobsForUi(): Array<{
   id: string
@@ -1736,7 +1749,7 @@ export function dismissShellJobForUi(id: string): { ok: boolean } {
   return { ok: true }
 }
 
-/** 注册一个后台 shell 任务；超出并发上限返回 null（调用方负责回退到前台/杀掉） */
+/** 注册一个后台 shell 任务；该 owner 超出并发上限返回 null（调用方负责回退到前台/杀掉） */
 function registerShellJob(opts: {
   command: string
   description: string
@@ -1748,13 +1761,12 @@ function registerShellJob(opts: {
   owner: string
   chatId?: string
 }): ShellJob | null {
-  // 到上限时先淘汰已结束的任务（它们的输出仍可再读一次，但不再占并发）
-  if (shellJobs.size >= SHELL_MAX_LIVE_JOBS) {
-    for (const [id, job] of shellJobs) {
-      if (job.finished) { shellJobs.delete(id); break }
-    }
-  }
-  if (shellJobs.size >= SHELL_MAX_LIVE_JOBS) return null
+  // 只统计该 owner 仍在运行的任务；终态记录可继续在任务面板查看。
+  const activeForOwner = Array.from(shellJobs.values())
+    .filter((job) => job.owner === opts.owner && !job.finished)
+    .length
+  if (activeForOwner >= SHELL_MAX_LIVE_JOBS_PER_OWNER) return null
+  pruneFinishedShellJobs()
   const title = opts.description || opts.command.slice(0, 80)
   const info = jobRegistry.start('shell', opts.owner, title, { detail: opts.command.slice(0, 200), chatId: opts.chatId })
   const job: ShellJob = {
@@ -1789,6 +1801,7 @@ function registerShellJob(opts: {
     if (res.stderr) job.err.push(res.stderr.slice(-2000))
     if (res.error) jobRegistry.fail(info.id, res.error)
     else jobRegistry.complete(info.id, { exitCode: res.exitCode, signal: res.signal, executionTime: res.executionTime })
+    pruneFinishedShellJobs()
   })
   return job
 }
@@ -1962,7 +1975,11 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
     const job = registerShellJob({ command, description, cwd, run, out, err, promoted: false, owner, chatId: ownerChatId })
     if (!job) {
       run.killTree()
-      return { ok: false, code: 'SHELL_FAILED', error: `后台 shell 任务已达上限（${SHELL_MAX_LIVE_JOBS} 个）：请先 job_kill 结束旧任务，或改前台执行。` }
+      return {
+        ok: false,
+        code: 'SHELL_FAILED',
+        error: `后台 shell 任务已达上限（每个会话最多 ${SHELL_MAX_LIVE_JOBS_PER_OWNER} 个运行中）：请先 job_kill 结束旧任务、等任务完成，或改前台执行。`,
+      }
     }
     return {
       ok: true,

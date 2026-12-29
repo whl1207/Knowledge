@@ -1383,6 +1383,16 @@
                 <span class="mode-linked-name composer-chip-label">{{ getKbLinkedLabel() }}</span>
               </span>
               <span
+                v-if="currentKbProcessingNotice"
+                class="mode-linked-chip composer-chip kb-processing-chip"
+                :class="currentKbProcessingNotice.tone"
+                :title="currentKbProcessingNotice.title"
+                @click.stop="openCurrentKbProcessing"
+              >
+                <i class="fa" :class="currentKbProcessingNotice.icon"></i>
+                <span class="mode-linked-name composer-chip-label">{{ currentKbProcessingNotice.text }}</span>
+              </span>
+              <span
                 v-if="isBrowser && currentChat.mode === 'retrieval' && currentChat.config.sharedKb?.permission === 'contribute'"
                 class="mode-linked-chip composer-chip"
                 title="向当前共享知识库提交贡献，需主机审核"
@@ -2071,6 +2081,8 @@ import MermaidViewer from '@/components/MermaidViewer.vue'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
 import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
+import { getKbProcessingStatus } from '@/services/kbProcessing'
+import { KB_STAGE_DEFS, effectiveKbJobState } from '@/shared/kbProcessing'
 import { chatFollowsGlobalLlm, deepSeekConfig, deepSeekStyleOf, normalizeLlmType, presetFollowsDefaultLlm, resolveLlmSource } from '@/shared/llmSources'
 import { BUILTIN_AGENT_PRESET_IDS, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
 import {
@@ -3861,6 +3873,67 @@ const onInputContextMenu = (e: MouseEvent) => {
 
 // ==================== 计算属性 ====================
 const currentChat = computed(() => chats.value[currentChatIndex.value])
+
+/** Home 问答页仅在当前知识库有未完成/异常加工状态时显示一条紧凑提示 */
+const currentKbProcessingNotice = computed<{
+  tone: 'warn' | 'error' | 'busy'
+  icon: string
+  text: string
+  title: string
+} | null>(() => {
+  const chat: any = currentChat.value
+  if (isBrowser || chat?.mode !== 'retrieval' || chat?.config?.sharedKb) return null
+  const path = String(chat?.config?.kbPath || '')
+  if (!path) return null
+  const status = getKbProcessingStatus(path)
+  const state = effectiveKbJobState(status)
+  if (!status || !state || state === 'completed') return null
+  const stageDef = KB_STAGE_DEFS.find((def) => def.key === status.currentStage)
+  const stage = stageDef ? (store.locales === 'zh' ? stageDef.zh : stageDef.en) : ''
+  const progress = status.progress !== undefined ? ` ${status.progress}%` : ''
+  const interrupted = status.error === 'INTERRUPTED'
+  let tone: 'warn' | 'error' | 'busy' = 'warn'
+  let icon = 'fa-info-circle'
+  let text = ''
+  if (state === 'queued') {
+    text = store.locales === 'zh' ? '知识库排队中' : 'KB queued'
+    icon = 'fa-clock-o'
+    tone = 'busy'
+  } else if (state === 'running') {
+    text = store.locales === 'zh'
+      ? `知识库加工中${stage ? ` · ${stage}` : ''}${progress}`
+      : `Processing KB${stage ? ` · ${stage}` : ''}${progress}`
+    icon = 'fa-spinner fa-spin'
+    tone = 'busy'
+  } else if (state === 'finalizing') {
+    text = store.locales === 'zh' ? '知识库收尾中' : 'Finishing KB'
+    icon = 'fa-spinner fa-spin'
+    tone = 'busy'
+  } else if (state === 'paused') {
+    text = store.locales === 'zh' ? `知识库加工已暂停${stage ? ` · ${stage}` : ''}` : `KB processing paused${stage ? ` · ${stage}` : ''}`
+    icon = 'fa-pause-circle'
+  } else if (state === 'failed') {
+    text = store.locales === 'zh' ? `知识库加工失败${stage ? ` · ${stage}` : ''}` : `KB processing failed${stage ? ` · ${stage}` : ''}`
+    icon = 'fa-exclamation-circle'
+    tone = 'error'
+  } else if (state === 'stalled') {
+    text = store.locales === 'zh' ? `知识库疑似卡住${stage ? ` · ${stage}` : ''}` : `KB may be stuck${stage ? ` · ${stage}` : ''}`
+    icon = 'fa-exclamation-triangle'
+    tone = 'error'
+  } else {
+    text = store.locales === 'zh' ? '知识库加工已停止' : 'KB processing stopped'
+    icon = 'fa-stop-circle'
+  }
+  const detail = interrupted
+    ? (store.locales === 'zh' ? '上次加工因页面刷新或应用重启而中断' : 'The last run was interrupted by a page refresh or restart')
+    : (status.error && status.error !== 'FAILED' ? status.error : (status.detail || ''))
+  return { tone, icon, text, title: `${text}${detail ? ` · ${detail}` : ''} · ${store.locales === 'zh' ? '点击查看加工状态' : 'Click to view processing status'}` }
+})
+
+const openCurrentKbProcessing = () => {
+  const path = String(currentChat.value?.config?.kbPath || '')
+  if (path) store.openKbFile(path)
+}
 /**
  * 当前聊天可认领的后台任务 owner：
  *  - 本会话 agent 的 sessionId（shell/subagent job.owner = 该 id）；
@@ -15037,6 +15110,25 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
 .mode-linked-chip i {
   font-size: 11px;
   flex-shrink: 0;
+}
+
+.kb-processing-chip {
+  max-width: 190px;
+}
+
+.kb-processing-chip.busy {
+  color: var(--fontActiveColor);
+  border-color: color-mix(in srgb, var(--fontActiveColor) 38%, var(--borderColor));
+}
+
+.kb-processing-chip.warn {
+  color: #b57a00;
+  border-color: color-mix(in srgb, #E6A23C 42%, var(--borderColor));
+}
+
+.kb-processing-chip.error {
+  color: #d14343;
+  border-color: color-mix(in srgb, #d14343 42%, var(--borderColor));
 }
 
 .mode-linked-chip.empty {

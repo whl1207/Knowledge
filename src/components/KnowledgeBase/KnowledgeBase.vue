@@ -20,6 +20,19 @@ import ModuleNav from '@/components/KnowledgeBase/shell/ModuleNav.vue'
 import SectionListPage from '@/components/KnowledgeBase/shell/SectionListPage.vue'
 import KbGraphPreview from '@/components/KnowledgeBase/shell/KbGraphPreview.vue'
 import type { NavGroup } from '@/components/KnowledgeBase/shell/moduleNavTypes'
+import { getKbProcessingStatus, reportKbProcessingStatus } from '@/services/kbProcessing'
+import {
+  KB_STAGE_DEFS,
+  deriveKbHealth,
+  deriveSavedKbStages,
+  normalizeKbProcessingPath,
+  type KbHealth,
+  type KbHealthKind,
+  type KbJobState,
+  type KbSavedSummary,
+  type KbStageKey,
+  type KbStageState,
+} from '@/shared/kbProcessing'
 
 // 学习模块并入知识库：按需加载，避免首屏为学习模块买单
 const LearningModule = defineAsyncComponent(() => import('@/components/KnowledgeBase/learning/LearningProvider.vue'))
@@ -2771,6 +2784,18 @@ async function pickNewFolder(): Promise<void> {
 }
 
 const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: string) => void) {
+    const trackStandalone = !prepState.active
+    const standalonePath = trackStandalone ? processingStatusPath.value : ''
+    if (trackStandalone) {
+        reportStageActivity(
+            'slice', 'running', 'running',
+            store.locales === 'zh' ? '切片' : 'Slice',
+            store.locales === 'zh' ? '正在读取文件并切片…' : 'Reading files and slicing…',
+            undefined,
+            undefined,
+            standalonePath,
+        )
+    }
     // 后台任务（路线图 2.4）：知识库构建注册为 kb-build job，进度实时上报
     let kbJob: string | null = null
     try {
@@ -2978,6 +3003,16 @@ const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: strin
             }
         }
         kb_state.value = store.locales === 'zh' ? `切片完成：共 ${blocks.value.length} 个切片，点击向量化按钮生成嵌入` : `Slicing done: ${blocks.value.length} slices, click embed to vectorize`;
+        if (trackStandalone) {
+            reportStageActivity(
+                'slice', 'completed', 'done',
+                store.locales === 'zh' ? '切片' : 'Slice',
+                store.locales === 'zh' ? `切片完成：共 ${blocks.value.length} 个切片` : `Sliced: ${blocks.value.length} blocks`,
+                100,
+                undefined,
+                standalonePath,
+            )
+        }
         // 切片完成后刷新摘要状态（blocks 已就绪，可判断哪些已切片文档缺少摘要）
         scanSummaryStatus();
         
@@ -2988,6 +3023,16 @@ const sliceOnly = async function(noSwitch?: boolean, onProgress?: (detail: strin
     } catch (globalError) {
         console.error("处理过程中发生全局错误:", globalError);
         kb_state.value = `处理失败`;
+        if (trackStandalone) {
+            reportStageActivity(
+                'slice', 'failed', 'failed',
+                store.locales === 'zh' ? '切片' : 'Slice',
+                store.locales === 'zh' ? '切片失败' : 'Slicing failed',
+                undefined,
+                String((globalError as any)?.message || globalError),
+                standalonePath,
+            )
+        }
         if (kbJob && aikmDsh?.jobs?.fail) {
             try { aikmDsh.jobs.fail(kbJob, `处理失败: ${(globalError as any)?.message || globalError}`) } catch { /* 忽略 */ }
         }
@@ -3015,6 +3060,30 @@ const isEmbedded = computed(() => {
         return blocks.value.length > 0 && kbVectorStoreCount.value >= blocks.value.length
     }
     return blocks.value.length > 0 && blocks.value.every((b: any) => b.A_vector && b.A_vector.length > 0)
+})
+
+/** 加工状态的统一 key：已保存版本用 .kb 路径；未保存的自动知识库用 auto:<工作区> */
+const processingStatusPath = computed(() => {
+    const saved = currentKbPath.value || lastLoadedKbPath || ''
+    if (saved) return normalizeKbProcessingPath(saved)
+    return store.root ? 'auto:' + normalizeKbProcessingPath(store.root) : ''
+})
+
+/** 当前知识库的静态概况，用于与实时状态合并出健康判断 */
+const currentProcessingSummary = computed<KbSavedSummary>(() => {
+    const kb: any = knowledgeBases.value[selectedKbIndex.value]
+    const savedTime = kb?.config?.timestamp ? new Date(kb.config.timestamp).getTime() : 0
+    return {
+        path: processingStatusPath.value,
+        fileCount: Number(kb?.metadata?.fileCount ?? files.value.length) || 0,
+        blockCount: Number(kb?.metadata?.blockCount ?? blocks.value.length) || 0,
+        hasEmbeddings: kb?.metadata ? !!kb.metadata.hasEmbeddings : isEmbedded.value,
+        questionCount: Number(kb?.metadata?.questionCount ?? questionBank.value.length) || 0,
+        entityCount: Number(kb?.ontology?.entities ?? globalEntities.value.size) || 0,
+        communityCount: Number(kb?.ontology?.communityCount ?? communityResult.value?.count) || 0,
+        reportCount: Number(kb?.ontology?.communityReportCount ?? communityReports.value.length) || 0,
+        ...(savedTime ? { saveTime: savedTime } : {}),
+    }
 })
 
 // 知识库概况（底部状态栏左侧始终显示：文件/切片/增强/本体/社区，精简为图标+数量，完整说明放 title）
@@ -3101,6 +3170,8 @@ const embedBlocks = async function(onProgress?: (detail: string) => void) {
         kb_state.value = store.locales === 'zh' ? '没有切片数据，请先切片' : 'No slices, please slice first'
         return
     }
+    const trackStandalone = !prepState.active
+    const standalonePath = trackStandalone ? processingStatusPath.value : ''
 
     const toEmbed: { index: number; text: string }[] = []
     for (let i = 0; i < blocks.value.length; i++) {
@@ -3112,10 +3183,30 @@ const embedBlocks = async function(onProgress?: (detail: string) => void) {
 
     if (toEmbed.length === 0) {
         kb_state.value = store.locales === 'zh' ? '所有切片均已向量化' : 'All slices already embedded'
+        if (trackStandalone) {
+            reportStageActivity(
+                'embed', 'completed', 'done',
+                store.locales === 'zh' ? '向量化' : 'Embed',
+                store.locales === 'zh' ? '所有切片均已向量化' : 'All slices already embedded',
+                100,
+                undefined,
+                standalonePath,
+            )
+        }
         return
     }
 
     kb_state.value = store.locales === 'zh' ? `正在向量化 ${toEmbed.length} 个切片...` : `Embedding ${toEmbed.length} slices...`
+    if (trackStandalone) {
+        reportStageActivity(
+            'embed', 'running', 'running',
+            store.locales === 'zh' ? '向量化' : 'Embed',
+            store.locales === 'zh' ? `正在向量化 ${toEmbed.length} 个切片…` : `Embedding ${toEmbed.length} slices…`,
+            0,
+            undefined,
+            standalonePath,
+        )
+    }
     const BATCH = 10
     for (let start = 0; start < toEmbed.length; start += BATCH) {
         const batch = toEmbed.slice(start, start + BATCH)
@@ -3131,14 +3222,44 @@ const embedBlocks = async function(onProgress?: (detail: string) => void) {
             const embedMsg = store.locales === 'zh' ? `已向量化 ${done}/${toEmbed.length} 个切片` : `Embedded ${done}/${toEmbed.length} slices`
             kb_state.value = embedMsg
             onProgress?.(embedMsg)
+            if (trackStandalone) {
+                reportStageActivity(
+                    'embed', 'running', 'running',
+                    store.locales === 'zh' ? '向量化' : 'Embed',
+                    embedMsg,
+                    Math.round((done / toEmbed.length) * 100),
+                    undefined,
+                    standalonePath,
+                )
+            }
             scheduleRefreshAtlas(120)
         } catch (embedError) {
             console.error("向量化处理失败:", embedError);
             kb_state.value = `向量化失败: ${embedError}`
+            if (trackStandalone) {
+                reportStageActivity(
+                    'embed', 'failed', 'failed',
+                    store.locales === 'zh' ? '向量化' : 'Embed',
+                    store.locales === 'zh' ? '向量化处理失败，请检查嵌入模型' : 'Embedding failed; check the embedding model',
+                    undefined,
+                    String((embedError as any)?.message || embedError),
+                    standalonePath,
+                )
+            }
             return
         }
     }
     kb_state.value = store.locales === 'zh' ? `向量化完成：共 ${toEmbed.length} 个切片` : `Embedding done: ${toEmbed.length} slices`
+    if (trackStandalone) {
+        reportStageActivity(
+            'embed', 'completed', 'done',
+            store.locales === 'zh' ? '向量化' : 'Embed',
+            store.locales === 'zh' ? `向量化完成：共 ${toEmbed.length} 个切片` : `Embedding done: ${toEmbed.length} slices`,
+            100,
+            undefined,
+            standalonePath,
+        )
+    }
 }
 
 // ==================== 自动准备知识库（提问前自动切片/向量化） ====================
@@ -3165,6 +3286,339 @@ const prepPushStep = (step: string): number => {
     prepState.steps.push({ step, status: 'running', detail: '' })
     return prepState.steps.length - 1
 }
+
+// ==================== 统一加工状态上报（供版本列表 / 问答界面跨页面显示） ====================
+function stageKeyOfStepLabel(label: string): KbStageKey | null {
+    const s = String(label || '')
+    if (/报告|report/i.test(s)) return 'reports'
+    if (/社区|communit/i.test(s)) return 'communities'
+    if (/本体|ontolog/i.test(s)) return 'ontology'
+    if (/独立性|审核|independen|review/i.test(s)) return 'review'
+    if (/问题|提取|question|extract/i.test(s)) return 'questions'
+    if (/向量|embed/i.test(s)) return 'embed'
+    if (/切片|slice|读取文件|检测变更|变更/i.test(s)) return 'slice'
+    if (/转化|转换|convert|规范化|normalize/i.test(s)) return 'convert'
+    return null
+}
+
+function stageRank(state: KbStageState): number {
+    if (state === 'failed') return 4
+    if (state === 'running') return 3
+    if (state === 'done') return 2
+    if (state === 'skipped' || state === 'unknown') return 1
+    return 0
+}
+
+let prepWasActive = false
+let prepJobPath = ''
+
+function reportPrepStateProcessing() {
+    if (!prepState.active) {
+        if (!prepWasActive) return
+        prepWasActive = false
+        if (!prepState.steps.length) return
+    } else {
+        if (!prepWasActive) prepJobPath = processingStatusPath.value
+        prepWasActive = true
+    }
+    const path = prepJobPath || processingStatusPath.value
+    if (!path) return
+    const steps = prepState.steps
+    const stages = deriveSavedKbStages(currentProcessingSummary.value)
+    for (const step of steps) {
+        const key = stageKeyOfStepLabel(step.step)
+        if (!key) continue
+        const target = stages.find((stage) => stage.key === key)
+        if (!target) continue
+        const state: KbStageState = step.status === 'error'
+            ? 'failed'
+            : step.status === 'running'
+                ? 'running'
+                : step.status === 'done' ? 'done' : 'pending'
+        if (stageRank(state) >= stageRank(target.state)) {
+            target.state = state
+            if (step.detail) target.detail = step.detail
+        }
+    }
+    const runningStep = [...steps].reverse().find((step) => step.status === 'running')
+    const errorStep = [...steps].reverse().find((step) => step.status === 'error')
+    const lastStep = steps[steps.length - 1]
+    const current = runningStep || errorStep || lastStep
+    const done = steps.filter((step) => step.status === 'done').length
+    const state: KbJobState = prepState.active || runningStep
+        ? 'running'
+        : errorStep
+            ? 'failed'
+            : steps.some((step) => step.status === 'done') ? 'completed' : 'cancelled'
+    reportKbProcessingStatus(path, {
+        state,
+        stages,
+        ...(current && stageKeyOfStepLabel(current.step) ? { currentStage: stageKeyOfStepLabel(current.step)! } : {}),
+        ...(current ? { currentLabel: current.step, detail: current.detail || current.step } : {}),
+        progress: state === 'completed' ? 100 : (steps.length ? Math.round((done / steps.length) * 100) : undefined),
+        ...(state === 'failed' ? { error: errorStep?.detail || errorStep?.step || 'FAILED' } : {}),
+    })
+}
+
+watch(
+    () => `${prepState.active}|${prepState.steps.map((step) => `${step.step}:${step.status}:${step.detail}`).join('\u0001')}`,
+    reportPrepStateProcessing,
+)
+
+function reportStageActivity(
+    stageKey: KbStageKey,
+    state: KbJobState,
+    stageState: KbStageState,
+    label: string,
+    detail: string,
+    progress?: number,
+    error?: string,
+    pathOverride?: string,
+) {
+    const path = pathOverride || processingStatusPath.value
+    if (!path) return
+    const stages = deriveSavedKbStages(currentProcessingSummary.value)
+    const target = stages.find((stage) => stage.key === stageKey)
+    if (target) {
+        target.state = stageState
+        if (detail) target.detail = detail
+    }
+    reportKbProcessingStatus(path, {
+        state,
+        stages,
+        currentStage: stageKey,
+        currentLabel: label,
+        detail,
+        ...(progress !== undefined ? { progress } : {}),
+        ...(error ? { error } : {}),
+    })
+}
+
+let extractWasActive = false
+let extractJobPath = ''
+watch(
+    () => `${extractProgress.value.isRunning}|${extractProgress.value.isPaused}|${extractProgress.value.currentIndex}|${extractProgress.value.totalCount}`,
+    () => {
+        const progress = extractProgress.value
+        const active = progress.isRunning || progress.isPaused
+        if (prepState.active) {
+            extractWasActive = active
+            return
+        }
+        if (active) {
+            if (!extractWasActive) extractJobPath = processingStatusPath.value
+            extractWasActive = true
+            reportStageActivity(
+                'questions',
+                progress.isPaused ? 'paused' : 'running',
+                'running',
+                store.locales === 'zh' ? '提取问题' : 'Extract questions',
+                extractProgressText.value,
+                extractProgressPercent.value,
+                undefined,
+                extractJobPath,
+            )
+            return
+        }
+        if (!extractWasActive) return
+        extractWasActive = false
+        const finished = progress.totalCount > 0 && progress.currentIndex >= progress.totalCount
+        reportStageActivity(
+            'questions',
+            finished ? 'completed' : 'cancelled',
+            finished ? 'done' : 'pending',
+            store.locales === 'zh' ? '提取问题' : 'Extract questions',
+            finished ? (store.locales === 'zh' ? '问题提取完成' : 'Question extraction done') : extractProgressText.value,
+            finished ? 100 : extractProgressPercent.value,
+            undefined,
+            extractJobPath,
+        )
+    },
+)
+
+let buildWasActive = false
+let buildJobPath = ''
+watch(
+    () => `${buildProgress.value.isRunning}|${buildProgress.value.isPaused}|${buildProgress.value.currentBatchIndex}|${buildProgress.value.totalBatches}`,
+    () => {
+        const progress = buildProgress.value
+        const active = progress.isRunning || progress.isPaused
+        if (prepState.active) {
+            buildWasActive = active
+            return
+        }
+        if (active) {
+            if (!buildWasActive) buildJobPath = processingStatusPath.value
+            buildWasActive = true
+            reportStageActivity(
+                'ontology',
+                progress.isPaused ? 'paused' : 'running',
+                'running',
+                store.locales === 'zh' ? '构建本体' : 'Build ontology',
+                buildProgressText.value,
+                buildProgressPercent.value,
+                undefined,
+                buildJobPath,
+            )
+            return
+        }
+        if (!buildWasActive) return
+        buildWasActive = false
+        const finished = progress.totalBatches > 0 && progress.currentBatchIndex >= progress.totalBatches
+        reportStageActivity(
+            'ontology',
+            finished ? 'completed' : 'cancelled',
+            finished ? 'done' : 'pending',
+            store.locales === 'zh' ? '构建本体' : 'Build ontology',
+            finished ? (store.locales === 'zh' ? '本体构建完成' : 'Ontology build done') : buildProgressText.value,
+            finished ? 100 : buildProgressPercent.value,
+            undefined,
+            buildJobPath,
+        )
+    },
+)
+
+let reportWasActive = false
+let reportJobPath = ''
+watch(
+    () => `${reportProgress.value.isRunning}|${reportProgress.value.isPaused}|${reportProgress.value.doneCommunities}|${reportProgress.value.totalCommunities}`,
+    () => {
+        const progress = reportProgress.value
+        const active = progress.isRunning || progress.isPaused
+        if (prepState.active) {
+            reportWasActive = active
+            return
+        }
+        if (active) {
+            if (!reportWasActive) reportJobPath = processingStatusPath.value
+            reportWasActive = true
+            reportStageActivity(
+                'reports',
+                progress.isPaused ? 'paused' : 'running',
+                'running',
+                store.locales === 'zh' ? '生成报告' : 'Generate reports',
+                reportProgressText.value,
+                reportProgressPercent.value,
+                undefined,
+                reportJobPath,
+            )
+            return
+        }
+        if (!reportWasActive) return
+        reportWasActive = false
+        const finished = progress.totalCommunities > 0 && progress.doneCommunities >= progress.totalCommunities
+        reportStageActivity(
+            'reports',
+            finished ? 'completed' : 'cancelled',
+            finished ? 'done' : 'pending',
+            store.locales === 'zh' ? '生成报告' : 'Generate reports',
+            finished ? (store.locales === 'zh' ? '社区报告完成' : 'Community reports done') : reportProgressText.value,
+            finished ? 100 : reportProgressPercent.value,
+            undefined,
+            reportJobPath,
+        )
+    },
+)
+
+interface QaProcessingNotice {
+    tone: 'warn' | 'error' | 'busy'
+    icon: string
+    text: string
+    detail: string
+    view: 'file' | 'slice' | 'question' | 'ontology' | ''
+    action: string
+}
+
+const processingNoticeNow = ref(Date.now())
+let processingNoticeClock: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+    processingNoticeClock = setInterval(() => { processingNoticeNow.value = Date.now() }, 30_000)
+})
+onBeforeUnmount(() => {
+    if (processingNoticeClock) clearInterval(processingNoticeClock)
+})
+
+const currentKbHealth = computed<KbHealth>(() => deriveKbHealth(
+    currentProcessingSummary.value,
+    getKbProcessingStatus(processingStatusPath.value),
+    processingNoticeNow.value,
+))
+
+function processingStageLabel(key?: KbStageKey): string {
+    const def = KB_STAGE_DEFS.find((stage) => stage.key === key)
+    return def ? (zh.value ? def.zh : def.en) : ''
+}
+
+function processingViewOf(kind: KbHealthKind, stage?: KbStageKey): QaProcessingNotice['view'] {
+    if (kind === 'needs-slicing') return 'file'
+    if (kind === 'needs-embedding') return 'slice'
+    if (stage === 'convert') return 'file'
+    if (stage === 'slice' || stage === 'embed') return 'slice'
+    if (stage === 'questions' || stage === 'review') return 'question'
+    if (stage === 'ontology' || stage === 'communities' || stage === 'reports') return 'ontology'
+    return ''
+}
+
+const qaProcessingNotice = computed<QaProcessingNotice | null>(() => {
+    const health = currentKbHealth.value
+    if (health.kind === 'ready') return null
+    const live = getKbProcessingStatus(processingStatusPath.value)
+    const stageLabel = processingStageLabel(live?.currentStage || health.currentStage)
+    const detail = live?.error === 'INTERRUPTED'
+        ? (zh.value ? '上次加工因页面刷新或应用重启而中断' : 'The last run was interrupted by a page refresh or restart')
+        : (live?.error && live.error !== 'FAILED' ? live.error : (live?.detail || ''))
+    const progress = health.progress !== undefined ? ` ${health.progress}%` : ''
+    let tone: QaProcessingNotice['tone'] = 'warn'
+    let icon = 'fa-info-circle'
+    let text = ''
+    if (health.kind === 'needs-slicing') {
+        text = zh.value
+            ? `尚未切片${currentProcessingSummary.value.fileCount ? ` · ${currentProcessingSummary.value.fileCount} 个文件` : ''}`
+            : `Not sliced yet${currentProcessingSummary.value.fileCount ? ` · ${currentProcessingSummary.value.fileCount} file(s)` : ''}`
+        icon = 'fa-scissors'
+    } else if (health.kind === 'needs-embedding') {
+        text = zh.value
+            ? `待向量化 · ${health.pendingSlices} 个切片`
+            : `${health.pendingSlices} slice(s) need embedding`
+        icon = 'fa-cube'
+    } else {
+        if (health.kind === 'queued') {
+            text = zh.value ? '排队中' : 'Queued'
+            icon = 'fa-clock-o'
+            tone = 'busy'
+        } else if (health.kind === 'processing') {
+            text = `${zh.value ? '加工中' : 'Processing'}${stageLabel ? ` · ${stageLabel}` : ''}${progress}`
+            icon = 'fa-spinner fa-spin'
+            tone = 'busy'
+        } else if (health.kind === 'finalizing') {
+            text = zh.value ? '收尾中' : 'Finalizing'
+            icon = 'fa-spinner fa-spin'
+            tone = 'busy'
+        } else if (health.kind === 'paused') {
+            text = `${zh.value ? '已暂停' : 'Paused'}${stageLabel ? ` · ${stageLabel}` : ''}`
+            icon = 'fa-pause-circle'
+        } else if (health.kind === 'failed') {
+            text = `${zh.value ? '加工失败' : 'Processing failed'}${stageLabel ? ` · ${stageLabel}` : ''}`
+            icon = 'fa-exclamation-circle'
+            tone = 'error'
+        } else if (health.kind === 'stalled') {
+            text = `${zh.value ? '疑似卡住' : 'May be stuck'}${stageLabel ? ` · ${stageLabel}` : ''}`
+            icon = 'fa-exclamation-triangle'
+            tone = 'error'
+        } else {
+            text = `${zh.value ? '已停止' : 'Stopped'}${stageLabel ? ` · ${stageLabel}` : ''}`
+            icon = 'fa-stop-circle'
+        }
+    }
+    return {
+        tone,
+        icon,
+        text,
+        detail,
+        view: processingViewOf(health.kind, live?.currentStage || health.currentStage),
+        action: health.tone === 'error' ? (zh.value ? '查看' : 'View') : (zh.value ? '去处理' : 'Open'),
+    }
+})
 
 // 长任务保活（安卓前台服务 + 进度通知）：知识库动辄几分钟，退到后台不能被杀。
 // 只要还有执行中的步骤就保持通知，全部结束（或出错 / 停止）后收起。其它平台为空操作。
@@ -9514,6 +9968,14 @@ onBeforeUnmount(() => {
 
                 <!-- 输入区：复刻主页输入卡片（textarea + 左下角知识/策略 chips + 右下发送） -->
                 <div class="qa-composer-wrap">
+                    <div v-if="qaProcessingNotice" class="qa-processing-notice" :class="qaProcessingNotice.tone">
+                        <i class="fa" :class="qaProcessingNotice.icon"></i>
+                        <div class="qa-processing-notice-main">
+                            <span class="qa-processing-notice-title">{{ qaProcessingNotice.text }}</span>
+                            <span v-if="qaProcessingNotice.detail" class="qa-processing-notice-detail" :title="qaProcessingNotice.detail">{{ qaProcessingNotice.detail }}</span>
+                        </div>
+                        <button v-if="qaProcessingNotice.view" class="qa-processing-notice-btn" @click="viewMode = qaProcessingNotice.view">{{ qaProcessingNotice.action }}</button>
+                    </div>
                     <div class="qa-composer">
                         <textarea
                             v-model="prompt"
@@ -10537,6 +10999,42 @@ onBeforeUnmount(() => {
         padding: 8px 10px 10px;
         background: var(--backgroundColor);
     }
+    .qa-processing-notice {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 6px;
+        padding: 5px 7px;
+        border: 1px solid var(--borderColor);
+        border-radius: 6px;
+        font-size: 10.5px;
+        line-height: 1.35;
+        color: var(--fontColor);
+        background: var(--menuColor);
+    }
+    .qa-processing-notice.warn { color: #b57a00; border-color: color-mix(in srgb, #E6A23C 45%, var(--borderColor)); background: color-mix(in srgb, #E6A23C 9%, var(--menuColor)); }
+    .qa-processing-notice.error { color: #d14343; border-color: color-mix(in srgb, #d14343 42%, var(--borderColor)); background: color-mix(in srgb, #d14343 8%, var(--menuColor)); }
+    .qa-processing-notice.busy { color: var(--fontActiveColor); border-color: color-mix(in srgb, var(--fontActiveColor) 36%, var(--borderColor)); background: var(--menuActiveColor); }
+    .qa-processing-notice > i { flex: 0 0 auto; font-size: 11px; }
+    .qa-processing-notice-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .qa-processing-notice-title,
+    .qa-processing-notice-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .qa-processing-notice-title { font-weight: 600; }
+    .qa-processing-notice-detail { font-size: 9.5px; opacity: .8; }
+    .qa-processing-notice-btn {
+        flex: 0 0 auto;
+        height: 22px;
+        padding: 0 7px;
+        border: 1px solid currentColor;
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-size: 10px;
+        white-space: nowrap;
+        cursor: pointer;
+    }
+    .qa-processing-notice-btn:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
     .qa-composer {
         box-sizing: border-box;
         width: 100%;
