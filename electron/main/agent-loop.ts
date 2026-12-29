@@ -3022,6 +3022,7 @@ class AgentImpl implements AgentControl {
       vision: this.imagesSuppressed ? false : (this.modelVision() !== false),
       // 当前 turn 序号：read_file 用它做"同轮重复读取"的短路（跨轮不复用，避免上下文已压缩）
       turn: this.turnCount,
+      step: this.stepInTurn,
       // 本会话生效窗口：读取类工具据此定单次返回量（避免读了又被裁掉，见 tools.ts defaultReadWindowChars）
       windowTokens: this.effectiveWindowTokens > 0 ? this.effectiveWindowTokens : Number(this.options.contextLimit) || undefined,
         // 当前 agent 的工具白名单（供 run_subagent 等工具继承父级配置）

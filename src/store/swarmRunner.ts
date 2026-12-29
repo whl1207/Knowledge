@@ -53,7 +53,7 @@ import type { SwarmRoom } from '@/types/swarmRoom'
 // 消息写入对话（与普通/智能体模式同一套消息与渲染）
 import { pushMemberMessage, pushUserTaskMessage, pushSystemMessage, pushSwarmMessage, finishMemberMessage, swarmRunChat } from '@/composables/swarm/useSwarmChat'
 // 会话视图 → 消息投影（与 useAgentRun 共用同一实现，工具调用/思考样式天然一致）
-import { projectStepsToUnits, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanReview } from '@/lib/agent/projection'
+import { projectStepsToUnits, projectVisualizations, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanReview } from '@/lib/agent/projection'
 import type { ChatMessage } from '@/types/chat'
 import { resolveSwarmStrategy, type SwarmRuntimeContext, type AgentRunOpts } from '@/lib/agent/swarmStrategies'
 import { getPlatform } from '@/platform'
@@ -291,6 +291,7 @@ function waitForBridgeCompletion(
       // 工具调用 / 思考 / 正文 → 消息的 executionUnits（与智能体模式同一实现）
       if (alive() && msg && Array.isArray(v.steps) && v.steps.length > 0) {
         const { lastTool } = projectStepsToUnits(msg, v)
+        projectVisualizations(msg, v)
         if (lastTool && chat) {
           chat.agentLastTool = {
             name: lastTool.description,

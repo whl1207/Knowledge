@@ -391,6 +391,16 @@ function pretty(v: any): string {
 
 function payloadOf(ev: SessionEvent): Record<string, unknown> {
   const { seq, ts, sessionId: _sid, type: _t, ...payload } = ev as any
+  // 可视化分块可能是 KB 级 HTML：日志检视器只展示元数据，避免把整段源码塞进 <pre>。
+  if ((ev as any)?.type === 'visualization/write' && typeof payload.chunk === 'string') {
+    const { chunk, ...rest } = payload
+    return {
+      ...rest,
+      chunk: chunk
+        ? `[HTML chunk omitted in viewer · ${chunk.length} chars]`
+        : '',
+    }
+  }
   return payload
 }
 

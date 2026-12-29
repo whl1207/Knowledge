@@ -332,6 +332,14 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
     if (!requestId) throw new IPCError('INVALID_ARGUMENT', '缺少 requestId')
     return aiService.deriveMessages(requestId)
   })
+  registerIpc('sessionLog:readVisualization', async (payload) => {
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : ''
+    const id = typeof payload?.id === 'string' ? payload.id.trim() : ''
+    if (!chatId || !id) throw new IPCError('INVALID_ARGUMENT', '缺少 chatId / id')
+    const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : undefined
+    const file = chatStore.chatSessionPath(chatId)
+    return await sessionLog.readVisualization(file, id, sessionId || undefined)
+  })
   registerIpc('sessionLog:integrity', (payload) => {
     const requestId = payload?.requestId
     if (!requestId) throw new IPCError('INVALID_ARGUMENT', '缺少 requestId')

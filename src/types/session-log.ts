@@ -13,6 +13,7 @@
  */
 
 import type { AgentGoal, RunReport, TodoItem } from '@/types/agent'
+import type { VisualizationWritePayload } from '@/shared/visualization'
 
 // ---------------------------------------------------------------------------
 // 事件目录
@@ -34,6 +35,7 @@ export type SessionEventType =
   | 'tool/result' // 工具执行结果（模型可见）
   | 'tools/change' // 本 turn 模型可见工具集变化（能力包 / 插件 / PTC 生效结果）
   | 'deliverables/presented' // present 声明的交付文件（本轮结束后展示卡片）
+  | 'visualization/write' // 聊天内 HTML 可视化：整份 HTML 按 revision/分块追加写入日志
   | 'assistant/search-status' // 服务端联网搜索状态（deepseek-responses web_search_call，仅 UI 保真）
   | 'context/compaction' // 上下文压缩（旧轮次摘要；deriveMessages 据此替换被覆盖区间）
   | 'agent/status' // agent 生命周期状态（idle/running/stopping/disposed）
@@ -173,6 +175,15 @@ export interface SessionEventMap {
     /** 交付文件（只记录路径与说明，不复制内容） */
     files: Array<{ path: string; description?: string }>
   }
+  /**
+   * 聊天内 HTML 可视化（日志存储，替代 Codex 的独立 HTML 文件）。
+   *
+   * 同一 (sessionId, id)：
+   * - revision 递增 = 整份替换；
+   * - 同 revision 多次 = 追加 chunk（前端按 seq 顺序拼接）；
+   * - done=false 表示模型还在分段生成，done=true 才进入 iframe 渲染。
+   */
+  'visualization/write': VisualizationWritePayload
   'assistant/search-status': {
     status: string
     query?: string

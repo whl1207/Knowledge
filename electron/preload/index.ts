@@ -1,6 +1,7 @@
 import { ipcRenderer, contextBridge, webUtils } from 'electron'
 import type { AgentEvent, AgentOptions, AgentSummary, AgentControl } from '@/types/agent'
 import type { SessionEvent, DerivedMessage, SessionLogIntegrity } from '@/types/session-log'
+import type { VisualizationRecord } from '@/shared/visualization'
 import type { ToolRegistrySnapshot, ToolResult, ToolExecutionContext } from '@/types/tool'
 import type { WebSearchConfig, WebSearchTestResult } from '@/shared/webSearch'
 import type { WebFetchConfig, WebFetchTestResult } from '@/shared/webFetch'
@@ -177,6 +178,10 @@ const dsh = {
     },
     derive(requestId: string): Promise<DerivedMessage[]> {
       return invokeIpc('sessionLog:derive', { requestId })
+    },
+    /** 从聊天日志读出一张可视化的 HTML 正文（只在卡片进入可视区时调用） */
+    readVisualization(chatId: string, id: string, sessionId?: string): Promise<VisualizationRecord | null> {
+      return invokeIpc('sessionLog:readVisualization', { chatId, id, ...(sessionId ? { sessionId } : {}) })
     },
     integrity(requestId: string): Promise<SessionLogIntegrity> {
       return invokeIpc('sessionLog:integrity', { requestId })

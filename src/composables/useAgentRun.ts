@@ -17,6 +17,7 @@ import { usestore } from '@/store'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { agentBridge } from '@/platform/agentBridge'
 import { isHostGuestRuntime } from '@/platform'
+import { aikmIpcAvailable } from '@/lib/aikmIpc'
 import { chatsRef } from '@/store/chats'
 // 运行中「引导」：集群成员（发言中的 agent 会话）也接受 steer，其会话 id 记在 swarmState
 import { agentRunStates, running as swarmRunning, swarmRunChatId } from '@/store/swarmState'
@@ -27,7 +28,7 @@ import { requestUserAnswers, questionsOf, dismissAsk } from '@/store/askUser'
 // exit_plan_mode 计划评审：弹窗排队在 store/planReview（渲染由全局 PlanReviewHost 承担）
 import { dismissPlanReview } from '@/store/planReview'
 // 会话视图 → 消息投影（与集群模式共用同一实现，保证工具调用/思考/来源样式一致）
-import { projectStepsToUnits, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview } from '@/lib/agent/projection'
+import { projectStepsToUnits, projectVisualizations, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview } from '@/lib/agent/projection'
 import { estimateAgentSeedTokens, resolveLimitFor, getTokenScale, rememberTokenScale, tokenScaleKey } from '@/lib/contextUsage'
 import {
   buildSkillAgentOptions,
@@ -131,6 +132,24 @@ export function useAgentRun(deps: AgentRunDeps) {
       return def
     }
     return resolveChatPermission(cfg, store.pythonSandbox)
+  }
+
+  /**
+   * 日志可视化只在“桌面宿主主进程 agent”里可用：网页 / 安卓的 rendererAgent
+   * 没有会话日志读取接口，LAN 访客端也拿不到宿主日志。把这些环境的 visualize
+   * 从可见工具集里移除，避免模型看到提示词却调用必然失败的工具。
+   */
+  const toolsForThisRuntime = (list: readonly string[]): string[] => {
+    const hostLog = aikmIpcAvailable() && !isHostGuestRuntime()
+    return hostLog ? list.slice() : list.filter((name) => name !== 'visualize')
+  }
+  /** 技能模式 tools 参数：未配置时保留 undefined（使用默认集），不支持的平台回退为过滤后的默认集。 */
+  const skillToolsForThisRuntime = (): string[] | undefined => {
+    if (store.agentTools === null) {
+      if (aikmIpcAvailable() && !isHostGuestRuntime()) return undefined
+      return toolsForThisRuntime([...SKILL_AGENT_DEFAULT_TOOLS])
+    }
+    return toolsForThisRuntime(store.agentTools)
   }
 
   /** 从 store + 聊天配置组装 agent 循环需要的 provider 配置 */
@@ -294,6 +313,8 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
       // 思考/工具调用 → executionUnits 时间线 + 输入区快照
       projectSteps(v)
+      // visualize 工具结果 → 消息内联卡片元数据（HTML 在日志里，按需读取）
+      projectVisualizations(assistantMsg, v)
       // present 交付物 → 本轮尾部的交付卡片（失败 / 被阻止的调用不会进来）
       projectDeliverables(v)
       // 上下文压缩完成提示（时间线里的卡片由投影生成，这里再给一次可见提示，与普通聊天同口径）
@@ -1174,7 +1195,7 @@ export function useAgentRun(deps: AgentRunDeps) {
           config,
           llmConfig,
           userInput,
-          tools: store.agentTools === null ? undefined : store.agentTools,
+          tools: skillToolsForThisRuntime(),
           seedHistory: buildSeedHistory(chat),
           ...planTodoSeed(chat),
           sandboxMode: ensureChatPermission(chat).sandboxMode,
@@ -1191,7 +1212,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       // 自主规划：与其它入口共用同一套 system prompt 组装（技能库清单 + MCP 工具清单 + 工作区）
       // 工具集：优先「设置 → 工具管理」的全局白名单（store.agentTools），未配置时用默认全集
       const installedSkills = await ensureAgentSkills(store)
-      const toolsForMcp = store.agentTools === null ? [...SKILL_AGENT_DEFAULT_TOOLS] : [...store.agentTools]
+      const toolsForMcp = toolsForThisRuntime(store.agentTools === null ? [...SKILL_AGENT_DEFAULT_TOOLS] : [...store.agentTools])
       // 已启用 mcp_call 且有 MCP 服务时，注入服务/工具说明（含 serverId，模型据此调用 mcp_call）
       const mcpCtx = (toolsForMcp.includes('mcp_call') && activeMcpServers.length > 0)
         ? await buildMcpServersContext(activeMcpServers, store.locales)
@@ -1257,7 +1278,7 @@ export function useAgentRun(deps: AgentRunDeps) {
         config,
         llmConfig,
         userInput,
-        tools: store.agentTools === null ? undefined : store.agentTools,
+        tools: skillToolsForThisRuntime(),
         sandboxMode: ensureChatPermission(chat).sandboxMode,
         approvalPolicy: ensureChatPermission(chat).approvalPolicy,
         // 循环轮数：技能模式同样只用唯一数据源（不再落回写死的 20）
@@ -1354,7 +1375,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     // system prompt 组装：统一交给 @/lib/agent/promptContext（与批量/集群/工作流节点同一实现）
     // 覆盖：自定义提示 + 工具说明 / 通用自主规划 / 指令段模式（{{cwd}} 等）/ 知识库能力 / 所选技能 / 工作区
     const toolGateEnv = buildPresetToolGateEnv(preset.capabilities || {}, preset, chat)
-    const baseTools = buildPresetTools(preset.capabilities || {}, toolGateEnv)
+    const baseTools = toolsForThisRuntime(buildPresetTools(preset.capabilities || {}, toolGateEnv))
     const mcpIds: string[] = preset.capabilities?.mcpServerIds || (preset.capabilities?.mcpServerId ? [preset.capabilities.mcpServerId] : [])
     // 预设启用的 MCP 服务及其真实工具清单（含 serverId，模型据此调用 mcp_call）
     const mcpCtx = (preset.capabilities?.mcpAccess && mcpIds.length > 0)

@@ -21,6 +21,7 @@
 import { app } from 'electron'
 import { join } from 'node:path'
 import * as fs from 'node:fs'
+import { createInterface } from 'node:readline'
 import {
   type SessionEvent,
   type SessionEventType,
@@ -31,6 +32,13 @@ import {
 } from '@/types/session-log'
 import { foldPlanTodoEvents, type PlanTodoState } from '@/shared/agentPlanState'
 import { modelTextOf } from '@/shared/toolResultBudget'
+import {
+  attachVisualizationsToChat,
+  foldVisualizations,
+  isVisualizationEvent,
+  normalizeVisualizationId,
+  type VisualizationRecord,
+} from '@/shared/visualization'
 
 // ---------------------------------------------------------------------------
 // 工具函数
@@ -92,6 +100,11 @@ class SessionLogStore {
   private sessionFiles = new Map<string, string>()
   /** 同一物理文件内的全局 seq（聊天事件 + 智能体事件共用一个计数器） */
   private nextFileSeq = new Map<string, number>()
+  /**
+   * 可视化正文缓存：按物理日志文件保存折叠好的 artifact。
+   * 事件日志本身仍是唯一事实源；这里只避免每次滚动到卡片都重扫整份聊天日志。
+   */
+  private visualizationCache = new Map<string, Map<string, VisualizationRecord>>()
 
   private dir(): string {
     return join(app.getPath('userData'), 'session-logs')
@@ -110,6 +123,97 @@ class SessionLogStore {
 
   unbindSessionFile(sessionId: string): void {
     this.sessionFiles.delete(sessionId)
+  }
+
+  private visualizationKey(sessionId: string, id: string): string {
+    return `${sessionId}\u0000${id}`
+  }
+
+  /** 新事件写入后旧缓存立即失效；正文仍以文件重读结果为准。 */
+  private invalidateVisualizationCache(file: string): void {
+    this.visualizationCache.delete(file)
+  }
+
+  private rememberVisualizationRecords(file: string, records: VisualizationRecord[]): void {
+    if (!records.length) return
+    const map = new Map<string, VisualizationRecord>()
+    for (const record of records) map.set(this.visualizationKey(record.sessionId, record.id), record)
+    this.visualizationCache.delete(file)
+    this.visualizationCache.set(file, map)
+    // 只保留最近几个聊天文件，避免 1 MiB 级 HTML 在长进程里无限堆积
+    while (this.visualizationCache.size > 6) {
+      const oldest = this.visualizationCache.keys().next().value
+      if (!oldest || oldest === file) break
+      this.visualizationCache.delete(oldest)
+    }
+  }
+
+  /**
+   * 从聊天日志读取一张可视化的完整正文（只在卡片进入可视区时调用）。
+   *
+   * 首次读取会扫描物理文件一次并缓存所有 visualization/write 事件折叠结果；
+   * 之后同一聊天的其它卡片 / 重挂载直接命中缓存。日志很大时也只解析
+   * 含目标事件类型的行，不把聊天正文 JSON 全部反序列化。
+   */
+  async readVisualization(
+    file: string,
+    id: string,
+    sessionId?: string,
+  ): Promise<VisualizationRecord | null> {
+    const safeId = normalizeVisualizationId(id)
+    if (!file || !safeId) return null
+    if (!fs.existsSync(file)) {
+      this.visualizationCache.delete(file)
+      return null
+    }
+    const cached = this.visualizationCache.get(file)
+    if (cached) {
+      if (sessionId !== undefined) {
+        const hit = cached.get(this.visualizationKey(String(sessionId || ''), safeId))
+        if (hit) return hit
+      } else {
+        let latest: VisualizationRecord | null = null
+        for (const rec of cached.values()) {
+          if (rec.id !== safeId) continue
+          if (!latest || rec.updatedSeq >= latest.updatedSeq) latest = rec
+        }
+        if (latest) return latest
+      }
+    }
+    const events: any[] = []
+    const rl = createInterface({
+      input: fs.createReadStream(file, { encoding: 'utf8' }),
+      crlfDelay: Infinity,
+    })
+    try {
+      for await (const line of rl) {
+        if (!line || !line.includes('"visualization/write"')) continue
+        try {
+          const event = JSON.parse(line)
+          if (isVisualizationEvent(event)) events.push(event)
+        } catch { /* 半写行跳过 */ }
+      }
+    } finally {
+      rl.close()
+    }
+    const records: VisualizationRecord[] = []
+    for (const folded of foldVisualizations(events, { includeHtml: true })) {
+      if (!folded.html) continue
+      const { html, ...meta } = folded
+      records.push({ ...meta, html })
+    }
+    if (records.length) this.rememberVisualizationRecords(file, records)
+    const map = this.visualizationCache.get(file)
+    if (!map) return null
+    if (sessionId !== undefined) {
+      return map.get(this.visualizationKey(String(sessionId || ''), safeId)) || null
+    }
+    let latest: VisualizationRecord | null = null
+    for (const rec of map.values()) {
+      if (rec.id !== safeId) continue
+      if (!latest || rec.updatedSeq >= latest.updatedSeq) latest = rec
+    }
+    return latest
   }
 
   /**
@@ -323,6 +427,7 @@ class SessionLogStore {
       ...payload,
     } as SessionEvent
     list.push(event)
+    if (type === 'visualization/write') this.invalidateVisualizationCache(file)
     try {
       this.enqueue(sessionId, JSON.stringify(event))
     } catch (e) {
@@ -460,6 +565,7 @@ class SessionLogStore {
     this.pending.delete(sessionId)
     this.needsLeadingNewline.delete(sessionId)
     const file = this.file(sessionId)
+    this.invalidateVisualizationCache(file)
     try {
       if (fs.existsSync(file)) fs.unlinkSync(file)
     } catch (e) {
@@ -474,6 +580,7 @@ class SessionLogStore {
     this.events.clear()
     this.pending.clear()
     this.needsLeadingNewline.clear()
+    this.visualizationCache.clear()
     const dir = this.dir()
     if (!fs.existsSync(dir)) return
     try {
@@ -507,6 +614,7 @@ class SessionLogStore {
           const st = fs.statSync(file)
           if (cutoffTs == null || st.mtimeMs < cutoffTs) {
             fs.unlinkSync(file)
+            this.invalidateVisualizationCache(file)
             const id = entry.slice(0, -'.jsonl'.length)
             this.nextSeq.delete(id)
             this.events.delete(id)
@@ -590,6 +698,7 @@ class SessionLogStore {
   projectChat(sessionId: string): any | null {
     let chat: any = null
     let messageSeqs: number[] = []
+    const visualizationEvents: any[] = []
     const file = this.file(sessionId)
     let text = ''
     try { text = fs.readFileSync(file, 'utf-8') } catch { return null }
@@ -600,6 +709,10 @@ class SessionLogStore {
       const type = String(ev?.type || '')
       const t = String(ev?.t || '')
       const seq = Number(ev?.seq) || 0
+      if (type === 'visualization/write') {
+        visualizationEvents.push(ev)
+        continue
+      }
       if (type === 'chat/start' || t === 'meta' || t === 'snapshot') {
         const next = type === 'chat/start' ? ev.chat : ev.chat
         chat = next && typeof next === 'object'
@@ -643,7 +756,15 @@ class SessionLogStore {
         chat = { ...chat, messages: list }
       }
     }
-    if (chat) chat.__messageSeqs = messageSeqs
+    if (chat) {
+      const before = Array.isArray(chat.messages) ? chat.messages.length : 0
+      const attached = attachVisualizationsToChat(chat, visualizationEvents)
+      chat = attached
+      if (Array.isArray(chat?.messages) && chat.messages.length > before) {
+        messageSeqs = messageSeqs.concat(new Array(chat.messages.length - before).fill(0))
+      }
+      chat.__messageSeqs = messageSeqs
+    }
     return chat
   }
 
@@ -686,6 +807,7 @@ class SessionLogStore {
       const text = firstLine ? `${firstLine}\n${tailText}` : tailText
       let chat: any = null
       let messageSeqs: number[] = []
+      const visualizationEvents: any[] = []
       let oldestSeq = 0
       for (const line of text.split('\n')) {
         if (!line.trim()) continue
@@ -694,6 +816,10 @@ class SessionLogStore {
         const type = String(ev?.type || '')
         const t = String(ev?.t || '')
         const seq = Number(ev?.seq) || 0
+        if (type === 'visualization/write') {
+          visualizationEvents.push(ev)
+          continue
+        }
         if ((type === 'chat/start' || t === 'meta' || t === 'snapshot')) {
           const next = ev.chat
           chat = next && typeof next === 'object'
@@ -740,6 +866,12 @@ class SessionLogStore {
       }
       // 非常规日志（首行不是 chat meta）无法从尾部窗口重建，退回完整投影。
       if (!chat) return this.projectChat(sessionId)
+      const beforeArtifacts = Array.isArray(chat.messages) ? chat.messages.length : 0
+      const attached = attachVisualizationsToChat(chat, visualizationEvents)
+      chat = attached
+      if (Array.isArray(chat?.messages) && chat.messages.length > beforeArtifacts) {
+        messageSeqs = messageSeqs.concat(new Array(chat.messages.length - beforeArtifacts).fill(0))
+      }
       chat.__messageSeqs = messageSeqs
       chat.__windowed = true
       chat.__hasMoreHistory = true

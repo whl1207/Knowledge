@@ -48,6 +48,8 @@ export interface AikmDshApi {
     search(keyword: string): Promise<Array<{ id: string; snippet: string }>>
     events(requestId: string, opts?: { limit?: number; beforeSeq?: number }): Promise<import('@/types/session-log').SessionEvent[]>
     derive(requestId: string): Promise<import('@/types/session-log').DerivedMessage[]>
+    /** 从某个聊天的会话日志读取 HTML 可视化正文（渲染层按需调用） */
+    readVisualization(chatId: string, id: string, sessionId?: string): Promise<import('@/shared/visualization').VisualizationRecord | null>
     integrity(requestId: string): Promise<import('@/types/session-log').SessionLogIntegrity>
     append(requestId: string, type: 'tool/result' | 'user/message', event: any): Promise<{ success: boolean }>
     clearAll(): Promise<{ success: boolean }>

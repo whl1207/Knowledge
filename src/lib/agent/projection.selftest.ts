@@ -8,7 +8,7 @@
  * 用法：`node scripts/run-selftests.mjs projection`
  */
 
-import { projectKbInfo, projectStepsToUnits, projectUsage } from './projection'
+import { projectKbInfo, projectStepsToUnits, projectUsage, projectVisualizations } from './projection'
 
 export interface ProjectionCase { name: string; ok: boolean; detail?: string }
 
@@ -165,6 +165,92 @@ export function runProjectionSelfTest(): ProjectionCase[] {
     add('多知识库块各自保留 kbPath，旧块无身份仍兼容', rb[1]?.kbPath === '/kb/b.kb' && rb[2]?.blockId === '' && rb[2]?.label === 'legacy', JSON.stringify(rb.slice(1)))
     projectKbInfo(msg, { steps: [{ toolCalls: [{ callId: 'kb1', name: 'kb_search', status: 'success', result: { value: { blocks: [{ blockId: 'dup', content: 'dup' }] } } }] }] }, processed)
     add('同一 callId 不重复追加召回块', msg.kbInfo.relevantBlocks.length === 3, `len=${msg.kbInfo.relevantBlocks.length}`)
+  }
+
+  // 9) visualize：日志元数据投影 + 工具入参脱敏（不把整份 HTML 塞进聊天消息）
+  {
+    const msg: any = { executionUnits: [] }
+    const view: any = {
+      id: 'agent-1',
+      turn: 1,
+      searchEvents: [],
+      steps: [{
+        turn: 1,
+        step: 1,
+        toolCalls: [{
+          callId: 'viz-call',
+          name: 'visualize',
+          status: 'success',
+          args: { title: '销售', html: '<div>'.repeat(1000), done: false },
+          result: {
+            visualization: {
+              id: 'viz-1',
+              sessionId: 'agent-1',
+              title: '销售',
+              mode: 'wide',
+              revision: 1,
+              done: true,
+              bytes: 1024,
+              startedSeq: 1,
+              updatedSeq: 2,
+              turn: 1,
+              step: 1,
+            },
+          },
+        }],
+      }],
+    }
+    projectStepsToUnits(msg, view)
+    projectVisualizations(msg, view)
+    const unit = msg.executionUnits[0]
+    add('visualize 工具入参在聊天投影中脱敏', unit?.args?.html === undefined && unit?.args?.htmlOmitted === true && unit.args.title === '销售')
+    add('visualize 成功结果投影成消息的内联卡片元数据', msg.visualizations?.[0]?.id === 'viz-1' && msg.visualizations[0].mode === 'wide')
+
+    const ptcMsg: any = { executionUnits: [] }
+    projectVisualizations(ptcMsg, {
+      id: 'agent-1',
+      steps: [{
+        toolCalls: [{
+          name: 'run_code',
+          status: 'success',
+          result: {},
+          preview: {
+            kind: 'ptc-run',
+            toolCalls: [{ name: 'visualize', ok: true, visualization: {
+              id: 'viz-ptc',
+              sessionId: 'agent-1',
+              title: 'PTC',
+              mode: 'default',
+              revision: 1,
+              done: true,
+              bytes: 50,
+              startedSeq: 5,
+              updatedSeq: 5,
+            } }],
+          },
+        }],
+      }],
+    })
+    add('PTC 内的 visualize 也能投影为卡片元数据', ptcMsg.visualizations?.[0]?.id === 'viz-ptc')
+
+    // 流式参数：每次增量都要更新摘要里的 HTML 字数（不能卡在第一次截断后的长度）
+    const liveMsg: any = { executionUnits: [] }
+    const liveView: any = {
+      turn: 1,
+      searchEvents: [],
+      steps: [{ turn: 1, step: 1, toolCalls: [{ callId: 'live-viz', name: 'visualize', status: 'running', args: '{"title":"直播","html":"<div>1' }] }],
+    }
+    projectStepsToUnits(liveMsg, liveView)
+    const liveUnit = liveMsg.executionUnits[0]
+    const before1 = liveUnit?.args?.htmlChars
+    liveView.steps[0].toolCalls[0].args = '{"title":"直播","html":"<div>1234567890'
+    projectStepsToUnits(liveMsg, liveView)
+    const liveUnit2 = liveMsg.executionUnits[0]
+    add('visualize 流式参数每次增量都推进 HTML 字数统计',
+      liveUnit?.args?.__streaming === true
+        && liveUnit2?.args?.__streaming === true
+        && liveUnit2.args.htmlChars > before1
+        && liveUnit2.args.title === '直播')
   }
 
   return cases

@@ -7,6 +7,19 @@
 
 ---
 
+## 2026-12-30
+
+### Added
+
+- **Inline HTML visualizations**: agents can write charts or dashboards directly into the current session log and place them inline in the reply with a marker, with chunked generation progress, sandboxed rendering, on-demand loading and theme adaptation, without using workspace files.
+- **Legacy dashboard migration**: inline HTML charts previously generated as workspace files are imported into the session log when an old chat is opened, while the original files are left in place.
+
+### Changed
+
+- **Export chat to workspace**: the menu now writes to the current chat's workspace (hidden when no workspace is selected), Markdown no longer includes export metadata, and interactive charts are saved as standalone HTML files linked at their positions in the reply.
+- **Message context menu**: work step display, while-running display and collapse timing now live under "Step Display"; branch from here, compact context and clear chat now live under "Chat Actions".
+- **Export message as Markdown**: the desktop app now uses a Save As dialog and reports the saved location, removes export metadata from the Markdown, and saves interactive charts as standalone HTML files linked at their positions in the reply.
+
 ## 2026-12-29
 
 ### Added

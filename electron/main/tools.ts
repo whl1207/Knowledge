@@ -14,6 +14,7 @@
 
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { app, BrowserWindow } from 'electron'
 // 主进程是 Node 环境：pdfjs 必须用 legacy 构建（现代构建会在导入时警告并要求换 legacy）
 import * as PDFJS from 'pdfjs-dist/legacy/build/pdf.mjs'
@@ -77,6 +78,17 @@ import { parseAskQuestions, askAnswersToModel, askAnswersText } from '@/shared/a
 import { planReviewMessage } from '@/shared/agentPlanReview'
 import type { TodoItem } from '@/types/agent'
 import { sessionLog } from './session-log'
+import {
+  VISUALIZATION_MAX_BYTES,
+  VISUALIZATION_MAX_TITLE_CHARS,
+  foldVisualizations,
+  normalizeVisualizationId,
+  normalizeVisualizationMode,
+  normalizeVisualizationTitle,
+  utf8ByteLength,
+  visualizationMarker,
+  findExternalVisualizationAssets,
+} from '@/shared/visualization'
 import { mcpService } from './mcp-service'
 import { browserAgentService } from './browser-agent'
 import { asUint8 } from './buffer-view'
@@ -4081,7 +4093,9 @@ function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
   for (const extra of ['send_agent_message', 'wait_agent', 'interrupt_agent']) {
     if (!tools.includes(extra)) tools.push(extra)
   }
-  return tools
+  // 可视化只在主对话里渲染（子代理的 chatId 不会绑定到聊天的 session.jsonl）。
+  // 不向子代理暴露，避免它调用后没有聊天卡片可显示。
+  return tools.filter((name) => name !== 'visualize')
 }
 
 /** 子代理默认系统提示（无 systemPrompt / member 时用） */
@@ -5262,6 +5276,115 @@ async function scheduleEditTool(input: any, ctx: ToolExecutionContext): Promise<
   return { ok: true, value: res.task ? decorateTask(res.task) : { id: input?.id } }
 }
 
+/**
+ * visualize：把 HTML 片段写进当前会话日志，而不是工作区文件。
+ *
+ * 与 Codex 的 visualize 插件相比：省掉独立 HTML 文件与最终消息 marker；
+ * 事件日志就是产物本身。分块调用时每块立即落盘并返回进度元数据，前端在所有
+ * 工具结果返回前就能显示“正在生成”的卡片。
+ */
+async function visualizeHtml(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  if (!ctx.chatId) {
+    return { ok: false, code: 'INVALID_CONTEXT', error: 'visualize 只能用于绑定 Home 聊天的会话；当前会话没有 chatId，图表无法出现在聊天中。' }
+  }
+  const rootId = String((ctx as any).subagentRootId || '')
+  if (rootId && rootId !== String(ctx.agentId || '')) {
+    return { ok: false, code: 'INVALID_CONTEXT', error: 'visualize 只能在主对话中使用；子代理请把数据或结果交给主代理生成图表。' }
+  }
+  const sessionId = String(ctx.sessionId || ctx.agentId || '').trim()
+  if (!sessionId) return { ok: false, code: 'INVALID_CONTEXT', error: 'visualize 只能在智能体会话内使用' }
+  const rawId = String(input?.id ?? '').trim()
+  const id = rawId ? normalizeVisualizationId(rawId) : `v${randomUUID().replace(/-/g, '').slice(0, 16)}`
+  if (!id) {
+    return { ok: false, code: 'INVALID_ARGS', error: 'id 只能包含字母、数字、下划线和连字符，且不超过 80 个字符' }
+  }
+  const append = input?.append === true
+  const existing = foldVisualizations(sessionLog.readAll(sessionId), { includeHtml: true }).find((item) => item.id === id)
+  if (append && !existing) {
+    return { ok: false, code: 'INVALID_ARGS', error: `找不到可视化 ${id}。首次创建时不要传 append=true，也不要手写 id；使用此前返回的 id。` }
+  }
+  const revision = append ? existing!.revision : (existing ? existing.revision + 1 : 1)
+  const title = normalizeVisualizationTitle(
+    input?.title,
+    append ? existing!.title : (existing?.title || '可视化'),
+  )
+  const mode = normalizeVisualizationMode(
+    input?.mode,
+    append ? existing!.mode : (existing?.mode || 'default'),
+  )
+  const chunk = typeof input?.html === 'string' ? input.html : ''
+  const done = input?.done !== false
+  if (!chunk && (!append || !done)) {
+    return { ok: false, code: 'INVALID_ARGS', error: 'html 不能为空（只有已完成分块时，才允许用 append=true + done=true 且空 html 关闭生成）' }
+  }
+  const chunkBytes = utf8ByteLength(chunk)
+  const totalBytes = (append ? Number(existing!.bytes) || 0 : 0) + chunkBytes
+  if (totalBytes > VISUALIZATION_MAX_BYTES) {
+    return {
+      ok: false,
+      code: 'TOO_LARGE',
+      error: `可视化超过 1 MiB 上限（当前约 ${(totalBytes / 1024).toFixed(1)} KB）。请拆分页面或改用更精简的图表。`,
+    }
+  }
+  if (done) {
+    // 会话里的 iframe 继承宿主 CSP：外部脚本/CDN 一定加载失败。写入前拦截，
+    // 让模型立刻改成自包含版本，而不是等用户看到一张空白图。
+    const fullHtml = append ? `${existing?.html || ''}${chunk}` : chunk
+    const externalAssets = findExternalVisualizationAssets(fullHtml)
+    if (externalAssets.length) {
+      const recovery = existing
+        ? '然后用同一个 id 且 append=false 提交完整的新版本'
+        : '然后重新调用 visualize（首次创建不要传 id）'
+      return {
+        ok: false,
+        code: 'EXTERNAL_ASSETS',
+        error: `HTML 引用了外部资源（${externalAssets[0]}）。聊天沙箱不会加载外部脚本/CDN/网络资源；请把库代码、样式和数据全部内联（或改用内联 SVG / Canvas），${recovery}。`,
+      }
+    }
+  }
+  const turn = Number((ctx as any).turn) || undefined
+  const step = Number((ctx as any).step) || undefined
+  const event = sessionLog.append(sessionId, 'visualization/write', {
+    id,
+    title: title.slice(0, VISUALIZATION_MAX_TITLE_CHARS),
+    mode,
+    revision,
+    chunk,
+    done,
+    bytes: totalBytes,
+    ...(turn ? { turn } : {}),
+    ...(step ? { step } : {}),
+  })
+  // 工具结果返回前刷盘：渲染层随后按日志读取 HTML，不能读到尚未落盘的空档。
+  await sessionLog.flush(sessionId)
+  // 可视化事件改变了聊天投影：下一次读聊天时必须重放当前日志，不能命中旧缓存。
+  if (ctx.chatId) chatStore.invalidateChatCache(String(ctx.chatId))
+  const visualization = {
+    id,
+    sessionId,
+    title,
+    mode,
+    revision,
+    done,
+    bytes: totalBytes,
+    startedSeq: existing?.startedSeq || event.seq,
+    updatedSeq: event.seq,
+    updatedAt: event.ts,
+    ...(turn ? { turn } : {}),
+    ...(step ? { step } : {}),
+  }
+  return {
+    ok: true,
+    value: {
+      visualization,
+      ...(done ? { marker: visualizationMarker(id) } : {}),
+      ...(done
+        ? { hint: '已写入会话日志。请把 marker 单独放一行在最终回复的期望位置（不要放进代码块）；不写 marker 时图表默认显示在这轮回答开头。不要再用 write_file / present。' }
+        : { hint: '已保存当前分块。请用同一 id 且 append=true 继续追加，最后一块传 done=true；完成后用返回的 marker 在最终回复中定位图表；不要改用 write_file。' }),
+    },
+  }
+}
+
 export function registerCoreTools(): void {
   // ============ 自动化任务（定时投递；工具与设置页共用同一份主进程服务） ============
   toolRegistry.register(
@@ -5502,6 +5625,22 @@ export function registerCoreTools(): void {
           },
         },
         required: ['operations'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('visualize', '把自包含 HTML 图表 / 仪表盘 / 交互式页面直接写入当前会话日志，并在聊天中内联渲染（不写工作区文件，不需要 present，不要输出文件路径）。需要图表、仪表盘或交互式解释时使用；普通表格和简单文字仍用 Markdown。小页面一次提交；超过约 6000 字符时按分块调用：首次传 title + mode + html 且 done=false，后续传返回的 id + append=true + 下一段 html，最后 done=true。完成后工具结果会返回 marker（[[visualize:<id>]]）：请在最终回复中把它单独放一行，放在期望显示图表的位置（不要放入代码块）；不写则默认显示在这轮回答开头。HTML 必须完全自包含：CSS / JS / 数据 / 字体 / 图片全部内联，禁止任何外链、CDN、fetch / XHR / WebSocket；图表优先用内联 SVG / Canvas 绘制，不要依赖 Chart.js 等外部库。避免 100vh / position:fixed；可用 --aikm-bg / --aikm-surface / --aikm-fg / --aikm-muted / --aikm-border / --aikm-accent / --aikm-radius 适配主题；单页上限 1 MiB。', visualizeHtml, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '图表标题（首次调用建议提供；≤200 字）' },
+          mode: { type: 'string', enum: ['default', 'wide'], description: 'default = 736px 内嵌宽度；wide = 1024px 宽屏' },
+          html: { type: 'string', description: 'HTML 片段（不含 doctype 也可）。分块时传当前这一段；最后一块传完并设 done=true' },
+          id: { type: 'string', description: '可选。首次创建省略，由工具生成并返回；后续分块或替换必须传同一个 id' },
+          append: { type: 'boolean', description: '默认 false。true = 把 html 追加到同一 revision 的末尾' },
+          done: { type: 'boolean', description: '默认 true。false = 仍在生成，聊天只显示进度；最后一块必须为 true' },
+        },
+        required: ['html'],
       },
     }),
   )

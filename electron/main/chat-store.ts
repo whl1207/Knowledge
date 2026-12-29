@@ -19,9 +19,11 @@
 
 import { app } from 'electron'
 import { promises as fsp, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { atomicWrite } from './atomic-write'
 import { sessionLog } from './session-log'
+import { VISUALIZATION_MAX_BYTES, utf8ByteLength } from '@/shared/visualization'
 
 const LEGACY_FILE = 'chats.json'
 const INDEX_FILE = 'chats-index.json'
@@ -56,6 +58,8 @@ let indexMap: Map<string, any> | null = null
 let indexWriteChain: Promise<void> = Promise.resolve()
 let lastSavedAt = 0
 let lastBytes = 0
+/** 旧版“工作区 HTML 文件”只检查一次/进程：迁移成功后日志里已有事件，重启也不会重复。 */
+const legacyVisualizationChecked = new Set<string>()
 
 function userData(): string {
   return app.getPath('userData')
@@ -191,6 +195,102 @@ function parseLog(text: string): { chat: any; lines: number } {
   return { chat, lines }
 }
 
+function legacyVisualizationChatId(chatId: string): string {
+  const safe = String(chatId || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '_').slice(0, 80)
+  return safe || 'default'
+}
+
+function legacyVisualizationPathOfUnit(unit: any): string {
+  if (!unit || unit.status !== 'success') return ''
+  if (!['write_file', 'replace_in_file', 'multi_replace'].includes(String(unit.description || ''))) return ''
+  const raw = unit.args?.path ?? unit.result?.path ?? unit.result?.file_path ?? ''
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+/**
+ * 旧版 Codex 风格实现把 HTML 写在工作区 `.aikm/visualizations/<chatId>/`，
+ * 聊天里只有路径标记。升级后不再生成这种文件；打开旧聊天时把仍然存在的
+ * HTML 一次性吸收为会话日志事件，让旧仪表盘也能在聊天里显示。
+ *
+ * 只读取历史工具调用明确写过、且在当前聊天工作区（或文件自身路径的
+ * 可视化目录）里的 HTML；不删除旧文件，也不访问网络。
+ */
+async function migrateLegacyVisualizations(chatId: string, chat: any): Promise<boolean> {
+  if (!chat || !Array.isArray(chat.messages) || !chat.messages.length) return false
+  // 已经能从日志投影出可视化 → 不再做旧文件迁移。
+  if (chat.messages.some((m: any) => Array.isArray(m.visualizations) && m.visualizations.length)) return false
+  const safeChat = legacyVisualizationChatId(chatId)
+  const marker = `.aikm/visualizations/${safeChat}/`.toLowerCase()
+  const workspace = String(chat.workspace || '').trim()
+  const workspaceAbs = workspace ? resolve(workspace) : ''
+  const candidates = new Map<string, { path: string; title: string; viewId: string; turn?: number; step?: number }>()
+  for (const message of chat.messages) {
+    if (!message || message.role !== 'assistant') continue
+    for (let unitIndex = 0; unitIndex < (message.executionUnits || []).length; unitIndex += 1) {
+      const unit = message.executionUnits[unitIndex]
+      const rawPath = legacyVisualizationPathOfUnit(unit)
+      if (!rawPath) continue
+      let abs = ''
+      if (workspaceAbs && !isAbsolute(rawPath)) abs = resolve(workspaceAbs, rawPath)
+      else if (workspaceAbs) abs = resolve(rawPath)
+      else if (isAbsolute(rawPath)) abs = resolve(rawPath)
+      if (!abs) continue
+      let relativePath = ''
+      if (workspaceAbs) {
+        const rel = relative(workspaceAbs, abs)
+        if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue
+        relativePath = rel.replace(/\\/g, '/').toLowerCase()
+        if (!relativePath.startsWith(marker)) continue
+      } else {
+        relativePath = abs.replace(/\\/g, '/').toLowerCase()
+        if (!relativePath.includes(`/${marker}`)) continue
+      }
+      if (!/\.html?$/i.test(abs)) continue
+      const key = abs.toLowerCase()
+      const previous = candidates.get(key)
+      candidates.set(key, {
+        path: abs,
+        title: basename(abs).replace(/\.html?$/i, '').replace(/[-_]+/g, ' ').trim() || '可视化',
+        viewId: String(message.agentViewId || previous?.viewId || ''),
+        turn: Number(message.agentTurn) > 0 ? Number(message.agentTurn) : previous?.turn,
+        step: Number(message.agentStep) > 0 ? Number(message.agentStep) : (previous?.step ?? unitIndex),
+      })
+    }
+  }
+  if (!candidates.size) return false
+  let changed = false
+  for (const candidate of candidates.values()) {
+    try {
+      const stat = await fsp.stat(candidate.path)
+      if (!stat.isFile() || stat.size <= 0 || stat.size > VISUALIZATION_MAX_BYTES) continue
+      const html = await fsp.readFile(candidate.path, 'utf8')
+      if (!html) continue
+      const bytes = utf8ByteLength(html)
+      if (!bytes || bytes > VISUALIZATION_MAX_BYTES) continue
+      const viewId = candidate.viewId || sessionIdFor(chatId, chat.agentSessionId)
+      if (!viewId) continue
+      sessionLog.bindSessionFile(viewId, sessionPath(chatId))
+      sessionLog.append(viewId, 'visualization/write', {
+        id: `legacy-${createHash('sha1').update(candidate.path).digest('hex').slice(0, 16)}`,
+        title: candidate.title.slice(0, 200),
+        mode: 'default',
+        revision: 1,
+        chunk: html,
+        done: true,
+        bytes,
+        ...(candidate.turn ? { turn: candidate.turn } : {}),
+        ...(candidate.step ? { step: candidate.step } : {}),
+        source: candidate.path,
+      })
+      await sessionLog.flush(viewId)
+      changed = true
+    } catch (e) {
+      console.warn('[chat-store] 旧可视化文件迁移失败:', candidate.path, e)
+    }
+  }
+  return changed
+}
+
 async function readState(id: string, force = false, agentSessionId?: string | null): Promise<ChatState | null> {
   if (!force) {
     const hit = stateCache.get(id)
@@ -201,7 +301,16 @@ async function readState(id: string, force = false, agentSessionId?: string | nu
   if (agentSessionId) await migrateLegacyAgentLog({ id, agentSessionId })
   const projected = sessionLog.projectChat(sid)
   if (projected) {
-    stateCache.set(id, { chat: projected, bytes: 0, lines: 0 })
+    let chat = projected
+    if (!legacyVisualizationChecked.has(id)) {
+      legacyVisualizationChecked.add(id)
+      const migrated = await migrateLegacyVisualizations(id, projected).catch((e) => {
+        console.warn('[chat-store] 旧可视化迁移失败:', e)
+        return false
+      })
+      if (migrated) chat = sessionLog.projectChat(sid) || projected
+    }
+    stateCache.set(id, { chat, bytes: 0, lines: 0 })
     return stateCache.get(id) || null
   }
   // 旧版 chats/<id>/chat.jsonl：读一次并迁移到共用日志
@@ -633,7 +742,20 @@ export async function loadChatWindow(id: string, maxTailBytes = 8 * 1024 * 1024)
   const summary = map.get(String(id))
   const sid = sessionIdFor(String(id), summary?.agentSessionId)
   sessionLog.bindSessionFile(sid, sessionPath(String(id)))
-  const chat = sessionLog.projectChatWindow(sid, Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024))
+  let chat = sessionLog.projectChatWindow(sid, Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024))
+  if (chat && !legacyVisualizationChecked.has(String(id))) {
+    const migrated = await migrateLegacyVisualizations(String(id), chat).catch((e) => {
+      console.warn('[chat-store] 旧可视化迁移失败:', e)
+      return false
+    })
+    if (migrated) {
+      legacyVisualizationChecked.add(String(id))
+      chat = sessionLog.projectChatWindow(sid, Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024)) || chat
+    } else if (!chat.__windowed) {
+      // 非窗口投影包含完整消息列表，此时没迁移到就无需本进程重复扫描。
+      legacyVisualizationChecked.add(String(id))
+    }
+  }
   if (chat) chat.__windowBytes = Math.max(256 * 1024, Number(maxTailBytes) || 8 * 1024 * 1024)
   // 重新取窗口后，窗口基线变了，清掉旧的增量保存快照。
   windowedSaves.delete(String(id))
@@ -724,6 +846,7 @@ export async function deleteChat(id: string): Promise<void> {
   const summary = (await ensureIndex()).get(sid)
   sessionLog.remove(sessionIdFor(sid, summary?.agentSessionId))
   stateCache.delete(sid)
+  legacyVisualizationChecked.delete(sid)
   removeSummary(sid)
   try {
     await fsp.rm(chatDir(sid), { recursive: true, force: true })
@@ -736,6 +859,7 @@ export async function clearChats(): Promise<void> {
   for (const queue of chatQueues.values()) await queue.catch(() => {})
   await indexWriteChain.catch(() => {})
   stateCache.clear()
+  legacyVisualizationChecked.clear()
   indexMap = new Map()
   // 聊天事件文件在 chats/<id>/session.jsonl，sessionLog 里同样登记了，先清掉内存缓存与映射
   for (const row of sessionLog.listSessions()) {

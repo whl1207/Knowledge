@@ -78,7 +78,9 @@ export async function buildGuestAgentProfiles(
   // ---------------- ① 普通模式（与首页 handleAgentLoopMode 的自主规划分支同源） ----------------
   try {
     const desktopTools = store?.agentTools === null ? [...SKILL_AGENT_DEFAULT_TOOLS] : [...(store?.agentTools || [])]
-    const tools = clip(desktopTools)
+    // 日志里的可视化只在宿主桌面聊天界面按需读取；访客端拿不到宿主 IPC，
+    // 因此不下发 visualize，避免模型调用后却无法在访客聊天中呈现。
+    const tools = clip(desktopTools).filter((t) => t !== 'visualize')
     const mcpCtx = (tools.includes('mcp_call') && activeMcpServers.length > 0)
       ? await buildMcpServersContext(activeMcpServers, store?.locales)
       : ''
@@ -111,7 +113,7 @@ export async function buildGuestAgentProfiles(
     // 主机侧也不为访客生成 SDK 段），下发会让模型按「写程序」的提示词工作却只能逐个调用
     if (presetPresentation(preset) === 'ptc') continue
     try {
-      const tools = clip(toolsFromCapabilities(preset.capabilities || {}))
+      const tools = clip(toolsFromCapabilities(preset.capabilities || {})).filter((t) => t !== 'visualize')
       // MCP：预设启用了 MCP 且选了服务时才注入服务/工具说明（含 serverId）
       const mcpIds: string[] = preset.capabilities?.mcpServerIds
         || (preset.capabilities?.mcpServerId ? [preset.capabilities.mcpServerId] : [])

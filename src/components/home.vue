@@ -620,7 +620,7 @@
             <div
               v-if="unit.stepType === 'content'"
               class="message-content"
-              v-html="renderMarkdown(unitResultText(unit))"
+              v-html="renderMarkdown(stripVisualizationMarkers(unitResultText(unit)))"
             ></div>
             <!-- 运行中引导单元：和工具同一套行样式（图标 + 标题 · 摘要 + 展开），只是图标与标题不同 -->
             <div
@@ -783,9 +783,44 @@
           </div>
           <!-- 消息内容：生成中（含 step 间停顿，用 isExecuting 判断而非 streaming）若时间线已有
                content 单元展示正文，则隐藏消息区避免重复；完成后（finalReplyDone 已移除最后一个
-               content 单元）由消息区显示最终输出。renderedContent 剥离 <think> 思考段 -->
+               content 单元）由消息区显示最终输出。renderedContent 剥离 <think> 思考段。
+               assistant 正文按 [[visualize:<id>]] 占位标记把日志里的图表插到原位置；
+               没有占位标记时放在正文开头，而不是挂到回答末尾。 -->
+          <template v-if="message.role === 'assistant'">
+            <template v-if="!showsExecutingContentUnit(message)">
+              <template
+                v-for="(seg, si) in messageContentSegments(message)"
+                :key="seg.kind === 'visualization' ? 'v:' + seg.visualization.id : 'm:' + si"
+              >
+                <div v-if="seg.kind === 'markdown'" class="message-content" v-html="renderMarkdown(seg.content)"></div>
+                <VisualizationCard
+                  v-else
+                  v-bind="visualizationCardProps(seg.visualization, message)"
+                />
+              </template>
+              <div v-if="hasRunningVisualization(message)" class="aikm-viz-inline-pending">
+                <i class="fa fa-circle-o-notch fa-spin"></i>
+                <span>{{ store.locales === 'zh' ? '正在生成可视化内容…' : 'Generating visualization content…' }}</span>
+              </div>
+            </template>
+            <!-- 运行中且时间线正在展示正文单元时，主正文区隐藏；图表仍先在时间线下方给出实时反馈。 -->
+            <div
+              v-if="showsExecutingContentUnit(message) && ((Array.isArray(message.visualizations) && message.visualizations.length) || hasRunningVisualization(message))"
+              class="message-visualizations"
+            >
+              <VisualizationCard
+                v-for="viz in message.visualizations"
+                :key="(viz.sessionId || '') + ':' + viz.id"
+                v-bind="visualizationCardProps(viz, message)"
+              />
+              <div v-if="hasRunningVisualization(message)" class="aikm-viz-inline-pending">
+                <i class="fa fa-circle-o-notch fa-spin"></i>
+                <span>{{ store.locales === 'zh' ? '正在生成可视化内容…' : 'Generating visualization content…' }}</span>
+              </div>
+            </div>
+          </template>
           <div
-            v-if="renderedContent(message) && !(message.isExecuting && message.executionUnits && message.executionUnits.some((u: any) => u.stepType === 'content'))"
+            v-else-if="renderedContent(message)"
             class="message-content"
             v-html="renderMarkdown(renderedContent(message))"
           ></div>
@@ -889,65 +924,81 @@
               <div v-if="contextMenuTargetIndex !== null" class="menu-item" @click="ttsFromMenu">
                 <i class="fa fa-volume-up"></i> {{ store.locales=='zh' ? '朗读文本' : 'Read Aloud' }}
               </div>
-              <div v-if="contextMenuTargetIndex !== null" class="menu-item" @click="branchFromContextMenu">
-                <i class="fa fa-code-fork"></i> {{ store.locales=='zh' ? '从此处分支' : 'Branch from here' }}
-              </div>
               <div class="menu-item" @click="stopTTSFromMenu" v-if="isTTSSpeaking">
                 <i class="fa fa-stop"></i> {{ store.locales=='zh' ? '停止朗读' : 'Stop Reading' }}
               </div>
-              <!-- 工作步骤展示：档位 + 收起时机（与「设置 → 通用 → 基础」同源） -->
+              <!-- 步骤显示：工作步骤展示 / 运行中显示 / 步骤收起时机（与「设置 → 通用 → 基础」同源），
+                   三项收进同一个一级菜单，二级按类分组，具体选项在三级。 -->
               <div class="menu-item has-submenu">
                 <i class="fa fa-list-ul"></i>
-                <span style="flex:1">{{ store.locales=='zh' ? '工作步骤展示' : 'Work Step Display' }}</span>
+                <span style="flex:1">{{ store.locales=='zh' ? '步骤显示' : 'Step Display' }}</span>
                 <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
                 <ul class="submenu">
-                  <li v-for="opt in STEP_MODE_OPTIONS" :key="opt.id" @click.stop="setStepDetailMode(opt.id)">
-                    <i class="fa" :class="store.UI.stepDetailMode === opt.id ? 'fa-check' : opt.icon"></i>
-                    {{ opt.label }}
+                  <li class="has-submenu">
+                    <i class="fa fa-list-ul"></i>
+                    <span style="flex:1">{{ store.locales=='zh' ? '工作步骤展示' : 'Work Step Display' }}</span>
+                    <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
+                    <ul class="submenu">
+                      <li v-for="opt in STEP_MODE_OPTIONS" :key="opt.id" @click.stop="setStepDetailMode(opt.id)">
+                        <i class="fa" :class="store.UI.stepDetailMode === opt.id ? 'fa-check' : opt.icon"></i>
+                        {{ opt.label }}
+                      </li>
+                    </ul>
+                  </li>
+                  <li class="has-submenu">
+                    <i class="fa fa-crosshairs"></i>
+                    <span style="flex:1">{{ store.locales=='zh' ? '运行中显示' : 'While Running' }}</span>
+                    <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
+                    <ul class="submenu">
+                      <li v-for="opt in LIVE_STEP_OPTIONS" :key="opt.id" @click.stop="setLiveStepMode(opt.id)">
+                        <i class="fa" :class="store.UI.liveStepMode === opt.id ? 'fa-check' : opt.icon"></i>
+                        {{ opt.label }}
+                      </li>
+                    </ul>
+                  </li>
+                  <li class="has-submenu">
+                    <i class="fa fa-clock-o"></i>
+                    <span style="flex:1">{{ store.locales=='zh' ? '步骤收起时机' : 'Collapse Timing' }}</span>
+                    <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
+                    <ul class="submenu">
+                      <li @click.stop="setStepCollapseTiming('completion')">
+                        <i class="fa" :class="store.UI.stepCollapseTiming === 'completion' ? 'fa-check' : 'fa-clock-o'"></i>
+                        {{ store.locales=='zh' ? '回答结束后' : 'On completion' }}
+                      </li>
+                      <li @click.stop="setStepCollapseTiming('next-input')">
+                        <i class="fa" :class="store.UI.stepCollapseTiming === 'next-input' ? 'fa-check' : 'fa-clock-o'"></i>
+                        {{ store.locales=='zh' ? '下次有新消息时' : 'On next message' }}
+                      </li>
+                    </ul>
                   </li>
                 </ul>
               </div>
+              <!-- 会话操作：从此处分支 / 压缩上下文 / 清空聊天，收进同一个一级菜单 -->
               <div class="menu-item has-submenu">
-                <i class="fa fa-crosshairs"></i>
-                <span style="flex:1">{{ store.locales=='zh' ? '运行中显示' : 'While Running' }}</span>
+                <i class="fa fa-cogs"></i>
+                <span style="flex:1">{{ store.locales=='zh' ? '会话操作' : 'Chat Actions' }}</span>
                 <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
                 <ul class="submenu">
-                  <li v-for="opt in LIVE_STEP_OPTIONS" :key="opt.id" @click.stop="setLiveStepMode(opt.id)">
-                    <i class="fa" :class="store.UI.liveStepMode === opt.id ? 'fa-check' : opt.icon"></i>
-                    {{ opt.label }}
+                  <li v-if="contextMenuTargetIndex !== null" @click.stop="branchFromContextMenu">
+                    <i class="fa fa-code-fork"></i> {{ store.locales=='zh' ? '从此处分支' : 'Branch from here' }}
+                  </li>
+                  <li @click.stop="compactContextFromMenu">
+                    <i class="fa" :class="compactingContext ? 'fa-spinner fa-spin' : 'fa-compress'"></i>
+                    {{ compactingContext
+                      ? (store.locales=='zh' ? '正在压缩上下文…' : 'Compacting context…')
+                      : (store.locales=='zh' ? '压缩上下文' : 'Compact context') }}
+                  </li>
+                  <li @click.stop="clearCurrentChatFromMenu">
+                    <i class="fa fa-trash"></i> {{ store.locales=='zh' ? '清空聊天' : 'Clear Chat' }}
                   </li>
                 </ul>
-              </div>
-              <div class="menu-item has-submenu">
-                <i class="fa fa-clock-o"></i>
-                <span style="flex:1">{{ store.locales=='zh' ? '步骤收起时机' : 'Collapse Timing' }}</span>
-                <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
-                <ul class="submenu">
-                  <li @click.stop="setStepCollapseTiming('completion')">
-                    <i class="fa" :class="store.UI.stepCollapseTiming === 'completion' ? 'fa-check' : 'fa-clock-o'"></i>
-                    {{ store.locales=='zh' ? '回答结束后' : 'On completion' }}
-                  </li>
-                  <li @click.stop="setStepCollapseTiming('next-input')">
-                    <i class="fa" :class="store.UI.stepCollapseTiming === 'next-input' ? 'fa-check' : 'fa-clock-o'"></i>
-                    {{ store.locales=='zh' ? '下次有新消息时' : 'On next message' }}
-                  </li>
-                </ul>
-              </div>
-              <div class="menu-item" @click="compactContextFromMenu">
-                <i class="fa" :class="compactingContext ? 'fa-spinner fa-spin' : 'fa-compress'"></i>
-                {{ compactingContext
-                  ? (store.locales=='zh' ? '正在压缩上下文…' : 'Compacting context…')
-                  : (store.locales=='zh' ? '压缩上下文' : 'Compact context') }}
-              </div>
-              <div class="menu-item" @click="clearCurrentChatFromMenu">
-                <i class="fa fa-trash"></i> {{ store.locales=='zh' ? '清空聊天' : 'Clear Chat' }}
               </div>
               <div class="menu-item has-submenu">
                 <i class="fa fa-download"></i>
                 <span style="flex:1">{{ contextMenuTargetIndex !== null ? (store.locales=='zh' ? '导出此消息' : 'Export This Message') : (store.locales=='zh' ? '导出全部' : 'Export All') }}</span>
                 <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
                 <ul class="submenu">
-                  <li v-if="store.root" @click.stop="exportChatToKbFromMenu"><i class="fa fa-book"></i> {{ store.locales=='zh' ? '知识库' : 'Knowledge Base' }}</li>
+                  <li v-if="chatWorkspacePath" @click.stop="exportChatToKbFromMenu"><i class="fa fa-folder-open-o"></i> {{ store.locales=='zh' ? '工作区' : 'Workspace' }}</li>
                   <li @click.stop="exportChatFromMenu"><i class="fa fa-file-text-o"></i> Markdown</li>
                   <li @click.stop="exportChatToWord"><i class="fa fa-file-word-o"></i> Word</li>
                 </ul>
@@ -2078,6 +2129,9 @@ import { isFlowDslPath } from '@/shared/flowFile'
 import type { DslDocument } from '@/features/workflow/dsl/types'
 import { hashContent, renderMermaidSvgLenient, getCachedSvgLenient, clearMermaidCache, ensureMermaidInit } from '@/lib/markdown/mermaid'
 import MermaidViewer from '@/components/MermaidViewer.vue'
+import VisualizationCard from '@/components/home/VisualizationCard.vue'
+import { buildVisualizationContentSegments, stripVisualizationMarkers } from '@/shared/visualization'
+import { buildStandaloneVisualizationDocument, type VisualizationTheme } from '@/shared/visualizationDocument'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
 import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
@@ -3778,7 +3832,10 @@ const exportChatFromMenu = () => {
   const msgIdx = contextMenuTargetIndex.value
   contextMenuVisible.value = false
   contextMenuTargetIndex.value = null
-  exportChat(msgIdx)
+  void exportChat(msgIdx).catch((e: any) => {
+    console.error('导出 Markdown 失败:', e)
+    ElMessage.error(store.locales == 'zh' ? `导出失败：${e?.message || e}` : `Export failed: ${e?.message || e}`)
+  })
 }
 
 const exportChatToKbFromMenu = () => {
@@ -3805,7 +3862,7 @@ const exportChatToWord = () => {
   for (const msg of messages) {
     const time = new Date(msg.timestamp).toLocaleString('zh-CN')
     const roleLabel = msg.role === 'user' ? '👤 用户' : msg.role === 'assistant' ? '🤖 助理' : '⚙️ 系统'
-    const cleanedMsg = stripToolBadges(msg.content || '')
+    const cleanedMsg = messageMarkdownForExport(msg, (viz) => visualizationPlaceholderMarkdown(viz, 'in-app'))
     lines.push(`**${roleLabel}** · ${time}`)
     lines.push('')
     lines.push(cleanedMsg || '')
@@ -6440,6 +6497,40 @@ const openToolWrittenFile = (p: string) => {
   }
   store.openFileByMode({ path: toAbsoluteToolPath(p), type: 'file' })
 }
+
+/** visualize 工具仍在生成参数/执行 → 先显示一张轻量占位卡，避免大图表长时间“没反应”。 */
+const hasRunningVisualization = (message: any): boolean => {
+  const units = Array.isArray(message?.executionUnits) ? message.executionUnits : []
+  return units.some((unit: any) => unit && unit.description === 'visualize' && unit.status === 'running')
+}
+
+/** 运行中且时间线已有正文单元：主正文区隐藏，视觉卡片改在时间线下方先展示。 */
+const showsExecutingContentUnit = (message: any): boolean =>
+  message?.isExecuting === true
+  && Array.isArray(message?.executionUnits)
+  && message.executionUnits.some((unit: any) => unit?.stepType === 'content')
+
+/** 最终正文 + 占位标记 → Markdown / 可视化块；只消费当前消息自己的图表元数据。 */
+const messageContentSegments = (message: any) =>
+  buildVisualizationContentSegments(
+    String(renderedContent(message) || ''),
+    Array.isArray(message?.visualizations) ? message.visualizations : [],
+  )
+
+const visualizationCardProps = (viz: any, message: any) => ({
+  chatId: String(currentChat.value?.id || ''),
+  id: String(viz?.id || ''),
+  sessionId: viz?.sessionId,
+  title: viz?.title,
+  mode: viz?.mode,
+  revision: viz?.revision,
+  done: viz?.done,
+  bytes: viz?.bytes,
+  updatedSeq: viz?.updatedSeq,
+  updatedAt: viz?.updatedAt,
+  active: message?.isExecuting === true,
+  zh: store.locales === 'zh',
+})
 
 /** 本轮 present 交付物：优先读消息上的投影；旧消息从成功的 present 工具单元回退提取 */
 const deliverableFilesOf = (message: any): Array<{ path: string; description?: string; turn?: number }> => {
@@ -12782,7 +12873,84 @@ const stripToolBadges = (content: string): string => {
   return content.replace(/<span class="tool-badge">.*?<\/span>/g, '')
 }
 
-const exportChat = (messageIndex?: number | null) => {
+/** 可视化导出键：与聊天日志里的会话/产物 id 对齐。 */
+const visualizationExportKey = (viz: any): string =>
+  `${String(viz?.sessionId || '')}\u0000${String(viz?.id || '')}`
+
+const markdownLinkLabel = (text: unknown): string =>
+  String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/([\\\[\]])/g, '\\$1')
+
+const exportFilePart = (value: unknown, fallback: string, maxLength = 60): string => {
+  const cleaned = String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
+    .slice(0, maxLength)
+  return cleaned || fallback
+}
+
+const visualizationPlaceholderMarkdown = (viz: any, mode: 'in-app' | 'not-exported'): string => {
+  const zh = store.locales == 'zh'
+  const title = markdownLinkLabel(viz?.title) || (zh ? '交互图表' : 'Interactive chart')
+  if (mode === 'in-app') {
+    return zh
+      ? `> 🖼 交互图表：${title}（请在 AI-KM 中打开查看）`
+      : `> 🖼 Interactive chart: ${title} (open in AI-KM to view)`
+  }
+  return zh
+    ? `> ⚠️ 交互图表「${title}」未能导出（会话日志中没有找到完整内容）`
+    : `> ⚠️ Interactive chart “${title}” could not be exported (complete content not found in the session log)`
+}
+
+const visualizationLinkMarkdown = (viz: any, relativePath: string): string => {
+  const zh = store.locales == 'zh'
+  const title = markdownLinkLabel(viz?.title) || (zh ? '交互图表' : 'Interactive chart')
+  const label = zh ? `打开交互图表：${title}` : `Open interactive chart: ${title}`
+  return `> 🖼 [${markdownLinkLabel(label)}](<${encodeURI(relativePath)}>)`
+}
+
+/**
+ * 把聊天正文转换成 Markdown 导出文本：位置 marker 换成可视化链接/占位说明，
+ * 不再把 private marker 原文带进导出文件。
+ */
+const messageMarkdownForExport = (
+  message: any,
+  renderVisualization: (viz: any) => string,
+): string => {
+  const segments = buildVisualizationContentSegments(
+    String(message?.content || ''),
+    Array.isArray(message?.visualizations) ? message.visualizations : [],
+  )
+  const parts: string[] = []
+  for (const segment of segments) {
+    if (segment.kind === 'visualization') {
+      parts.push(renderVisualization(segment.visualization))
+      continue
+    }
+    const cleaned = stripToolBadges(segment.content)
+    if (cleaned.trim()) parts.push(cleaned.trim())
+  }
+  return parts.join('\n\n').trim()
+}
+
+const currentVisualizationTheme = (): VisualizationTheme => {
+  const cs = getComputedStyle(document.documentElement)
+  const get = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback
+  return {
+    bg: get('--backgroundColor', '#ffffff'),
+    surface: get('--menuColor', '#f6f6f6'),
+    fg: get('--fontColor', '#222222'),
+    muted: get('--borderColor', '#777777'),
+    border: get('--borderColor', '#d9d9d9'),
+    accent: get('--fontActiveColor', '#2196f3'),
+    radius: '8px',
+  }
+}
+
+const exportChat = async (messageIndex?: number | null) => {
   const chat = currentChat.value
   const now = new Date()
   
@@ -12799,37 +12967,97 @@ const exportChat = (messageIndex?: number | null) => {
   // 单条消息导出时追加消息序号
   const suffix = messageIndex !== null && messageIndex !== undefined && chat.messages[messageIndex] ? `_msg${messageIndex + 1}` : ''
   fileName = `${fileName}${suffix}_${timestamp}.md`
-  
-  let markdownContent = ''
-  
-  // 封面信息（YAML frontmatter 会被 PPT 自动去除，这里直接用普通文字）
-  markdownContent += `# ${chat.title || '对话记录'}\n\n`
-  markdownContent += `> **导出时间**: ${now.toLocaleString('zh-CN')}\n`
-  markdownContent += `> **模型类型**: ${getLlmTypeDisplayName(chat.config.llmType, chat.config.customSourceIndex)}\n`
-  markdownContent += `> **模型名称**: ${chat.config.model || '未设置'}\n`
-  if (chat.mode === 'retrieval' && chat.config.kbPath) {
-    const kbName = chat.config.kbPath.split(/[\\/]/).pop() || chat.config.kbPath
-    markdownContent += `> **知识库模式**: ${kbName}\n`
-  }
-  if (chat.mode === 'workflow' && chat.config.workflowPath) {
-    const workflowName = chat.config.workflowPath.split(/[\\/]/).pop() || chat.config.workflowPath
-    markdownContent += `> **工作流模式**: ${workflowName}\n`
-  }
-  if (chat.mode === 'skill') {
-    markdownContent += `> **技能模式**: 已并入「智能体」\n`
-  }
-  const msgCount = messageIndex !== null && messageIndex !== undefined && chat.messages[messageIndex] ? 1 : chat.messages.length
-  markdownContent += `> **消息数量**: ${msgCount}\n\n`
-  markdownContent += `---\n\n`
 
   // 确定要导出的消息列表
-  const exportMessages = messageIndex !== null && messageIndex !== undefined && chat.messages[messageIndex]
+  const isSingleMessage = messageIndex !== null && messageIndex !== undefined && !!chat.messages[messageIndex]
+  const exportMessages = isSingleMessage
     ? [chat.messages[messageIndex]]
     : chat.messages
 
-  // 将消息按 (用户+助理) 配对，每组作为一张 PPT 幻灯片
+  const zh = store.locales == 'zh'
+  // 以前用 <a download> 静默下载：不弹框、不提示，文件会落到被系统重定向的下载目录
+  // 或上一次 DrawIO 导出目录，用户会以为「点了没反应」。桌面版改为原生另存为，
+  // 写入后给出明确反馈；失败时也能立刻看到原因。
+  let targetPath: string | null = null
+  const canSaveToDisk = hasCapability('fs.pathWrite') && typeof getPlatform().dialog?.saveFile === 'function'
+  if (canSaveToDisk) {
+    try {
+      const picked = await getPlatform().dialog.saveFile({
+        defaultPath: fileName,
+        filters: [
+          { name: 'Markdown', extensions: ['md'] },
+          { name: zh ? '所有文件' : 'All Files', extensions: ['*'] },
+        ],
+      })
+      if (!picked) return
+      targetPath = /\.md$/i.test(picked) ? picked : `${picked}.md`
+    } catch (e: any) {
+      ElMessage.error(zh ? `无法打开保存对话框：${e?.message || e}` : `Could not open the save dialog: ${e?.message || e}`)
+      return
+    }
+  }
+
+  const separator = targetPath ? (targetPath.includes('\\') ? '\\' : '/') : '/'
+  const targetDir = targetPath ? targetPath.replace(/[\\/][^\\/]*$/, '') : ''
+  const targetBaseName = targetPath ? targetPath.replace(/^.*[\\/]/, '').replace(/\.md$/i, '') : ''
+  const assetFolderName = targetPath ? `${exportFilePart(targetBaseName, 'chat_export', 80)}_files` : ''
+
+  // 交互图表不能直接嵌入 Markdown：与导出的 .md 并排保存为独立 HTML，
+  // 正文对应位置放相对链接；读取失败或仍在生成中的图表降级为说明占位。
+  const visualizationLinks = new Map<string, string | null>()
+  let failedVisualizations = 0
+  if (targetPath) {
+    const visualizations: any[] = []
+    const seenVisualizations = new Set<string>()
+    for (const message of exportMessages) {
+      for (const viz of ((message as any)?.visualizations || [])) {
+        if (!viz?.id) continue
+        const key = visualizationExportKey(viz)
+        if (seenVisualizations.has(key)) continue
+        seenVisualizations.add(key)
+        visualizations.push(viz)
+      }
+    }
+    const readVisualization = (aikmDsh as any)?.sessionLog?.readVisualization
+    const exportTheme = currentVisualizationTheme()
+    for (const viz of visualizations) {
+      const key = visualizationExportKey(viz)
+      try {
+        if (viz.done === false || typeof readVisualization !== 'function') throw new Error('not ready')
+        const record = await readVisualization.call((aikmDsh as any).sessionLog, chat.id, viz.id, viz.sessionId)
+        if (!record?.html) throw new Error('not found in session log')
+        const title = String(viz.title || record.title || (zh ? '交互图表' : 'Interactive chart'))
+        const assetFileName = `${exportFilePart(title, 'chart', 50)}-${exportFilePart(viz.id, 'viz', 40)}.html`
+        const standalone = buildStandaloneVisualizationDocument({ fragment: record.html, title, theme: exportTheme, zh })
+        const written = await getPlatform().fs.writeText(`${targetDir}${separator}${assetFolderName}${separator}${assetFileName}`, standalone)
+        if (!written?.success) throw new Error(written?.error || 'write failed')
+        visualizationLinks.set(key, `./${assetFolderName}/${assetFileName}`)
+      } catch (error) {
+        console.warn('[export] 可视化导出失败:', viz?.id, error)
+        visualizationLinks.set(key, null)
+        failedVisualizations++
+      }
+    }
+  }
+
+  const renderVisualizationForExport = (viz: any): string => {
+    const link = visualizationLinks.get(visualizationExportKey(viz))
+    return link
+      ? visualizationLinkMarkdown(viz, link)
+      : visualizationPlaceholderMarkdown(viz, targetPath ? 'not-exported' : 'in-app')
+  }
+
+  let markdownContent = ''
+
+  // 单条消息只导出正文（与「导出到工作区」一致）：不再附带导出时间 / 模型 / 消息数量等
+  // 封面元信息，也不加「助理 🧩 技能生成 · 时间」这类标题。
+  if (isSingleMessage) {
+    markdownContent = messageMarkdownForExport(exportMessages[0], renderVisualizationForExport) || '*(空消息)*'
+  }
+
+  // 整段对话导出：按 (用户+助理) 配对，每组作为一张 PPT 幻灯片
   let i = 0
-  while (i < exportMessages.length) {
+  while (!isSingleMessage && i < exportMessages.length) {
     const msg = exportMessages[i]
     const nextMsg = i + 1 < exportMessages.length ? exportMessages[i + 1] : null
 
@@ -12839,12 +13067,12 @@ const exportChat = (messageIndex?: number | null) => {
         hour: '2-digit', minute: '2-digit', second: '2-digit'
       })
       // 幻灯片标题取用户消息的前 40 字
-      const titleText = msg.content.trim().substring(0, 40).replace(/\n/g, ' ') || '问题'
+      const titleText = stripVisualizationMarkers(msg.content || '').trim().substring(0, 40).replace(/\n/g, ' ') || '问题'
       markdownContent += `## 👤 ${titleText}\n\n`
       markdownContent += `> 📅 ${time}\n\n`
 
       // 用户消息内容
-      const cleanedUserContent = stripToolBadges(msg.content)
+      const cleanedUserContent = messageMarkdownForExport(msg, renderVisualizationForExport)
       if (cleanedUserContent.trim()) {
         markdownContent += `${cleanedUserContent}\n\n`
       }
@@ -12865,7 +13093,7 @@ const exportChat = (messageIndex?: number | null) => {
       }
       header += ` · ${asstTime}`
       markdownContent += `${header}\n\n`
-      const cleanedAsstContent = stripToolBadges(asst.content || '')
+      const cleanedAsstContent = messageMarkdownForExport(asst, renderVisualizationForExport)
       markdownContent += `${cleanedAsstContent || '*(空消息)*'}\n\n`
 
       // 助理消息的执行统计
@@ -12880,13 +13108,13 @@ const exportChat = (messageIndex?: number | null) => {
       })
       const roleIcon = msg.role === 'user' ? '👤' : msg.role === 'assistant' ? '🤖' : '⚙️'
       const roleLabel = msg.role === 'user' ? '用户' : msg.role === 'assistant' ? '助理' : '系统'
-      const titleText = msg.content.trim().substring(0, 40).replace(/\n/g, ' ') || roleLabel
+      const titleText = stripVisualizationMarkers(msg.content || '').trim().substring(0, 40).replace(/\n/g, ' ') || roleLabel
       markdownContent += `## ${roleIcon} ${titleText}\n\n`
       markdownContent += `> 📅 ${time}\n\n`
       if (msg.images && msg.images.length > 0) {
         markdownContent += `**📷 包含 ${msg.images.length} 张图片**\n\n`
       }
-      const cleanedMsgContent = stripToolBadges(msg.content || '')
+      const cleanedMsgContent = messageMarkdownForExport(msg, renderVisualizationForExport)
       markdownContent += `${cleanedMsgContent || '*(空消息)*'}\n\n`
       appendExecutionStats(msg)
       appendKbInfo(msg)
@@ -12935,21 +13163,40 @@ const exportChat = (messageIndex?: number | null) => {
     markdownContent += `\n`
   }
   
-  const dataBlob = new Blob([markdownContent], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(dataBlob)
-  
-  const a = document.createElement('a')
-  a.href = url
-  a.download = fileName
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  if (!targetPath) {
+    // 浏览器 / 非桌面环境：保留下载回退；延迟释放 blob URL，避免下载被提前撤销。
+    const dataBlob = new Blob([markdownContent], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(dataBlob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fileName
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
+    ElMessage.success(zh ? `已开始下载 ${fileName}` : `Download started: ${fileName}`)
+    return
+  }
+
+  try {
+    const written = await getPlatform().fs.writeText(targetPath, markdownContent)
+    if (!written?.success) throw new Error(written?.error || 'write failed')
+    ElMessage.success(zh ? `已导出到 ${targetPath}` : `Exported to ${targetPath}`)
+    if (failedVisualizations > 0) {
+      ElMessage.warning(zh
+        ? `Markdown 已导出，但有 ${failedVisualizations} 个图表未能保存为独立 HTML`
+        : `Markdown exported, but ${failedVisualizations} chart(s) could not be saved as standalone HTML`)
+    }
+  } catch (e: any) {
+    console.error('导出 Markdown 失败:', e)
+    ElMessage.error(zh ? `导出失败：${e?.message || e}` : `Export failed: ${e?.message || e}`)
+  }
 }
 
 const exportChatToKb = async (messageIndex?: number | null) => {
   const chat = currentChat.value
-  const rootDir = store.root
+  // 使用当前聊天自己的激活工作区（未选择工作区时菜单不显示，这里再兜底一次）
+  const rootDir = chatWorkspacePath.value
   if (!rootDir) return
   // 浏览器环境不支持写入本地文件
   if (!hasCapability('fs.pathWrite')) {
@@ -12957,7 +13204,7 @@ const exportChatToKb = async (messageIndex?: number | null) => {
     return
   }
 
-  // 使用 store.root 作为导出目录
+  // 使用当前聊天工作区作为导出目录
   const separator = rootDir.includes('\\') ? '\\' : '/'
   const dir = rootDir.replace(/[\\/]$/, '') // 去掉末尾分隔符
   
@@ -12979,36 +13226,73 @@ const exportChatToKb = async (messageIndex?: number | null) => {
   const filePath = `${dir}${separator}${fullFileName}`
   
   // 确定要导出的消息列表
-  const exportMessages = messageIndex !== null && messageIndex !== undefined && chat.messages[messageIndex]
+  const isSingleMessage = messageIndex !== null && messageIndex !== undefined && !!chat.messages[messageIndex]
+  const exportMessages = isSingleMessage
     ? [chat.messages[messageIndex]]
     : chat.messages
-  
-  let markdownContent = ''
-  
-  markdownContent += `---\n`
-  markdownContent += `导出时间: ${now.toLocaleString('zh-CN')}\n`
-  markdownContent += `模型类型: ${getLlmTypeDisplayName(chat.config.llmType, chat.config.customSourceIndex)}\n`
-  markdownContent += `模型名称: ${chat.config.model || '未设置'}\n`
-  if (chat.mode === 'retrieval' && chat.config.kbPath) {
-    const kbName = chat.config.kbPath.split(/[\\/]/).pop() || chat.config.kbPath
-    markdownContent += `知识库模式: ${kbName}\n`
-    if (chat.config.kbTopK) {
-      markdownContent += `知识库片段数: ${chat.config.kbTopK}\n`
+
+  // 交互图表不能直接嵌入 Markdown：与 .md 并排导出为独立 HTML，
+  // 正文用链接占位。文档型导出（Word / 浏览器 Markdown 下载）只保留提示。
+  const exportBaseName = fullFileName.replace(/\.md$/i, '')
+  const assetFolderName = `${exportFilePart(exportBaseName, 'chat_export', 80)}_files`
+  const visualizationLinks = new Map<string, string | null>()
+  const visualizations: any[] = []
+  const seenVisualizations = new Set<string>()
+  for (const message of exportMessages) {
+    for (const viz of (message?.visualizations || [])) {
+      if (!viz?.id) continue
+      const key = visualizationExportKey(viz)
+      if (seenVisualizations.has(key)) continue
+      seenVisualizations.add(key)
+      visualizations.push(viz)
     }
   }
-  if (chat.mode === 'workflow' && chat.config.workflowPath) {
-    const workflowName = chat.config.workflowPath.split(/[\\/]/).pop() || chat.config.workflowPath
-    markdownContent += `工作流模式: ${workflowName}\n`
+  const zh = store.locales == 'zh'
+  if (visualizations.length) {
+    const readVisualization = (aikmDsh as any)?.sessionLog?.readVisualization
+    const exportTheme = currentVisualizationTheme()
+    for (const viz of visualizations) {
+      const key = visualizationExportKey(viz)
+      if (viz.done === false || typeof readVisualization !== 'function') {
+        visualizationLinks.set(key, null)
+        continue
+      }
+      try {
+        const record = await readVisualization.call((aikmDsh as any).sessionLog, chat.id, viz.id, viz.sessionId)
+        if (!record?.html) {
+          visualizationLinks.set(key, null)
+          continue
+        }
+        const title = String(viz.title || record.title || (zh ? '交互图表' : 'Interactive chart'))
+        const assetFileName = `${exportFilePart(title, 'chart', 50)}-${exportFilePart(viz.id, 'viz', 40)}.html`
+        const assetPath = `${dir}${separator}${assetFolderName}${separator}${assetFileName}`
+        const standalone = buildStandaloneVisualizationDocument({
+          fragment: record.html,
+          title,
+          theme: exportTheme,
+          zh,
+        })
+        const written = await getPlatform().fs.writeText(assetPath, standalone)
+        visualizationLinks.set(key, written?.success ? `./${assetFolderName}/${assetFileName}` : null)
+      } catch (error) {
+        console.warn('[export] 可视化导出失败:', viz?.id, error)
+        visualizationLinks.set(key, null)
+      }
+    }
   }
-  if (chat.mode === 'skill') {
-    markdownContent += `技能模式: 已并入「智能体」\n`
+
+  let markdownContent = ''
+
+  if (isSingleMessage) {
+    const message = exportMessages[0]
+    const content = messageMarkdownForExport(message, (viz) => {
+      const link = visualizationLinks.get(visualizationExportKey(viz))
+      return link ? visualizationLinkMarkdown(viz, link) : visualizationPlaceholderMarkdown(viz, 'not-exported')
+    })
+    markdownContent = content || '*(空消息)*'
   }
-  markdownContent += `温度参数: ${chat.config.temperature}\n`
-  markdownContent += `最大令牌: ${chat.config.maxTokens}\n`
-  markdownContent += `消息数量: ${exportMessages.length}\n`
-  markdownContent += `---\n\n`
   
-  exportMessages.forEach((message, index) => {
+  if (!isSingleMessage) exportMessages.forEach((message, index) => {
     const time = new Date(message.timestamp).toLocaleString('zh-CN', {
       hour: '2-digit',
       minute: '2-digit',
@@ -13040,7 +13324,10 @@ const exportChatToKb = async (messageIndex?: number | null) => {
       markdownContent += `**📷 包含 ${message.images.length} 张图片**\n\n`
     }
     
-    const cleanedContent = stripToolBadges(message.content || '')
+    const cleanedContent = messageMarkdownForExport(message, (viz) => {
+      const link = visualizationLinks.get(visualizationExportKey(viz))
+      return link ? visualizationLinkMarkdown(viz, link) : visualizationPlaceholderMarkdown(viz, 'not-exported')
+    })
     if (cleanedContent.trim() !== '') {
       markdownContent += `${cleanedContent}\n\n`
     } else {
@@ -13088,13 +13375,13 @@ const exportChatToKb = async (messageIndex?: number | null) => {
   
   try {
     await getPlatform().fs.writeText(filePath, markdownContent)
-    const msg = store.locales=='zh' 
-      ? `已导出到知识库: ${fullFileName}` 
-      : `Exported to knowledge base: ${fullFileName}`
+    const msg = store.locales=='zh'
+      ? `已导出到工作区: ${fullFileName}`
+      : `Exported to workspace: ${fullFileName}`
     ElMessage.success(msg)
     console.log(`聊天已导出到: ${filePath}`)
   } catch (error: any) {
-    console.error('导出到知识库失败:', error)
+    console.error('导出到工作区失败:', error)
     ElMessage.error(store.locales=='zh' ? '导出失败: ' + error.message : 'Export failed: ' + error.message)
   }
 }
@@ -13125,7 +13412,7 @@ const openChatFromList = (chatId: string) => {
 /** 从某条消息提取简短标签（取前 20 字） */
 const getMessagePreview = (content: string, maxLen = 20): string => {
   if (!content) return '空消息'
-  const cleaned = content.replace(/\n/g, ' ').trim()
+  const cleaned = stripVisualizationMarkers(content).replace(/\n/g, ' ').trim()
   return cleaned.length > maxLen ? cleaned.substring(0, maxLen) + '...' : cleaned
 }
 
@@ -13373,6 +13660,34 @@ const unitArgsText = (unit: any): string => {
   if (args === undefined || args === null) return ''
   const n = unit.description
   const isZh = store.locales == 'zh'
+  if (n === 'visualize') {
+    if (typeof args === 'string') {
+      const title = extractStreamedJsonField(args, 'title')
+      const html = extractStreamedJsonField(args, 'html')
+      const label = title
+        ? (isZh ? `正在生成「${title}」…` : `Generating “${title}”…`)
+        : (isZh ? '正在生成 HTML 片段…' : 'Generating HTML…')
+      return `${label} · ${isZh ? `已生成 ${formatCharCount(html.length)} 字` : `${formatCharCount(html.length)} chars generated`}`
+    }
+    const title = typeof args?.title === 'string' ? args.title.trim() : ''
+    const chars = Number(args?.htmlChars) || 0
+    const streaming = args?.__streaming === true
+    if (streaming) {
+      const label = title
+        ? (isZh ? `正在生成「${title}」…` : `Generating “${title}”…`)
+        : (isZh ? '正在生成 HTML 片段…' : 'Generating HTML…')
+      return `${label} · ${isZh ? `已生成 ${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars generated`}`
+    }
+    if (unit.status === 'running') {
+      const label = title
+        ? (isZh ? `正在写入会话日志「${title}」…` : `Saving “${title}” to the session log…`)
+        : (isZh ? '正在写入会话日志…' : 'Saving to the session log…')
+      return chars > 0 ? `${label} · ${isZh ? `${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars`}` : label
+    }
+    return title
+      ? (isZh ? `「${title}」· HTML ${formatCharCount(chars)} 字` : `“${title}” · ${formatCharCount(chars)} chars of HTML`)
+      : (isZh ? `HTML 片段 · ${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars of HTML`)
+  }
   // 流式未闭合：args 是原始 JSON 字符串，按工具提取对应字段，避免展示原始 JSON
   if (typeof args === 'string') {
     if (n === 'update_todo') return isZh ? '待办清单更新中...' : 'Updating todos...'
@@ -13517,7 +13832,18 @@ const unitResultText = (unit: any): string => {
   const n = unit.description
   const isZh = store.locales == 'zh'
   switch (n) {
-    case 'reasoning':
+  case 'visualize': {
+    const v = r && typeof r === 'object' ? ((r as any).visualization || r) : null
+    if (!v || typeof v !== 'object') return typeof r === 'string' ? r : ''
+    const title = typeof v.title === 'string' ? v.title.trim() : ''
+    const bytes = Number(v.bytes) || 0
+    const size = bytes <= 0 ? '' : (bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`)
+    const state = v.done === false
+      ? (isZh ? '生成中' : 'Generating')
+      : (isZh ? '已写入会话日志' : 'Saved to session log')
+    return [title ? `「${title}」` : '', state, size].filter(Boolean).join(' · ')
+  }
+  case 'reasoning':
       // 思考文本：直接返回全量字符串（流式更新）
       return typeof r === 'string' ? r : prettyJson(r)
     case 'run_code': {
@@ -16494,6 +16820,22 @@ select {
   line-height: 1.4;
   font-size: 13px;
 }
+  .message-visualizations {
+  display: flex;
+  flex-direction: column;
+  }
+  .aikm-viz-inline-pending {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 0;
+  padding: 8px 2px;
+  color: var(--fontColor);
+  font-size: 10.5px;
+  opacity: .82;
+  box-sizing: border-box;
+  }
+  .aikm-viz-inline-pending > .fa { color: var(--fontActiveColor); }
 
 .message-content :deep(p) {
   margin: 4px 0;

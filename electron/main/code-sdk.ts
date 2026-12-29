@@ -19,6 +19,7 @@ import ts from 'typescript'
 import vm from 'node:vm'
 import { toolRegistry } from '@/shared/toolRegistry'
 import type { ToolExecutionContext, ToolResult } from '@/types/tool'
+import { visualizationArgsForUi } from '@/shared/visualization'
 
 // ---------------------------------------------------------------------------
 // run_code 工具定义（schema / 描述）
@@ -161,6 +162,8 @@ export interface InternalToolCall {
   error?: string
   /** present 子调用声明的交付文件（供外层 run_code 预览 / 交付物卡片投影） */
   files?: Array<{ path: string; description?: string }>
+  /** visualize 子调用写入日志后的元数据（HTML 本体不回传渲染层） */
+  visualization?: any
 }
 
 /** 失败的工具调用在程序内以 ToolCallError 拒绝（对齐 DSH 的失败契约） */
@@ -190,6 +193,10 @@ export function buildSdkRuntime(execCtx: ToolExecutionContext, calls: InternalTo
       const call: InternalToolCall = { name: def.name, input: input ?? {}, ok: res.ok, error: res.error }
       if (def.name === 'present' && res.ok && Array.isArray((res.value as any)?.files)) {
         call.files = (res.value as any).files
+      }
+      if (def.name === 'visualize' && res.ok) {
+        const meta = (res.value as any)?.visualization
+        if (meta && typeof meta === 'object') call.visualization = meta
       }
       calls.push(call)
       if (!res.ok) throw new ToolCallError(def.name, res.error || `工具 ${def.name} 执行失败`)
@@ -432,6 +439,16 @@ export async function runCodeHandler(input: any, ctx: ToolExecutionContext): Pro
   return {
     ok: true,
     value: buildModelFacingOutput(output),
-    preview: { kind: 'ptc-run', toolCalls: output.toolCalls.map((c) => ({ name: c.name, input: c.input, ok: c.ok, error: c.error, ...(c.files ? { files: c.files } : {}) })) },
+    preview: {
+      kind: 'ptc-run',
+      toolCalls: output.toolCalls.map((c) => ({
+        name: c.name,
+        input: c.name === 'visualize' ? visualizationArgsForUi(c.input) : c.input,
+        ok: c.ok,
+        error: c.error,
+        ...(c.files ? { files: c.files } : {}),
+        ...(c.visualization ? { visualization: c.visualization } : {}),
+      })),
+    },
   }
 }

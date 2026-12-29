@@ -8,6 +8,13 @@
 
 import { coerceTodoList } from '@/shared/agentTodo'
 import { projectionUnitEquals } from '@/shared/projectionProtocol'
+import {
+  normalizeVisualizationId,
+  normalizeVisualizationMode,
+  normalizeVisualizationTitle,
+  visualizationArgsForUi,
+  type VisualizationMeta,
+} from '@/shared/visualization'
 
 /** 步骤时间线投影结果 */
 export interface StepProjectionResult {
@@ -97,7 +104,7 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
         stepType: 'tool',
         description: tc.name || '',
         // 参数（展示：工具入参 JSON）
-        args: tc.args,
+        args: tc.name === 'visualize' ? visualizationArgsForUi(tc.args) : tc.args,
         result: tc.status === 'success' ? (tc.result?.value ?? tc.result) : undefined,
         error: tc.error,
         // UI 专用差异预览（编辑类工具；不参与模型上下文）
@@ -174,6 +181,68 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
   // 压缩卡片不算工具调用：输入区「最近工具」快照不采纳
   const lastTool = [...units].reverse().find((u: any) => u.stepType === 'tool' && u.description !== 'context-compact') || null
   return { lastTool }
+}
+
+/**
+ * visualize 工具结果 → `msg.visualizations`（仅元数据）。
+ *
+ * HTML 正文已经写入会话日志，这里只投影 id / revision / done / bytes 等，
+ * 让卡片在工具返回的当下就出现；日志回放时由 attachVisualizationsToChat
+ * 得到同一份元数据（日志是唯一事实源）。
+ */
+export function projectVisualizations(msg: any, v: any): void {
+  let next: VisualizationMeta[] | null = null
+  const upsert = (raw: any): void => {
+    if (!raw || typeof raw !== 'object') return
+    const id = normalizeVisualizationId(raw.id)
+    if (!id) return
+    const sessionId = String(raw.sessionId || v?.id || '')
+    const revision = Math.max(1, Math.floor(Number(raw.revision) || 1))
+    const meta: VisualizationMeta = {
+      id,
+      sessionId,
+      title: normalizeVisualizationTitle(raw.title),
+      mode: normalizeVisualizationMode(raw.mode),
+      revision,
+      done: raw.done !== false,
+      bytes: Math.max(0, Number(raw.bytes) || 0),
+      startedSeq: Math.max(0, Number(raw.startedSeq) || 0),
+      updatedSeq: Math.max(0, Number(raw.updatedSeq) || 0),
+      ...(Number(raw.updatedAt) > 0 ? { updatedAt: Number(raw.updatedAt) } : {}),
+      ...(Number(raw.turn) > 0 ? { turn: Number(raw.turn) } : {}),
+      ...(Number(raw.step) > 0 ? { step: Number(raw.step) } : {}),
+    }
+    if (!next) next = Array.isArray(msg.visualizations) ? [...msg.visualizations] : []
+    const index = next.findIndex((item) => String(item?.id || '') === meta.id
+      && String(item?.sessionId || '') === meta.sessionId)
+    const prev = index >= 0 ? next[index] : null
+    if (prev
+      && prev.title === meta.title
+      && prev.mode === meta.mode
+      && prev.revision === meta.revision
+      && prev.done === meta.done
+      && prev.bytes === meta.bytes
+      && prev.updatedSeq === meta.updatedSeq) return
+    if (index >= 0) next[index] = meta
+    else next.push(meta)
+    next.sort((a, b) => Number(a.startedSeq || 0) - Number(b.startedSeq || 0))
+  }
+  for (const step of v?.steps || []) {
+    for (const toolCall of step?.toolCalls || []) {
+      if (toolCall?.status !== 'success') continue
+      if (toolCall?.name === 'visualize') {
+        const value = toolCall.result?.value ?? toolCall.result
+        upsert(value?.visualization)
+      }
+      // PTC：visualize 在 run_code 程序内执行，结果元数据随 preview.toolCalls 回来
+      if (toolCall?.name === 'run_code' && toolCall.preview?.kind === 'ptc-run') {
+        for (const sub of toolCall.preview.toolCalls || []) {
+          if (sub?.name === 'visualize' && sub.ok) upsert(sub.visualization)
+        }
+      }
+    }
+  }
+  if (next) msg.visualizations = next
 }
 
 /**

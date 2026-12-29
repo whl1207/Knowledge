@@ -11,6 +11,7 @@ import type { PtcRunPreview } from '@/types/tool'
 import type { ChatDockState } from '@/shared/chatDock'
 import type { AgentGoal } from '@/types/agent'
 import type { ApprovalPolicy, PermissionPresetId, SandboxMode } from '@/shared/permissionPolicy'
+import type { VisualizationMeta } from '@/shared/visualization'
 
 /** 聊天模式（每条聊天独立）
  *  code = 旧「主页 PTC 模式」（已下线，存档载入时迁移为 agent + 内置「PTC 智能体」预设，见 home.vue loadChatsFromStorage） */
@@ -108,6 +109,11 @@ export interface ChatMessage {
   executionUnitsVersion?: number
   /** 本轮 present 声明的交付文件（去重后按首次声明顺序；仅助手消息） */
   deliverables?: ChatDeliverable[]
+  /**
+   * 本轮由 visualize 工具写入会话日志的 HTML 可视化（仅元数据）。
+   * HTML 本体只在日志里；UI 可见时通过 sessionLog.readVisualization 读取。
+   */
+  visualizations?: VisualizationMeta[]
   executionProgress?: {
     completed: number
     total: number

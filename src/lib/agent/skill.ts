@@ -11,6 +11,7 @@
 import type { AgentOptions } from '@/types/agent'
 import { DEFAULT_AGENT_MAX_STEPS } from '@/shared/agent-loop-rounds'
 import { getPluginDeclaredToolNames, getPluginToolNames } from './capabilities'
+import { VISUALIZE_HINT } from '@/shared/visualization'
 
 /**
  * 自测出口：把 capabilities 的模块实例暴露出来，供 `_probe/prompt-tools.check.mjs`
@@ -35,6 +36,7 @@ export const SKILL_AGENT_DEFAULT_TOOLS = [
   'multi_replace',
   'apply_patch',
   'present',
+  'visualize',
   'list_dir',
   'search_files',
   'glob',
@@ -100,9 +102,12 @@ export function buildSkillSystemPrompt(
   if (toolEnabled(tools, 'exit_plan_mode')) {
     usageLines.push('- 改动大、不可逆或方向需要用户拍板的任务：计划写好（必要时先只读调研）后调用 exit_plan_mode 提交评审，用户批准后再动手；被要求「继续完善」时按反馈修订后重新提交。')
   }
-    if (toolEnabled(tools, 'update_todo')) {
-      usageLines.push('- 用 update_todo 维护任务清单：正在做的那一项标 running（同一时刻只留一项），完成即标 done，全部完成后传空数组清除。')
-    }
+  if (toolEnabled(tools, 'update_todo')) {
+    usageLines.push('- 用 update_todo 维护任务清单：正在做的那一项标 running（同一时刻只留一项），完成即标 done，全部完成后传空数组清除。')
+  }
+  if (toolEnabled(tools, 'visualize')) {
+    usageLines.push(VISUALIZE_HINT.trim())
+  }
   if (toolEnabled(tools, 'ask_user')) {
     usageLines.push('- 需要用户补充信息时用 ask_user 提问（不要直接输出问题）：能穷举选项就用 questions + options（可 multi_select 多选、推荐项放第一位并加 "(Recommended)"），一次可问多题，每题都留了自定义回答位。')
   }
@@ -251,6 +256,7 @@ if (toolEnabled(tools, 'working_directory')) toolList.push('   - working_directo
 if (toolEnabled(tools, 'read_image')) toolList.push('   - read_image：把本地图片交给模型看（PNG / JPEG / WebP / GIF，单张 ≤8MB）')
   if (toolEnabled(tools, 'replace_in_file') || toolEnabled(tools, 'multi_replace')) toolList.push(REPLACE_TOOLS_HINT)
   if (toolEnabled(tools, 'present')) toolList.push(PRESENT_HINT)
+  if (toolEnabled(tools, 'visualize')) toolList.push(VISUALIZE_HINT)
   if (toolEnabled(tools, 'search_files')) toolList.push('   - search_files：按文本搜索文件内容（默认大小写敏感，可 regex / filePattern）')
   if (toolEnabled(tools, 'glob')) toolList.push('   - glob：按路径 / 文件名查找文件（*.md 找任意目录、src/**/*.ts 限定目录；结果按修改时间倒序）')
   if (toolEnabled(tools, 'run_code')) toolList.push('   - run_code：执行代码片段（处理数据、计算、批量文件操作等）')
@@ -354,6 +360,7 @@ if (toolEnabled(tools, 'working_directory')) toolList.push('   - working_directo
 if (toolEnabled(tools, 'read_image')) toolList.push('   - read_image：把本地图片交给模型看（PNG / JPEG / WebP / GIF，单张 ≤8MB）')
   if (toolEnabled(tools, 'replace_in_file') || toolEnabled(tools, 'multi_replace')) toolList.push(REPLACE_TOOLS_HINT)
   if (toolEnabled(tools, 'present')) toolList.push(PRESENT_HINT)
+  if (toolEnabled(tools, 'visualize')) toolList.push(VISUALIZE_HINT)
   if (toolEnabled(tools, 'search_files')) toolList.push('   - search_files：按文本搜索文件内容（默认大小写敏感，可 regex / filePattern）')
   if (toolEnabled(tools, 'glob')) toolList.push('   - glob：按路径 / 文件名查找文件（*.md 找任意目录、src/**/*.ts 限定目录；结果按修改时间倒序）')
   if (toolEnabled(tools, 'run_code')) toolList.push('   - run_code：执行代码片段（处理数据、计算、批量文件操作等）')
