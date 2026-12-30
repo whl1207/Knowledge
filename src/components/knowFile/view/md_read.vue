@@ -189,6 +189,26 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
 
   let prep = ref("") //预览
 
+  // 同一文件内容刷新（宿主更新正文 / 手动重新加载）时保留阅读位置，切换文件才回到顶部。
+  // init() 会先清空 prep 再重渲染，所以必须在清空前抓取 scrollTop，渲染完成后再恢复。
+  let lastRenderedPath = ''
+  let pendingScrollTop: number | null = null
+  const rememberScrollBeforeRerender = (nextPath: string) => {
+    const container = prepRef.value
+    if (container && nextPath && nextPath === lastRenderedPath) {
+      pendingScrollTop = container.scrollTop
+    } else if (nextPath !== lastRenderedPath) {
+      pendingScrollTop = null
+    }
+  }
+  const applyScrollTop = (top: number) => {
+    const container = prepRef.value
+    if (!container) return
+    const max = Math.max(0, container.scrollHeight - container.clientHeight)
+    container.scrollTop = Math.max(0, Math.min(top, max))
+    onPrepScroll()
+  }
+
   // ---- 渲染/加载状态（大文档打开时不能先闪一句“文件无内容和数据”）----
   // md.render + mermaid + MathJax + 两端对齐排版在长文上耗时明显；宿主读盘/远程拉取期间 content 也为空，
   // 这两种情况都归为“正在渲染”（与可视编辑视图 BlockEditor 的 be-rendering-mask 体验一致）。
@@ -597,6 +617,8 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
 
   //更新目录和预览
   const init=async function(){
+    const nextPath = data.value.path || ''
+    if (nextPath) rememberScrollBeforeRerender(nextPath)
     prep.value=''
     // 切换文件时先清空目录：只有 markdown 会在下面重建目录，
     // 图片 / 视频 / 音频 / PDF 等不重建，否则会残留上一个 md 文件的目录项
@@ -640,6 +662,11 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
     const cur = data.value
     const mdContent = content ?? (cur && cur.content) ?? ''
     if(mdContent!=''){
+      // 同一文件重新渲染（宿主更新正文 / 目录刷新 / 手动重新加载）保留滚动位置
+      const nextPath = cur?.path || ''
+      if (nextPath && pendingScrollTop === null) rememberScrollBeforeRerender(nextPath)
+      const restoreTop = pendingScrollTop
+      pendingScrollTop = null
       // 让「正在渲染」提示先绘制出来：md.render 是同步重活，长文上会一直占着主线程
       await new Promise((r) => setTimeout(r, 0))
       // 在渲染前去除 YAML frontmatter
@@ -654,6 +681,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
 
       }
       prep.value = sanitizeHtml(md.render(preprocessMath(stripped)))
+      lastRenderedPath = nextPath
       // 目录：直接取本次渲染的标题锚点（与正文 h1~h6 一一对应，含 Word 转出的标题）。
       // 旧实现用正则自行重算标题与锚点，与插件生成的 id 不一致（且 setext/非 # 标题会漏），
       // 导致 Word 文档目录点不动 / 跳到错误章节。
@@ -669,6 +697,8 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
       await nextTick()
       // 表格列宽：避免短标签列被超长文本列挤成细条（与 Word 导出同一套公平分配思路）
       applyPreviewTableWidths(prepRef.value || document.querySelector<HTMLElement>('.prep'))
+      // 先立刻恢复一次，避免新内容先闪到顶部；排版/异步增强后再校正一次
+      if (restoreTop !== null) applyScrollTop(restoreTop)
       await renderMermaidDiagrams(document.querySelector<HTMLElement>('.prep'))
       void renderDrawioDiagrams(document.querySelector<HTMLElement>('.prep'))
       await enhancePythonBlocks(document.querySelector<HTMLElement>('.prep'))
@@ -678,6 +708,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
       if (kpAlign.value) scheduleTypeset(prepRef.value, {}, 400)
       // 初始化 TOC 滚动联动（给标题标记序号，与 tocFlat 的 id 对位）
       setupScrollSpy()
+      if (restoreTop !== null) applyScrollTop(restoreTop)
       // 内容更新后：先清掉旧搜索高亮，再按当前关键词重搜
       // （搜索面板开着时，切文件 / 正文被外部改动后结果与高亮跟着刷新）
       clearSearchMarks()
@@ -949,7 +980,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
 <meta charset="utf-8">
 <title>${md.utils.escapeHtml(title)}</title>
 <style>
-  body { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif; font-size: 14px; line-height: 1.8; color: #222; }
+body { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; font-size: 14px; line-height: 1.8; color: #222; }
   h1 { font-size: 24px; margin: 24px 0 12px; }
   h2 { font-size: 20px; margin: 20px 0 10px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
   h3 { font-size: 17px; margin: 16px 0 8px; }
@@ -957,7 +988,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
   p { margin: 8px 0; }
   blockquote { border-left: 4px solid #ccc; margin: 12px 0; padding: 4px 16px; color: #555; background: #f9f9f9; }
   pre { background: #f5f5f5; border: 1px solid #ddd; padding: 10px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; font-size: 12.5px; }
-  code { font-family: 'Courier New', Consolas, monospace; background: #f5f5f5; padding: 1px 4px; border-radius: 3px; font-size: 12.5px; }
+code { font-family: 'Courier New', Consolas, monospace, 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji'; background: #f5f5f5; padding: 1px 4px; border-radius: 3px; font-size: 12.5px; }
   pre code { background: none; padding: 0; }
   table { border-collapse: collapse; width: 100%; margin: 12px 0; }
   th, td { border: 1px solid #aaa; padding: 6px 10px; text-align: left; }

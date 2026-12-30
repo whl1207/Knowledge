@@ -29,6 +29,7 @@ import { applyToolPresentation } from '@/lib/agent/presentation'
 import { presetPresentation } from '@/lib/agent/ptc'
 import { resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { resolveLlmSource } from '@/shared/llmSources'
+import { resolveCompactLlmOption } from '@/lib/modelRoute'
 import { resolveChatPermission } from '@/shared/permissionPolicy'
 import { chatsRef } from '@/store/chats'
 
@@ -564,9 +565,10 @@ async function executeAgent(agentIdx: number, prompt: string, opts: AgentRunOpts
       sandboxMode: perm.sandboxMode,
       approvalPolicy: perm.approvalPolicy,
       scope,
-      // 循环轮数：预设自带轮数为唯一例外，其余（含通用/自定义成员）一律用唯一数据源（不再写死 20）
-      maxSteps: resolveAgentMaxSteps(memberPreset?.maxSteps, store.generalAgentMaxSteps),
-    }
+// 循环轮数：预设自带轮数为唯一例外，其余（含通用/自定义成员）一律用唯一数据源（不再写死 20）
+maxSteps: resolveAgentMaxSteps(memberPreset?.maxSteps, store.generalAgentMaxSteps),
+compactLlm: resolveCompactLlmOption(store.AIconfig?.llm),
+}
     view = await agentBridge.create(options)
   } catch (err: any) {
     const st3 = agentRunStates.value[agentIdx]

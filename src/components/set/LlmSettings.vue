@@ -6,7 +6,6 @@ import { AIUtils } from '@/services/ai-utils'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getProviderConfig } from '@/shared/kbAiClient'
 import { deepSeekApiStyle, deepSeekConfigForStyle } from '@/shared/llmSources'
-import { MAX_TOKENS_SETTING_MAX, DEFAULT_MAX_TOKENS } from '@/shared/outputTokens'
 import type { LmStudioModelInfo, OllamaModelInfo, OllamaLoadedModel } from '@/shared/ai-core'
 import ModelContextWindow from './ModelContextWindow.vue'
 import LlmTestRow from './LlmTestRow.vue'
@@ -17,6 +16,7 @@ import { formatTokenCount, formatTokenCountExact, formatUsageClock, usageDaysTot
 // 每个来源「去哪儿下载 / 去哪儿申请 Key」：与新手引导共用同一份资料表
 import { llmSourceDoc } from '@/shared/llmSourceDocs'
 import { openExternalUrl } from '@/lib/openExternal'
+import { listModelRoutes, modelRouteKey, parseModelRouteKey } from '@/lib/modelRoute'
 
 const store = usestore()
 const zh = () => store.locales === 'zh'
@@ -26,6 +26,20 @@ const props = defineProps<{ section?: 'sources' | 'embed' | '' }>()
 const sec = computed(() => props.section || '')
 const showSources = computed(() => !sec.value || sec.value === 'sources')
 const showEmbed = computed(() => !sec.value || sec.value === 'embed')
+
+// 压缩摘要可以走独立模型（参照 DSH compaction-basic 的 summarizationProvider/Model）；
+// 未选择时跟随当前主模型。选项从设置页已配置的来源 / 模型生成。
+const compactRouteOptions = computed(() => listModelRoutes(store.AIconfig.llm))
+const compactRouteValue = computed<string>({
+  get: () => {
+    const route = (store.AIconfig.llm as any).compactRoute
+    return route && route.provider && route.model ? modelRouteKey(route) : ''
+  },
+  set: (value) => {
+    ;(store.AIconfig.llm as any).compactRoute = value ? parseModelRouteKey(value) : null
+    store.saveConfig()
+  },
+})
 
 // 细长窗口（高宽比 > 16:9，如手机竖屏）：来源列表与配置不再并排，而是各占满整屏互相切换
 //（与设置导航 / 知识管理文件树同一套做法）。true = 来源列表屏，false = 配置屏；宽窗口下本状态无意义
@@ -2143,17 +2157,16 @@ onMounted(() => {
             </div>
           </div>
           <div class="form-group">
-            <label>{{ zh()?'最大令牌数' : 'Max Tokens' }}</label>
-            <input
-              type="number"
-              v-model.number="store.AIconfig.llm.max_tokens"
-              :min="100"
-              :max="MAX_TOKENS_SETTING_MAX"
-              step="1024"
+            <label>{{ zh() ? '摘要模型' : 'Summary Model' }}</label>
+            <select
+              v-model="compactRouteValue"
               :title="zh()
-                ? `每次请求最多生成多少 token（默认 ${DEFAULT_MAX_TOKENS}）。只影响新对话：老对话保留创建时的值。请求时会按所选模型的已知输出上限自动夹取（如 gpt-4o 16384、claude-3-haiku 4096），若服务端仍报 max_tokens 过大则自动降档重试，不会因此中断。`
-                : `Max output tokens per request (default ${DEFAULT_MAX_TOKENS}). Applies to new chats only; existing chats keep their own value. Requests are clamped to each model's known output limit (e.g. gpt-4o 16384, claude-3-haiku 4096) and auto-downgraded once if the server still rejects it.`"
-            />
+                ? '上下文压缩摘要使用的模型来源 + 模型。默认跟随当前对话模型；可选已配置的其它来源 / 模型（例如更便宜或上下文更大的模型）。只影响压缩摘要，不改变正常对话。'
+                : 'Source + model used for context-compaction summaries. Defaults to the current conversation model; choose any configured source/model (for example a cheaper or larger-context one). Only compaction summaries are affected.'"
+            >
+              <option value="">{{ zh() ? '跟随当前模型' : 'Follow current model' }}</option>
+              <option v-for="opt in compactRouteOptions" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+            </select>
           </div>
           <div class="form-group">
             <label>{{ zh()?'流式响应' : 'Stream Response' }}</label>

@@ -12,12 +12,18 @@ const svgCache = new Map<string, string>()
 // 已初始化标记
 let initialized = false
 
+// Mermaid 的节点文字：补齐 CJK 与 Emoji 字体回退。统信 UOS 等 Linux 默认没有
+// 彩色 Emoji 字体，不写进这套字体栈时，图表里的 📊✅⚠️ 会变成空白/方框；
+// 中文标签也可能被默认的 trebuchet ms / verdana 栈漏掉。
+export const MERMAID_FONT_FAMILY = "Inter, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif"
+
 // Mermaid 基础配置（预览用 HTML 标签；导出时临时切换为纯文本标签，避免 foreignObject 污染 canvas）
 // 注意：mermaid v11 的 flowchart v2 渲染器读「顶层 htmlLabels」键，而不是 flowchart.htmlLabels
 const baseConfig: any = {
   startOnLoad: false,
   securityLevel: 'loose',
   theme: 'default',
+  fontFamily: MERMAID_FONT_FAMILY,
   htmlLabels: true,
   flowchart: { htmlLabels: true },
   // 渲染失败时直接抛错，不要让 mermaid 往页面里插「Syntax error in text」错误图

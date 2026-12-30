@@ -94,6 +94,19 @@ export function excludeFromAppZoom(target: BrowserWindow | null | undefined): vo
   wc.on('did-finish-load', reset)
 }
 
+/**
+ * 只把窗口记为「不参与全局缩放」，不强制压回 100%。
+ *
+ * 用于需要在加载前自行设置缩放、并在重新加载后保持该缩放的内部窗口（如可视化导出）。
+ * 必须在窗口首次加载前调用：browser-window-created 钩子虽然已给窗口挂了同步监听，
+ * 但那些监听在 dom-ready / did-finish-load 时会检查此排除集合并跳过，
+ * 不会再改写调用方设置的缩放；setGlobalZoom 也会跳过该窗口。
+ */
+export function excludeFromGlobalZoom(target: BrowserWindow | null | undefined): void {
+  if (!target || target.isDestroyed()) return
+  noAppZoomWindows.add(target)
+}
+
 /** 让窗口跟随全局缩放：加载时套用 + 把 Ctrl+滚轮/捏合造成的「局部」缩放收敛为全局比例 */
 function registerZoomWindow(target: BrowserWindow): void {
   const wc = target.webContents

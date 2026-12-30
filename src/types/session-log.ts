@@ -38,6 +38,7 @@ export type SessionEventType =
   | 'visualization/write' // 聊天内 HTML 可视化：整份 HTML 按 revision/分块追加写入日志
   | 'assistant/search-status' // 服务端联网搜索状态（deepseek-responses web_search_call，仅 UI 保真）
   | 'context/compaction' // 上下文压缩（旧轮次摘要；deriveMessages 据此替换被覆盖区间）
+  | 'image/offload' // 图片卸载（较早图片改为只读路径文本；deriveMessages 据此不再发送该图片）
   | 'agent/status' // agent 生命周期状态（idle/running/stopping/disposed）
   | 'plan/write' // 执行计划整值写入（update_plan / exit_plan_mode；最后一条胜出）
   | 'goal/write' // 会话目标整值写入（create_goal / update_goal；最后一条胜出，null = 清除）
@@ -78,9 +79,9 @@ export interface SessionEventMap {
     error?: string
   }
   'turn/start': { turn: number }
-  'turn/end': { turn: number; reason: 'completed' | 'cancelled' | 'error' }
+'turn/end': { turn: number; reason: 'completed' | 'cancelled' | 'error' | 'max-tokens' }
   'step/start': { turn: number; step: number }
-  'step/end': { turn: number; step: number; toolCalls: number }
+  'step/end': { turn: number; step: number; toolCalls: number; finishReason?: string }
   'user/message': {
     content: string
     source?: string
@@ -209,10 +210,19 @@ export interface SessionEventMap {
     requestTokensAfter?: number
     /** 被替换掉的消息条数 */
     droppedMessages: number
-    /** 触发方式：主动阈值 / 溢出重试 / 用户手动 */
-    kind: 'auto' | 'overflow-retry' | 'manual'
+/** 触发方式：主动阈值 / 溢出重试 / 输出上限因上下文被调低后截断的压缩重试 / 用户手动 */
+kind: 'auto' | 'overflow-retry' | 'max-tokens-lowered' | 'manual'
     /** 生成摘要的模型（审计用） */
     model?: string
+  }
+  /**
+   * 图片卸载（对齐 DSH compaction-image-offload）：把较早的图片永久替换为路径引用，
+   * 后续请求 / 恢复 / 回放都不再发送该图片。以持久文件路径为键（同一路径只卸载一次）。
+   */
+  'image/offload': {
+    path: string
+    mime?: string
+    reason?: string
   }
   'agent/status': { status: string }
   /**
@@ -280,6 +290,8 @@ export type SessionEventPayload<K extends SessionEventType> = SessionEventMap[K]
 export interface DerivedMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
+  /** assistant 思考内容（Qwen3 / DeepSeek 等推理通道）；按路由能力决定是否回放，不进普通正文 */
+  reasoning?: string
   /** assistant 消息携带的工具调用（OpenAI 格式） */
   toolCalls?: Array<{ id: string; name: string; arguments: any }>
   /** tool 消息对应的调用 id */
@@ -295,6 +307,8 @@ export interface DerivedMessage {
   synthetic?: boolean
   /** 图片附件（data URL 数组；仅 user 消息使用，ai-core 会转成各 provider 的图片块） */
   images?: string[]
+  /** 工具图片的持久文件引用（仅 synthetic user 消息使用；用于图片卸载时记录路径） */
+  imageRefs?: Array<{ path: string; mime: string }>
 }
 
 /** 派生消息 + 它来源于哪条事件（供上下文压缩确定事件区间） */

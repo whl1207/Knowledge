@@ -14,6 +14,7 @@
   import hljs from 'highlight.js'
   import 'highlight.js/styles/nnfx-dark.min.css'
   import { normalizeMermaidSource } from '@/lib/markdown/mermaid-normalize'
+  import { MERMAID_FONT_FAMILY } from '@/lib/markdown/mermaid'
   // 内嵌图表（`![](图.drawio)`）：与浏览 / 可视编辑 / 导图共用同一套占位 + 回填（见 lib/markdown/drawioFigure）
   import { installDrawioImageRule, renderDrawioFigures } from '@/lib/markdown/drawioFigure'
   import { preprocessMath as sharedPreprocessMath } from '@/lib/markdown/render'
@@ -34,6 +35,7 @@ import { sanitizeHtml } from '@/lib/markdown/sanitizeHtml'
     startOnLoad: false,
     securityLevel: 'loose',
     theme: 'default',
+    fontFamily: MERMAID_FONT_FAMILY,
     flowchart: { htmlLabels: true }
   })
 

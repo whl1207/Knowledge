@@ -19,7 +19,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as fs from 'node:fs'
 import { app } from 'electron'
@@ -67,6 +66,7 @@ import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
 import { PLAN_REVIEW_ID_PREFIX, parsePlanReviewReply, isPlanReviewId, type PlanReviewOutcome } from '@/shared/agentPlanReview'
 import { normalizeAgentRunResult, type AgentRunResult } from '@/lib/plugin/agentContract'
 import { decideTruncationContinue } from '@/shared/truncation'
+import { estimateRequestInputTokens, fitOutputCap } from '@/shared/outputTokens'
 import { agentSessionSignature, canResumeSessionStart } from '@/shared/agentSession'
 import { classifyLlmFailure, effectiveRetryDelayMs, parseHttpStatus } from '@/shared/llmRetry'
 import { isImageUnsupportedError, modelSupportsVision } from '@/shared/visionSupport'
@@ -182,9 +182,10 @@ function authHeaders(apiKey?: string): Record<string, string> {
 }
 
 /** 把日志派生的消息转换为 OpenAI 风格消息（tool_calls / tool_call_id） */
-function toOpenAIMessage(m: DerivedMessage): any {
+function toOpenAIMessage(m: DerivedMessage, replayReasoning = false): any {
   const out: any = { role: m.role, content: m.content }
   if (m.role === 'assistant' && m.toolCalls?.length) out.tool_calls = m.toolCalls
+  if (replayReasoning && m.role === 'assistant' && m.reasoning && m.reasoning.trim()) out.reasoning_content = m.reasoning
   if (m.role === 'tool') out.tool_call_id = m.toolCallId
   // 图片只随 user 消息进入请求（历史里的工具截图由 session-log 合成 synthetic user 消息）
   if (m.role === 'user' && m.images?.length) out.images = m.images
@@ -207,7 +208,8 @@ function saveToolImage(sessionId: string, img: ToolImage): SavedToolImage | null
     const mime = /^image\/(png|jpeg|webp|gif)$/.test(String(img.mime)) ? String(img.mime) : 'image/jpeg'
     const ext = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1]
     const safeId = String(sessionId || 'agent').replace(/[^a-zA-Z0-9_-]/g, '_')
-    const dir = join(tmpdir(), 'aikm-tool-images', safeId)
+  // 持久附件：工具截图不再落到系统临时目录，避免重启/清理后会话日志里的图片路径失效。
+  const dir = join(app.getPath('userData'), 'attachments', 'tool-images', safeId)
     fs.mkdirSync(dir, { recursive: true })
     const file = join(dir, `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`)
     fs.writeFileSync(file, Buffer.from(img.data, 'base64'))
@@ -475,6 +477,16 @@ const SELFHOSTED_PROVIDERS = new Set(['ollama', 'lmstudio', 'custom'])
  * 此时应当明确告知用户（而不是继续烧 token 或静默结束）。
  */
 const MAX_LENGTH_CONTINUES = 3
+
+/**
+ * 输出上限被上下文调低（fitOutputCap）导致的截断：丢弃这条截断回复、压缩历史并重发。
+ * 对齐 DSH compaction-basic 的「回复放不下时」：默认只重试 1 次（maxOverflowRetries=1），
+ * 没有可压缩历史时退回普通截断处理，避免无限压缩重试。
+ */
+const MAX_LOWERED_CAP_COMPACT_RETRIES = 1
+
+/** 图片卸载时保留的最近工具图片数；其余较早图片改为持久路径文本引用（对齐 DSH 图片卸载思路） */
+const IMAGE_OFFLOAD_KEEP_RECENT = 4
 
 /**
  * `finish_reason=length` 时，**带工具调用**的一步最多重试几次。
@@ -753,6 +765,15 @@ class AgentImpl implements AgentControl {
   /** 相同工具 + 相同参数的连续调用计数（循环卫生守卫；每 turn 重置） */
   private repeatKey = ''
   private repeatCount = 0
+  /** 本步实际发送的 max_tokens 是否因剩余上下文不足而被拟合调低 */
+  private lastStepMaxTokensLowered = false
+  /**
+   * 是否回放历史 assistant.reasoning（作为 reasoning_content）。
+   * 默认只对 OpenAI 兼容的 custom / gpustack 开启（例如 vLLM/Qwen）；官方 OpenAI/Azure/
+   * DeepSeek 接口和 Ollama/LM Studio 的消息格式不同，保持不回放。若网关拒绝该字段，
+   * 本会话会关闭回放并重发一次（见 runStepInner 的 400 兜底）。
+   */
+  private reasoningReplayEnabled = false
   /**
    * 本 turn 冻结的工具定义（P2）：turn 开始时解析一次，运行中注册 / 设置变化
    * 不会改变本 turn 模型可见 schema 与可执行集合；下个 turn 再重新解析。
@@ -766,6 +787,7 @@ class AgentImpl implements AgentControl {
     bindAgentChatLog(this.id, options.chatId)
     this.options = { ...options, sessionId: this.id, resume: false }
     this.sessionSignature = agentSessionSignature(options)
+    this.reasoningReplayEnabled = this.supportsReasoningReplay()
     // 估算校准系数的初始值：渲染层按「来源 + 模型」记住上次实测值（本地后端 tokenizer 偏差可达 ±30%）
     this.tokenScale = clampTokenScale(options.tokenScale)
     if (init.resume) {
@@ -1142,6 +1164,10 @@ class AgentImpl implements AgentControl {
     this.maxTokensBoost = 0
     // 本 turn 因输出截断而跳过工具调用的次数（见 MAX_TRUNCATED_TOOL_SKIPS）
     let truncatedToolSkips = 0
+    // 被上下文调低输出上限后的「压缩并重发」次数（对齐 DSH maxOverflowRetries=1）
+    let loweredCapCompactions = 0
+    // 本轮是否以输出达到上限（max-tokens）收尾；用于 turn/end 原因与目标轮暂停
+    let endedByTruncation = false
     // 循环轮数：由渲染进程按唯一数据源（store.generalAgentMaxSteps / preset.maxSteps）注入；
     // 0 / 未配置 = 不设上限（对齐 DSH），正数才限制。
     const maxSteps = Number(this.options.maxSteps) > 0 ? Number(this.options.maxSteps) : 0
@@ -1229,12 +1255,43 @@ class AgentImpl implements AgentControl {
         }
 
         if (this.turnController.signal.aborted) break
+        this.lastFinishReason = result.finishReason || ''
+
+        // DSH compaction-basic「回复放不下时」：如果这次是被上下文拟合调低的输出上限截断，
+        // 这条截断回复不进入模型历史（DSH 丢弃后已压缩历史再重发）。保留已流式展示的片段
+        // 供界面/审计查看，但 deriveEntries 会忽略 assistant/chunk，模型看不到。
+        // 先压缩再重试；压缩失败或没有可压缩历史则回退到普通截断续跑逻辑。
+        if (this.lastFinishReason === 'length' && this.lastStepMaxTokensLowered
+          && this.options.contextCompact !== false
+          && loweredCapCompactions < MAX_LOWERED_CAP_COMPACT_RETRIES) {
+          this.flushAssistantChunks()
+          this.flushUiChunks()
+          const compacted = await this.compact('max-tokens-lowered')
+          if (compacted) {
+            loweredCapCompactions++
+            // 关闭本次被丢弃 attempt 的 step；不回灌 assistant/message，避免污染模型历史
+            sessionLog.append(this.id, 'step/end', { turn, step, toolCalls: 0, finishReason: this.lastFinishReason })
+            this.emit('agent/step-end', {
+              turn,
+              step,
+              toolCalls: 0,
+              usage: result.usage,
+              tokenScale: this.tokenScale,
+              genMs,
+              ttftMs: result.ttftMs,
+            })
+            const message = '输出上限被上下文调低导致截断：已丢弃这条截断回复，并压缩较早对话后重试'
+            this.emit('agent/notice', { kind: 'truncated-continue', message })
+            console.warn(`[agent] ${this.id} ${message}`)
+            continue
+          }
+          console.warn(`[agent-compact] ${this.id} 输出上限调低导致截断，但压缩未成功（可压缩历史不足或摘要失败），回退普通截断处理`)
+        }
         // 归一化工具调用 arguments（GPUStack qwen3_xml 常给多层转义畸形 JSON），
         // 入日志/回传前解析为干净单层 JSON 字符串，避免下一轮回传 vLLM 时 400 Extra data；
         // 最终 payload 丢参/截断时用本步流式原文兜底（否则工具会拿空参数执行）
         const norm = normalizeToolCalls(result.toolCalls, (callId) => this.streamedArgs.get(callId))
         const cleanCalls = norm.calls
-        this.lastFinishReason = result.finishReason || ''
         if (norm.recovered.length) {
           console.warn(`[agent] 工具参数已用流式原文兜底（callId=${norm.recovered.join(',')}）：最终 tool_calls 缺失/截断参数`)
         }
@@ -1263,9 +1320,12 @@ class AgentImpl implements AgentControl {
             const curMax = Number(this.options.llmConfig?.max_tokens ?? this.options.config?.max_tokens ?? 0) || 0
             this.maxTokensBoost = Math.min(32768, Math.max(this.maxTokensBoost, curMax + 8192, 16384))
             const notice = truncatedGiveUp
-              ? `输出连续 ${MAX_TRUNCATED_TOOL_SKIPS} 次被 max_tokens 截断，已停止派发工具调用。请拆分任务（大文件分段写入）或调高 max_tokens 后重试。`
+              ? `输出连续 ${MAX_TRUNCATED_TOOL_SKIPS} 次被 max_tokens 截断，已停止派发工具调用。请拆分任务（大文件分段写入）、开启新会话，或换上下文窗口更大的模型后重试。`
               : `模型输出被 max_tokens 截断：本步 ${cleanCalls.length} 个工具调用均未执行，已提示模型缩小单次提交量。`
-            this.emit('agent/notice', { kind: 'truncated-tool-calls', message: notice })
+            this.emit('agent/notice', {
+              kind: truncatedGiveUp ? 'truncated-giveup' : 'truncated-tool-calls',
+              message: notice,
+            })
             // DSH 的语义：max-tokens 是「本轮输出空间用尽」的终止原因，不是会话错误。
             // 这里只提示、不把 agent 置为 error；会话保持可继续，用户/父代理可以再发「继续」。
             // 已经为本步抬高了 maxTokens 预算（见 maxTokensBoost），下一轮会带着更大预算重试。
@@ -1287,7 +1347,7 @@ class AgentImpl implements AgentControl {
           }
         }
 
-        sessionLog.append(this.id, 'step/end', { turn, step, toolCalls: toolCallsCount })
+        sessionLog.append(this.id, 'step/end', { turn, step, toolCalls: toolCallsCount, finishReason: this.lastFinishReason })
         this.emit('agent/step-end', {
           turn,
           step,
@@ -1309,6 +1369,7 @@ class AgentImpl implements AgentControl {
         const truncation = decideTruncationContinue({
           finishReason: this.lastFinishReason,
           contentChars: result.content.trim().length,
+          reasoningChars: (result.reasoning || '').trim().length,
           toolCallCount: toolCallsCount,
           hasPendingSteer: !!pendingSteer,
           continuesSoFar: lengthContinues,
@@ -1322,15 +1383,23 @@ class AgentImpl implements AgentControl {
           })
         } else if (truncation.gaveUp) {
           // 达到上限仍被截断：明确告知（不静默），让用户知道任务可能不完整
-          const message = `模型输出连续 ${MAX_LENGTH_CONTINUES} 次被 max_tokens 截断，已停止续跑（任务可能未完成）。`
-            + '建议：调高 max_tokens / 换上下文窗口更大的模型，或把任务拆小。'
+          const message = `模型输出连续 ${MAX_LENGTH_CONTINUES} 次被 max_tokens 截断，已停止自动续跑（任务可能未完成；已生成的内容 / 思考已保留在对话中）。`
+            + '建议：换上下文窗口更大的模型、把任务拆小，或开启新会话。'
           this.emit('agent/notice', { kind: 'truncated-giveup', message })
+          console.warn(`[agent] ${this.id} ${message}`)
+        } else if (truncation.truncated && toolCallsCount === 0 && !pendingSteer
+          && result.content.trim().length === 0 && !(result.reasoning || '').trim().length) {
+          // 被截断但本步连思考都没产出：不重试（避免空转烧 token），但必须明确告知用户，
+          // 对齐 DSH 的 turn-max-tokens 提示；turn 本身正常结束，不标记为执行错误。
+          const message = '模型输出在达到上限时结束，但本步没有产出正文或工具调用。可发送“继续”，或开启新会话 / 换上下文窗口更大的模型后再试。'
+          this.emit('agent/notice', { kind: 'truncated-empty', message })
           console.warn(`[agent] ${this.id} ${message}`)
         }
         // 一旦这一步不再被截断，额度复位（后续新的截断重新享有完整额度）
         if (!truncation.truncated) {
           lengthContinues = 0
           this.maxTokensBoost = 0
+          loweredCapCompactions = 0
         }
 
         // 续跑时不给新的 user 内容：被截断的那半截内容已在历史里（assistant 消息），
@@ -1339,10 +1408,11 @@ class AgentImpl implements AgentControl {
         // 但连续多次仍撞上限（truncatedGiveUp）时不再继续，避免无意义地重试。
         owesWork = (!truncatedGiveUp && toolCallsCount > 0) || !!pendingSteer || truncation.shouldContinue
         item = pendingSteer
+        endedByTruncation = !owesWork && (this.lastFinishReason === 'length' || truncatedGiveUp)
 
         // Goal round driver：本轮已经没有工具调用 / 排队输入，但目标仍未完成 → 自动推进下一轮。
         // 只在 active 且还有轮次预算时继续；达到上限则暂停，交给用户决定。
-        if (!owesWork && !aborted && !truncatedGiveUp) {
+        if (!owesWork && !aborted && !truncatedGiveUp && !endedByTruncation) {
           const goal = getAgentGoal(this.id)
           if (goal && goal.status === 'active' && goal.armed !== false) {
             if (goal.rounds >= goal.maxRounds) {
@@ -1362,6 +1432,20 @@ class AgentImpl implements AgentControl {
                 this.send(goalRoundPrompt(next), 'goal')
               }
             }
+          }
+        } else if (!owesWork && !aborted && endedByTruncation) {
+          // 对齐 DSH goal-round-driver：turn 因 max-tokens 结束时取消自动推进。
+          // 此处仅暂停 active goal 并告知用户，不把会话标记成错误；用户可发送“继续”或手动恢复目标。
+          const goal = getAgentGoal(this.id)
+          if (goal && goal.status === 'active' && goal.armed !== false) {
+            const message = '目标因模型输出达到上限（max-tokens）而已暂停自动推进；可发送“继续”或处理后恢复目标。'
+            setAgentGoal(this.id, {
+              status: 'blocked',
+              armed: false,
+              blockedReason: { code: 'max-tokens', message },
+            })
+            this.emit('agent/notice', { kind: 'goal-stopped', message })
+            console.warn(`[agent] ${this.id} ${message}`)
           }
         }
       }
@@ -1420,7 +1504,7 @@ class AgentImpl implements AgentControl {
       // 流式正文还没合并落盘（取消 / 抛错 / 只在末尾产出）时补一条，避免回放缺正文
       this.flushAssistantChunks()
       this.flushUiChunks()
-      const reason = wasAborted ? 'cancelled' : 'completed'
+      const reason = wasAborted ? 'cancelled' : (endedByTruncation ? 'max-tokens' : 'completed')
       sessionLog.append(this.id, 'turn/end', { turn, reason })
       this.emit('agent/turn-end', { turn, reason })
       // 后台任务收尾：取消/异常 → 标记取消或失败；正常 → 完成
@@ -1539,6 +1623,36 @@ class AgentImpl implements AgentControl {
   }
 
   /**
+   * 图片卸载（对齐 DSH compaction-image-offload）：上下文吃紧时，把较早的工具图片
+   * 永久替换为带只读路径的文本引用，只保留最近 keepRecent 张。
+   * 决策写成会话日志 `image/offload` 事件，后续请求 / 恢复 / 回放保持一致；
+   * 模型仍可用 read_image 按路径重新查看被卸载的图片。
+   */
+  private offloadOldImages(entries: DerivedEntry[], keepRecent = IMAGE_OFFLOAD_KEEP_RECENT): number {
+    const refs: Array<{ path: string; mime: string }> = []
+    for (const { msg } of entries) {
+      if (msg.role !== 'user' || !msg.imageRefs?.length) continue
+      for (const ref of msg.imageRefs) {
+        if (ref?.path) refs.push(ref)
+      }
+    }
+    if (refs.length <= keepRecent) return 0
+    const seen = new Set<string>()
+    let count = 0
+    for (const ref of refs.slice(0, refs.length - keepRecent)) {
+      if (seen.has(ref.path)) continue
+      seen.add(ref.path)
+      sessionLog.append(this.id, 'image/offload', {
+        path: ref.path,
+        ...(ref.mime ? { mime: ref.mime } : {}),
+        reason: 'context-budget',
+      })
+      count++
+    }
+    return count
+  }
+
+  /**
    * 构建本 step 的请求消息（async：可能在请求前触发上下文压缩）。
    * 顺序：先落盘本 step 输入 →（预算检查）必要时压缩旧轮次 → 从日志派生请求消息。
    */
@@ -1578,7 +1692,19 @@ class AgentImpl implements AgentControl {
     }
     // 上下文压缩（P0）：请求前预算检查，达到阈值即压缩旧轮次（写日志 → 重新派生）
     if (this.options.contextCompact !== false) {
-      const budget = this.requestBudget(entries)
+      let budget = this.requestBudget(entries)
+      if (budget.level === 'compact') {
+        // 先卸载较早的工具图片（保留最近几张）：用路径文本换回真实上下文空间，
+        // 往往不需要立刻摘要；被卸载图片仍可通过 read_image 重新查看。
+        const offloaded = this.offloadOldImages(entries)
+        if (offloaded > 0) {
+          entries = sessionLog.deriveEntries(this.id)
+          // 真实用量锚点含旧图片 token，卸载后失效；下一次请求用真实计数重新建立
+          this.tokenAnchor = null
+          budget = this.requestBudget(entries)
+          console.info(`[agent-compact] ${this.id} 已卸载 ${offloaded} 张较早工具图片（保留最近 ${IMAGE_OFFLOAD_KEEP_RECENT} 张），占用降到 ${(budget.ratio * 100).toFixed(1)}%`)
+        }
+      }
       if (budget.level === 'compact') {
         console.info(`[agent-compact] ${this.id} 占用约 ${(budget.ratio * 100).toFixed(0)}%（${budget.used}/${budget.limit} tokens，估算×${this.tokenScale.toFixed(2)}${this.tokenAnchor ? '，以真实用量为锚点' : ''}）→ 先剪枝，再决定是否摘要`)
         // ① 先剪枝（对齐 DSH 的 tool-result-pruner）：不调模型，常常能直接把占用拉回阈值内
@@ -1644,8 +1770,9 @@ class AgentImpl implements AgentControl {
   /** 日志派生条目 → 请求消息（附图按「真实 user 消息序号」挂回；压缩摘要不计入序号） */
   private toRequestMessages(entries: DerivedEntry[]): any[] {
     let userSeq = 0
+    const replayReasoning = this.shouldReplayReasoning()
     const msgs = entries.map(({ msg }) => {
-      const out = toOpenAIMessage(msg)
+      const out = toOpenAIMessage(msg, replayReasoning)
       // 压缩检查点：模型看到的是「前导语 + <compacted-summary>」；界面里仍显示纯摘要
       if (msg.compacted && typeof out.content === 'string') {
         out.content = renderCompactedCheckpoint(out.content)
@@ -1672,6 +1799,16 @@ class AgentImpl implements AgentControl {
     const items = msgs.map((m) => ({ role: m.role, content: typeof m.content === 'string' ? m.content : '' }))
     const pruned = pruneToolResults(items, { keepRecent: PRUNE_KEEP_RECENT })
     return msgs.map((m, i) => (pruned.items[i] === items[i] ? m : { ...m, content: pruned.items[i].content }))
+  }
+
+  /** 当前路由是否属于支持 OpenAI reasoning_content 回放的本地/兼容网关 */
+  private supportsReasoningReplay(): boolean {
+    const provider = String(this.options.provider || '')
+    return provider === 'custom' || provider === 'gpustack'
+  }
+
+  private shouldReplayReasoning(): boolean {
+    return this.reasoningReplayEnabled && this.supportsReasoningReplay()
   }
 
   /** 真实 user 消息条数（压缩摘要/工具图片合成消息不计） */
@@ -1714,6 +1851,7 @@ class AgentImpl implements AgentControl {
         role: msg.role,
         // 与 toRequestMessages 保持同口径：压缩检查点按"前导语 + 标签"估算
         content: msg.compacted ? renderCompactedCheckpoint(msg.content) : msg.content,
+        reasoning: this.shouldReplayReasoning() ? msg.reasoning : undefined,
         toolCalls: msg.toolCalls,
       }
       if (msg.role === 'user' && !msg.compacted && !msg.synthetic) {
@@ -1768,7 +1906,7 @@ class AgentImpl implements AgentControl {
     return lines.join('\n')
   }
 
-  private async compact(kind: 'auto' | 'overflow-retry' | 'manual'): Promise<boolean> {
+  private async compact(kind: 'auto' | 'overflow-retry' | 'max-tokens-lowered' | 'manual'): Promise<boolean> {
     if (this.compacting) return false
     this.compacting = true
     try {
@@ -1777,7 +1915,7 @@ class AgentImpl implements AgentControl {
       const items = pruneToolResults(this.toBudgetEntries(entries), { keepRecent: PRUNE_KEEP_RECENT }).items
       // 溢出恢复要更狠：服务端已经明确说"超窗"了，还按常规保留 16% 尾部多半压不够，
       // 只会把重试次数耗完（对齐 DSH 的 overflow 路径：绕过常规策略、一次削掉最大的平衡头部）。
-      const aggressive = kind === 'overflow-retry'
+      const aggressive = kind === 'overflow-retry' || kind === 'max-tokens-lowered'
       const schemaTokens = estimateToolSchemaTokens(this.visibleTools())
       // DSH 的保留预算口径：(`窗口 − 预留输出`) × retainRatio，工具 schema 不参与保留基准
       // （schema 只影响触发阈值里的余量计算；见 compactThresholdTokens）。
@@ -1855,7 +1993,13 @@ class AgentImpl implements AgentControl {
         requestTokensAfter: postCompactionTokens,
         droppedMessages: dropped.length,
         kind,
-        model: String((this.options.llmConfig?.model || this.options.config?.model || '') || '') || undefined,
+        model: String(
+          this.options.compactLlm?.llmConfig?.model
+          || this.options.compactLlm?.config?.model
+          || this.options.llmConfig?.model
+          || this.options.config?.model
+          || ''
+        ) || undefined,
       })
       console.info(`[agent-compact] ${this.id} 已压缩 ${dropped.length} 条消息（约 ${tokensBefore} tokens → 摘要 ${summary.length} 字符，请求约 ${requestTokensBefore} → ${postCompactionTokens} tokens，kind=${kind}）`)
       // 历史被重写：真实用量锚点与「本次请求估算」都失效（条目序号对不上），由下一次请求重新建立
@@ -1885,9 +2029,12 @@ class AgentImpl implements AgentControl {
    * - provider 报超长时缩小输入重试；输出被 max_tokens 截断时进一步缩小输入、腾出输出空间重试；
    * - 全部失败才返回空串，由 compact() 用确定性索引兜底，绝不让超限直接中断会话。
    */
-  private async summarizeItems(items: BudgetMessage[], kind: 'auto' | 'overflow-retry' | 'manual' = 'auto'): Promise<string> {
-    const window = Number(this.options.contextLimit) || 0
-    const cfg: any = this.options.llmConfig || {}
+  private async summarizeItems(items: BudgetMessage[], kind: 'auto' | 'overflow-retry' | 'max-tokens-lowered' | 'manual' = 'auto'): Promise<string> {
+    // 独立摘要模型（DSH compaction-basic 的 summarizationProvider/Model）：只影响旁路摘要请求；
+    // 上下文预算口径仍用主对话窗口，摘要请求自身则用摘要模型的窗口拟合输出上限。
+    const summaryRoute = this.options.compactLlm
+    const window = Number(summaryRoute?.contextLimit) || Number(this.options.contextLimit) || 0
+    const cfg: any = summaryRoute?.llmConfig || this.options.llmConfig || {}
     const configuredCap = Number(cfg.maxTokens ?? cfg.max_tokens ?? this.options.config?.max_tokens ?? 8192) || 8192
     const baseMax = Math.max(1024, Math.min(8192, configuredCap))
     // 保留位于队首的旧检查点（多级压缩时它是更早上下文的唯一载体）；省略只从其余旧消息开始。
@@ -1938,9 +2085,9 @@ class AgentImpl implements AgentControl {
         const res = await runLlmOnceDetailed({
           prompt,
           systemPrompt: COMPACT_SYSTEM_PROMPT,
-          provider: this.options.provider,
-          config: this.options.config,
-          llmConfig: { ...this.options.llmConfig, maxTokens: cap, max_tokens: cap },
+          provider: summaryRoute?.provider || this.options.provider,
+          config: summaryRoute?.config || this.options.config,
+          llmConfig: { ...(summaryRoute?.llmConfig || this.options.llmConfig), maxTokens: cap, max_tokens: cap },
           label: '上下文压缩',
           onAssistantDelta: (chars) => {
             const now = Date.now()
@@ -1977,6 +2124,17 @@ class AgentImpl implements AgentControl {
         }
         console.warn('[agent-compact] 摘要生成失败，改用无 LLM 兜底摘要:', msg)
         break
+      }
+    }
+    if (!lastText && summaryRoute) {
+      // 独立摘要模型不可用 / 未产出摘要 → 回退主模型再试一次（DSH 的压缩模型回退思路）
+      const savedRoute = this.options.compactLlm
+      this.options.compactLlm = undefined
+      try {
+        console.warn('[agent-compact] 独立摘要模型未生成可用摘要，回退主模型重试')
+        return await this.summarizeItems(items, kind)
+      } finally {
+        this.options.compactLlm = savedRoute
       }
     }
     return lastText
@@ -2210,11 +2368,34 @@ class AgentImpl implements AgentControl {
     // 仅限制在 32768 内，避免超过模型/网关输出上限直接 400。
     if (this.maxTokensBoost > 0) {
       const current = Number(llmConfig.max_tokens) || 0
-      llmConfig.max_tokens = Math.min(32768, Math.max(current, this.maxTokensBoost))
+      // 只抬高较小的输出上限；统一默认值已是 256000 时绝不能反过来压到 32768
+      // （旧写法 Math.min(32768, Math.max(current, boost)) 会把任何 >32768 的配置压回 32768）。
+      llmConfig.max_tokens = Math.max(current, Math.min(32768, this.maxTokensBoost))
     }
     const signal = this.turnController?.signal
     const tools = this.visibleTools()
     let stepUsage: AgentStepUsage | undefined
+
+    // 按本次请求真正可用的上下文空间拟合输出上限（对齐 DSH 的 fitOutputCap）：
+    // 配置的 max_tokens 只是上限，不能原样发给一个输入已经接近窗口的请求——否则服务端会用
+    // 400 拒绝，旧逻辑再把它一路减半到 4096，最后可能全部被思考吃掉并误报执行错误。
+    // 余量（剩余空间的 1/4，最多 32K）留给 tokenizer 估算误差；上下文未知时保持原值。
+    this.lastStepMaxTokensLowered = false
+    {
+      const configuredMax = Number(llmConfig.max_tokens) || 0
+      const windowTokens = Number(this.effectiveWindowTokens) > 0
+        ? Number(this.effectiveWindowTokens)
+        : Number(this.options.contextLimit) || 0
+      if (configuredMax > 0 && windowTokens > 0) {
+        const inputTokens = Math.ceil(estimateRequestInputTokens(messages, tools) * this.tokenScale)
+        const fitted = fitOutputCap(configuredMax, windowTokens, inputTokens)
+        if (fitted && fitted < configuredMax) {
+          llmConfig.max_tokens = fitted
+          this.lastStepMaxTokensLowered = true
+          console.info(`[agent] ${this.id} 输出上限按上下文拟合：${configuredMax} → ${fitted}（窗口 ${windowTokens}，估算输入 ${inputTokens}，tokenScale ${this.tokenScale.toFixed(2)}）`)
+        }
+      }
+    }
 
     // 凭据接缝（路线图 2.3）：配置可只存 apiKeyRef（引用名），请求前由主进程
     // 从受保护的 credentials.json 解析明文；内联 api_key 保持向后兼容。
@@ -2420,7 +2601,7 @@ class AgentImpl implements AgentControl {
         await p
         // 空流重试：200 但整轮未产出任何内容/工具/推理——远程自托管服务在高并发下可能被
         // 静默丢弃直接返回空流；云端偶发也会这样。空响应没有计费/副作用风险，所有 provider 都可重试。
-        if (!content && toolCalls.length === 0 && !reasoning && attempt < MAX_LLM_RETRY - 1) {
+        if (!content && toolCalls.length === 0 && !reasoning && finishReason !== 'length' && attempt < MAX_LLM_RETRY - 1) {
           const failure = classifyLlmFailure({ message: 'empty response', name: 'EmptyResponse' })
           const delay = effectiveRetryDelayMs(attempt, failure, { baseMs: 500, maxMs: 10_000 })
           sessionLog.append(this.id, 'llm/retry', {
@@ -2438,7 +2619,7 @@ class AgentImpl implements AgentControl {
         console.info(`[agent-result] ${this.id} provider=${provider} tools=${tools.length} attempt=${attempt} content=${(content || '').length} toolCalls=${toolCalls.length} reasoning=${(reasoning || '').length} finish=${finishReason || '-'} usage=${stepUsage ? (stepUsage.totalTokens ?? (stepUsage.promptTokens + stepUsage.completionTokens)) : '-'}`)
         if (finishReason === 'length') {
           // 被 max_tokens / 模型上下文截断：正文可能为空或不完整，明确告警而不是静默当作正常完成
-          console.warn(`[agent] LLM 输出被截断（finish_reason=length，provider=${provider}，正文 ${(content || '').length} 字符）：请增大 max_tokens，或在本地推理服务中提高模型加载的上下文长度`)
+          console.warn(`[agent] LLM 输出被截断（finish_reason=length，provider=${provider}，正文 ${(content || '').length} 字符）：请提高模型加载的上下文长度，或开启新会话 / 把任务拆小`)
         }
         return {
         content,
@@ -2453,9 +2634,33 @@ class AgentImpl implements AgentControl {
         // 仅当失败前未产出任何内容（内容/工具/推理均为空）时重试——
         // 已产出内容说明已写入会话日志，重试会导致模型历史重复
         const clean = content === '' && toolCalls.length === 0 && !reasoning
+        const failureStatus = Number(err?.status) || parseHttpStatus(msg)
+        // 有些 OpenAI 兼容网关不接受 assistant.reasoning_content：仅在「干净失败 + 400 + 本次确实带了回放」
+        // 时关闭回放并重发一次；不会掩盖后续真实的 400（重发后仍失败会照常抛出）。
+        if (clean && failureStatus === 400 && this.reasoningReplayEnabled
+          && messages.some((m: any) => m?.role === 'assistant'
+            && typeof m?.reasoning_content === 'string' && m.reasoning_content.trim())) {
+          this.reasoningReplayEnabled = false
+          messages = messages.map((m: any) => {
+            if (!m || m.role !== 'assistant' || m.reasoning_content === undefined) return m
+            const { reasoning_content: _dropped, ...rest } = m
+            return rest
+          })
+          // 这一轮的实际 prompt 已不含 reasoning_content，预算估算不再可信，跳过本次校准
+          this.lastRequestEstimate = 0
+          sessionLog.append(this.id, 'llm/retry', {
+            attempt: attempt + 1,
+            code: 'reasoning_replay_unsupported',
+            delayMs: 0,
+            provider,
+            error: msg.slice(0, 500),
+          })
+          console.warn(`[agent] 服务端不接受 reasoning_content 回放，已关闭本会话回放并重试一次: ${msg.slice(0, 200)}`)
+          continue
+        }
         const failure = classifyLlmFailure({
           message: msg,
-          status: Number(err?.status) || undefined,
+          status: failureStatus,
           retryAfter: err?.retryAfter,
           name: String(err?.name || ''),
         })
@@ -2530,7 +2735,7 @@ class AgentImpl implements AgentControl {
         ? '请把程序拆成多次调用、每次只做少量步骤后重试。'
         : '请缩短单次提交的内容，拆成多次调用后重试。'
     return `${head}${rawLen ? `（收到 ${rawLen} 字符）` : ''}${advice}`
-      + (giveUp ? '若反复出现，请调高 max_tokens 或改用输出上限更大的模型。' : '')
+        + (giveUp ? '若反复出现，请开启新会话或换上下文窗口更大的模型。' : '')
   }
 
   /**
@@ -2641,7 +2846,7 @@ class AgentImpl implements AgentControl {
         + `原文开头「${head}」${tail ? `…结尾「${tail}」` : ''}${omitted ? '（中间部分已省略）' : ''}。`
         + '本次调用未执行（没有写入任何文件）。请缩短一次提交的内容后重试：大文件分段写入——先写骨架，再用 replace_in_file 在末尾逐段追加'
         + '（例如一次 run_code 只做少量步骤）；并确保 JSON 字符串内的换行/引号已正确转义。'
-        + '若反复出现，请调高 max_tokens 或改用输出上限更大的模型。'
+        + '若反复出现，请开启新会话或换上下文窗口更大的模型。'
       const callSeq = sessionLog.append(this.id, 'tool/call', {
         callId,
         name,

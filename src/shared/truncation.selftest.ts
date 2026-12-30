@@ -1,7 +1,7 @@
 /**
  * truncation.selftest.ts — `finish_reason=length` 截断续跑判定自测（纯计算）
  *
- * 覆盖六个判定分支与边界：非 length、零产出、有工具调用、有 steer、
+ * 覆盖各判定分支与边界：非 length、零产出、仅思考而正文为空、有工具调用、有 steer、
  * 额度未满、额度用尽、额度复位语义、非法入参。
  *
  * 用法：`npm run test:selftest`
@@ -20,6 +20,7 @@ function base(over: Partial<TruncationDecisionInput> = {}): TruncationDecisionIn
   return {
     finishReason: 'stop',
     contentChars: 100,
+    reasoningChars: 0,
     toolCallCount: 1,
     hasPendingSteer: false,
     continuesSoFar: 0,
@@ -57,6 +58,19 @@ export function runTruncationSelfTest(): TruncationCase[] {
     add('截断 + 零产出 → 不续跑（不浪费调用）', d.truncated && !d.shouldContinue && !d.gaveUp)
     const whitespace = decideTruncationContinue(base({ finishReason: 'length', contentChars: 0, toolCallCount: 0 }))
     add('截断 + 只有空白（trim 后为 0）→ 不续跑', !whitespace.shouldContinue)
+  }
+
+  // 4b. 截断在纯思考阶段（正文为空、只有思考）：思考已写入历史，应允许续跑接出正文
+  {
+    const d = decideTruncationContinue(base({
+      finishReason: 'length', contentChars: 0, reasoningChars: 5_000, toolCallCount: 0,
+    }))
+    add('截断 + 只有思考 + 无工具 → 续跑并保留额度语义', d.truncated && d.shouldContinue && !d.gaveUp)
+    const atLimit = decideTruncationContinue(base({
+      finishReason: 'length', contentChars: 0, reasoningChars: 5_000, toolCallCount: 0,
+      continuesSoFar: 3, maxContinues: 3,
+    }))
+    add('截断 + 仅思考且额度用尽 → 放弃并提示', !atLimit.shouldContinue && atLimit.gaveUp && atLimit.truncated)
   }
 
   // 5. 截断但本步有工具调用：交给"工具调用欠一次请求"的既有路径，不重复驱动

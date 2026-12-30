@@ -14,6 +14,8 @@
 
 import { AIUtils as AICore, normalizeReasoning, type ContextWindowProbe, type LmStudioModelInfo, type OllamaModelInfo, type OllamaLoadedModel } from '@/shared/ai-core'
 import { deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
+import { estimateRequestInputTokens, fitOutputCap } from '@/shared/outputTokens'
+import { getTokenScale, resolveLimitFor } from '@/lib/contextUsage'
 
 import { getPlatform, hasCapability } from '@/platform'
 import { aikmDsh } from '@/lib/aikmIpc'
@@ -473,6 +475,51 @@ export class AIUtils {
   static async sendChat(provider: string, config: any, llmConfig: any, messages: any[], options?: any): Promise<string> {
     const cfg = config || {}
     const apiKey = await resolveApiKey(cfg)
+    // 所有 sendChat 调用统一补全上下文窗口（store 显式传入时优先）：
+    // 最大令牌数已从设置中移除，不能再假设每个调用方都手动传了 context_window。
+    if (llmConfig && !(Number(llmConfig.context_window) > 0)) {
+      try {
+        const type = normalizeLlmType(String(provider || llmConfig.type || ''))
+        const model = String(cfg.model || llmConfig.model || '')
+        let customSourceIndex: number | undefined
+        if (type === 'custom') {
+          const sources = Array.isArray(llmConfig.custom?.sources) ? llmConfig.custom.sources : []
+          const byId = cfg?.id !== undefined && cfg?.id !== null
+            ? sources.findIndex((s: any) => String(s?.id) === String(cfg.id))
+            : -1
+          const active = Number(llmConfig.custom?.activeIndex)
+          customSourceIndex = byId >= 0 ? byId : (Number.isFinite(active) && active >= 0 ? active : 0)
+        }
+        const limit = Number(resolveLimitFor(llmConfig, {
+          provider: type,
+          model,
+          ...(customSourceIndex !== undefined ? { customSourceIndex } : {}),
+        }).limit) || 0
+        if (limit > 0) {
+          const scale = getTokenScale(type, model)
+          llmConfig = {
+            ...llmConfig,
+            context_window: limit,
+            token_scale: Number(llmConfig.token_scale) > 0 ? Number(llmConfig.token_scale) : scale,
+          }
+        }
+      } catch { /* 解析失败：保持原值，由已知模型上限 / 服务端降级兜底 */ }
+    }
+    // 按本次来源的上下文窗口拟合输出上限（对齐 DSH 的 fitOutputCap）：调用方（store.sendToAI）
+    // 在 llmConfig 上附带 context_window / token_scale；未提供时保持原值不做拟合。
+    {
+      const requested = Number(llmConfig?.max_tokens)
+      const contextWindow = Number(llmConfig?.context_window)
+      if (requested > 0 && contextWindow > 0) {
+        const scale = Number(llmConfig?.token_scale)
+        const inputTokens = Math.ceil(estimateRequestInputTokens(messages, options?.tools) * (scale > 0 ? scale : 1))
+        const fitted = fitOutputCap(requested, contextWindow, inputTokens)
+        if (fitted && fitted < requested) {
+          console.info(`[llm] 输出上限按上下文拟合：${requested} → ${fitted}（窗口 ${contextWindow}，估算输入 ${inputTokens}）`)
+          llmConfig = { ...llmConfig, max_tokens: fitted }
+        }
+      }
+    }
     // DeepSeek 单来源：'deepseek-responses' 仅作历史别名；接口样式由 api_style 决定
     const type = normalizeLlmType(provider)
     const dsStyle = deepSeekStyleOf(provider, cfg)
@@ -666,6 +713,12 @@ export class AIUtils {
           if (!body.model) body.model = cfg.model
           if (!body.messages) body.messages = messages
           if (body.stream === undefined) body.stream = llmConfig.stream
+          // 最大令牌数已从设置中移除：自定义来源未在 request_body 指定上限时，
+          // 使用请求层按上下文拟合出的统一上限（否则会退回服务端默认，可能只有 4K）。
+          if (body.max_tokens === undefined && body.max_completion_tokens === undefined && body.max_output_tokens === undefined) {
+            const cap = Number(llmConfig?.max_tokens)
+            if (Number.isFinite(cap) && cap > 0) body.max_tokens = Math.floor(cap)
+          }
           // 流式 usage：OpenAI 兼容服务默认不在流里返回 usage，必须显式 include_usage
           // （vLLM / llama.cpp / LM Studio 等本地服务均按此约定）。拿不到 usage 时
           // 首页只能显示 0 tokens 且不显示速度。只对标准 chat/completions 端点注入，

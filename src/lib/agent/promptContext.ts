@@ -15,7 +15,7 @@
  *
  * 调用方只需准备：tools 白名单、已启用技能清单、MCP 上下文文本、模型/provider（指令段插值用）。
  */
-import { buildAutonomousSystemPrompt, buildToolUsageContext, renderLoopSections } from './skill'
+import { buildAutonomousSystemPrompt, buildToolUsageContext, progressUpdateHint, renderLoopSections } from './skill'
 import { mcpManager } from '@/platform/mcpManager'
 import { getSkillManager } from '@/services/agentSkills'
 import { aikmDsh } from '@/lib/aikmIpc'
@@ -398,6 +398,11 @@ export function assembleAgentSystemPrompt(input: AssembleAgentPromptInput): Asse
     ].join('\n'))
   }
   if (policy.length) systemPrompt = [systemPrompt, ...policy].filter(Boolean).join('\n\n')
+  // 进度更新：所有 agent 入口共用的稳定提示词段落（预设自定义提示 / 指令段模式 /
+  // 技能指令嵌入也补齐；build* 已包含时不重复追加）。
+  if (systemPrompt && !systemPrompt.includes('进度更新：') && !systemPrompt.includes('Progress updates:')) {
+    systemPrompt = `${systemPrompt}\n\n${progressUpdateHint(locales)}`
+  }
   if (unresolvedSkills.length > 0) {
     console.warn('[promptContext] 预设勾选的技能未匹配到（技能目录变更或技能改名后需重新勾选）：', unresolvedSkills.join('、'))
   }

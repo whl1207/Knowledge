@@ -2579,7 +2579,7 @@ const translations = {
         models: {
           title: '🧠 模型',
           items: {
-            llm: { name: '来源', desc: '各 AI 来源的连接配置（地址 / 密钥 / 模型 / 接口样式 / 默认嵌入模型）、<strong>通用参数</strong>（温度 / 最大令牌 / 流式 / 推理强度）与<strong>上下文窗口</strong>（见下方专述）。左侧列表可点选查看任意来源，<strong>点「设为默认」才改变默认来源</strong>。' },
+      llm: { name: '来源', desc: '各 AI 来源的连接配置（地址 / 密钥 / 模型 / 接口样式 / 默认嵌入模型）、<strong>通用参数</strong>（温度 / 流式 / 推理强度）与<strong>上下文窗口</strong>（见下方专述），输出上限按上下文自动适配。左侧列表可点选查看任意来源，<strong>点「设为默认」才改变默认来源</strong>。' },
             'llm-embed': { name: '嵌入', desc: '<strong>嵌入兜底</strong>：当前来源不提供嵌入接口（如 DeepSeek / Anthropic）时，知识库建库与检索的向量化改用这里选的来源。' },
             tts: { name: '合成', desc: '语音合成：音色 / 语速 / 引擎（含本地 Kokoro / Piper、Qwen3-TTS，可由软件直接启动本地服务；也支持局域网 GPUStack 部署的 Qwen3-TTS），回复可<strong>自动朗读</strong>。' },
             asr: { name: '输入', desc: '语音识别：本地 ONNX Whisper 或服务端引擎（Whisper API / Qwen3-ASR 网页服务），可自动断句。' },
@@ -3859,7 +3859,7 @@ const translations = {
         models: {
           title: '🧠 Models',
           items: {
-            llm: { name: 'Sources', desc: 'Per-source connection settings (URL / key / model / API style / default embedding model), <strong>common parameters</strong> (temperature / max tokens / streaming / reasoning effort) and the <strong>context window</strong> (detailed below). Clicking a source only views it — press <strong>Set as default</strong> to change the default.' },
+            llm: { name: 'Sources', desc: 'Per-source connection settings (URL / key / model / API style / default embedding model), <strong>common parameters</strong> (temperature / streaming / reasoning effort) and the <strong>context window</strong> (detailed below); the output cap is fitted to the context automatically. Clicking a source only views it — press <strong>Set as default</strong> to change the default.' },
             'llm-embed': { name: 'Embedding', desc: '<strong>Embedding fallback</strong>: when the current source has no embedding endpoint (e.g. DeepSeek / Anthropic), KB building and retrieval embedding uses the source chosen here.' },
             tts: { name: 'TTS', desc: 'Speech synthesis: voice / speed / engine (incl. local Kokoro / Piper and Qwen3-TTS, whose local service the app can start — or a Qwen3-TTS deployed on GPUStack over the LAN); replies can be <strong>auto-spoken</strong>.' },
             asr: { name: 'ASR', desc: 'Speech recognition: local ONNX Whisper or a server engine (Whisper API / Qwen3-ASR web UI), auto punctuation.' },

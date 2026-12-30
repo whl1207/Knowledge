@@ -111,7 +111,7 @@ function parseFailedError(raw: string, truncated: boolean): string {
       : '参数 JSON 不合法（字符串内的换行 / 引号未正确转义）'
   return `工具参数无法解析（${hint}，收到 ${raw.length} 字符）：原文开头「${head}」${tail ? `…结尾「${tail}」` : ''}。`
     + '本次调用未执行（没有写入任何文件）。请缩短一次提交的内容后重试：大文件分段写入——先写骨架，再用 replace_in_file 在末尾逐段追加，'
-    + '并确保 JSON 字符串内的换行/引号已正确转义。若反复出现，请调高 max_tokens 或改用输出上限更大的模型。'
+    + '并确保 JSON 字符串内的换行/引号已正确转义。若反复出现，请开启新会话或换上下文窗口更大的模型。'
 }
 
 /** 宽松解析工具参数（对象直接用；字符串先严格再宽松） */
@@ -426,7 +426,7 @@ class RendererAgent {
             truncatedToolSkips++
             truncatedGiveUp = truncatedToolSkips > MAX_TRUNCATED_TOOL_SKIPS
             const notice = truncatedGiveUp
-              ? `输出连续 ${MAX_TRUNCATED_TOOL_SKIPS} 次被 max_tokens 截断，已停止派发工具调用。请拆分任务（大文件分段写入）或调高 max_tokens 后重试。`
+              ? `输出连续 ${MAX_TRUNCATED_TOOL_SKIPS} 次被 max_tokens 截断，已停止派发工具调用。请拆分任务（大文件分段写入）、开启新会话，或换上下文窗口更大的模型后重试。`
               : `模型输出被 max_tokens 截断：本步 ${calls.length} 个工具调用均未执行，已提示模型缩小单次提交量。`
             this.fire('agent/notice', { kind: 'truncated-tool-calls', message: notice })
             if (truncatedGiveUp) {
@@ -657,7 +657,7 @@ class RendererAgent {
         ? '请把程序拆成多次调用、每次只做少量步骤后重试。'
         : '请缩短单次提交的内容，拆成多次调用后重试。'
     return `${head}${rawLen ? `（收到 ${rawLen} 字符）` : ''}${advice}`
-      + (giveUp ? '若反复出现，请调高 max_tokens 或改用输出上限更大的模型。' : '')
+      + (giveUp ? '若反复出现，请开启新会话或换上下文窗口更大的模型。' : '')
   }
 
   private async executeToolCall(call: ToolCall, step: number): Promise<void> {

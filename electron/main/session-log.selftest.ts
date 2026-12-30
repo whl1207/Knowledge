@@ -271,9 +271,17 @@ export function runSessionLogSelfTest(): SessionLogCase[] {
       add('工具图片：派生出一条 synthetic 图片消息', !!imgEntry)
       add('工具图片：排在 tool 消息之后', !!imgEntry && entries.indexOf(imgEntry) > toolIndex)
       add('工具图片：data URL 形态正确', String(imgEntry?.msg.images?.[0] || '').startsWith('data:image/png;base64,'))
+      add('工具图片：派生 imageRefs 指向持久路径', imgEntry?.msg.imageRefs?.[0]?.path === imgPath)
       add('工具图片：tool 文本里没有 base64', !String(entries[toolIndex]?.msg.content || '').includes('base64'))
       const raw = sessionLog.readAll(sid).find((e) => e.type === 'tool/result') as any
       add('工具图片：日志只存路径不存 base64', !!raw?.images?.[0]?.path && !JSON.stringify(raw).includes(pngBase64.slice(0, 24)))
+
+      // 图片卸载：image/offload 永久生效，模型不再收到该图片，只看到可重新读取的路径
+      sessionLog.append(sid, 'image/offload', { path: imgPath, mime: 'image/png', reason: 'test' })
+      const afterOffload = sessionLog.deriveEntries(sid)
+      const offloadedEntry = afterOffload.find((e) => e.msg.role === 'user' && e.msg.synthetic === true)
+      add('图片卸载：不再发送已卸载图片的 data URL', !(offloadedEntry?.msg.images?.length))
+      add('图片卸载：模型仍能得到可重读的文件路径', String(offloadedEntry?.msg.content || '').includes(imgPath))
 
       // 文件被系统清理：派生不抛错、只是少一张图
       let tolerated = false
@@ -295,6 +303,42 @@ export function runSessionLogSelfTest(): SessionLogCase[] {
         tolerated = false
       }
       add('工具图片：文件丢失时静默跳过', tolerated)
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  }
+  }
+
+  // 12. 思考内容保留在派生消息中（供按路由能力回放 reasoning_content；正文不混入思考）
+  {
+    const sid = newSession()
+    sessionLog.append(sid, 'session/start', { systemPrompt: 'SYS', createdAt: Date.now() })
+    sessionLog.append(sid, 'user/message', { content: '问题' })
+    sessionLog.append(sid, 'assistant/message', { content: '答案', reasoning: '这是思考内容' })
+    const entries = sessionLog.deriveEntries(sid)
+    const assistant = entries.find((e) => e.msg.role === 'assistant')
+    add('思考回放：派生消息保留 reasoning 字段', assistant?.msg.reasoning === '这是思考内容')
+    add('思考回放：正文内容不被思考污染', assistant?.msg.content === '答案')
+  }
+
+  // 13. 聊天日志物理读取：重建会话需要跨 sessionId 读取聊天文件里的全部事件
+  {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'aikm-selftest-chatlog-'))
+    try {
+      const file = join(dir, 'session.jsonl')
+      const lines = [
+        { t: 'meta', chat: { id: 'chat-1' } },
+        { t: 'msg', op: 'append', m: { role: 'user', content: '第一问' } },
+        { t: 'msg', op: 'delete', i: 0 },
+        { seq: 1, ts: 100, sessionId: 'agent-a', type: 'user/message', content: '第一问' },
+        { seq: 2, ts: 110, sessionId: 'agent-b', type: 'assistant/message', content: '另一会话' },
+      ]
+      fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`, 'utf8')
+      const events = sessionLog.readFileEvents(file)
+      add('聊天日志读取：跨会话返回物理文件的全部事件', events.length === 5)
+      add('聊天日志读取：保留聊天投影事件（meta / msg 删除事件）',
+        events.some((event: any) => event.t === 'msg' && event.op === 'delete')
+        && events.some((event: any) => event.t === 'meta'))
+      add('聊天日志读取：文件不存在时返回空数组', sessionLog.readFileEvents(join(dir, 'missing.jsonl')).length === 0)
     } finally {
       try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
     }

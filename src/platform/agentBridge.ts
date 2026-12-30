@@ -189,6 +189,10 @@ export interface AgentSessionView {
   lastError?: string
   /** 运行期非致命提示（如 max_tokens 截断后自动续跑）：与 lastError 分开，不参与"会话失败"判定 */
   notice?: string
+  /** 最近一条 agent/notice 的类型（用于判断本轮是否以截断收尾） */
+  noticeKind?: string
+  /** 本轮是否以「输出上限截断」正常收尾（truncated-giveup / truncated-empty），供聊天消息持久化提示 */
+  turnTruncated?: boolean
   disposed: boolean
   /** 本会话发出的最后一条完整 assistant 消息（供聊天区渲染） */
   lastAssistantContent: string
@@ -257,10 +261,11 @@ function createView(id: string, label?: string): AgentSessionView {
     turnPromptTotal: 0,
     turnCachedTotal: 0,
     turnCacheReported: false,
-    stepSettled: false,
-    stepSettleCount: 0,
-    awaitingTools: false,
-  }
+  stepSettled: false,
+  stepSettleCount: 0,
+  awaitingTools: false,
+  turnTruncated: false,
+}
 }
 
 /** 实时桥接只保留 UI 需要的工具结果摘要，避免多个 MCP 会话把整页网页文本都驻留内存。 */
@@ -275,9 +280,36 @@ function capBridgeValue(value: any, budget = 20_000): any {
     if (left <= 0) break
     const next = capBridgeValue(v, Math.max(1000, Math.min(left, 6000)))
     out[k] = next
-    left -= typeof next === 'string' ? next.length : 1000
+    // 数字等标量只占几个字节，不能按 1000 扣预算：否则同一对象里排在数值字段
+    // 后面的文本（如 edit-diff 行对象的 s）会被提前截掉，界面只剩行号和 +/-。
+    left -= typeof next === 'string'
+      ? next.length
+      : (next && typeof next === 'object' ? 64 : 12)
   }
   return out
+}
+
+const BRIDGE_EDIT_DIFF_MAX_LINES = 200
+const BRIDGE_EDIT_DIFF_MAX_LINE_CHARS = 1000
+
+/**
+ * 编辑差异预览的专用体积上限：保留每行文本（与行号/类型一起），只裁剪超长行与过多行。
+ * 不能交给通用 capBridgeValue：diff 行对象字段顺序是 t/o/n/s，数值字段会把预算耗光，s 被丢掉。
+ */
+function capEditDiffPreviewForBridge(preview: EditDiffPreview): EditDiffPreview {
+  const files = (Array.isArray(preview.files) ? preview.files : []).slice(0, 20).map((file) => {
+    const lines = Array.isArray(file.lines) ? file.lines : []
+    const kept = lines.slice(0, BRIDGE_EDIT_DIFF_MAX_LINES).map((line) => {
+      const text = String(line.s ?? '')
+      return text.length > BRIDGE_EDIT_DIFF_MAX_LINE_CHARS
+        ? { ...line, s: `${text.slice(0, BRIDGE_EDIT_DIFF_MAX_LINE_CHARS)}…` }
+        : line
+    })
+    const dropped = Math.max(0, lines.length - kept.length)
+    const omitted = Number(file.omitted || 0) + dropped
+    return { ...file, lines: kept, ...(omitted > 0 ? { omitted } : {}) }
+  })
+  return { kind: 'edit-diff', files }
 }
 
 class AgentBridge {
@@ -676,6 +708,8 @@ class AgentBridge {
         view.turnCacheReported = false
         view.compaction = { seq: view.compaction.seq, phase: 'idle', kind: 'auto' }
         view.notice = undefined
+        view.noticeKind = undefined
+        view.turnTruncated = false
         view.lastError = undefined
         break
       case 'agent/step-start':
@@ -819,7 +853,11 @@ class AgentBridge {
           tc.result = capBridgeValue(ev.payload.value)
           tc.error = String(ev.payload.error || '').slice(0, 8000)
           // UI 专用：编辑类工具的差异预览（不含在 result/value 里，不进模型上下文）
-          if (ev.payload.preview) tc.preview = capBridgeValue(ev.payload.preview, 8000)
+          if (ev.payload.preview) {
+            tc.preview = ev.payload.preview?.kind === 'edit-diff'
+              ? capEditDiffPreviewForBridge(ev.payload.preview)
+              : capBridgeValue(ev.payload.preview, 8000)
+          }
           // 优先用主进程真实结束时间；旧日志/旧主进程没有该字段时才用到达时间。
           if (Number(ev.payload.startedAt) > 0) tc.startTime = Number(ev.payload.startedAt)
           tc.endTime = Number(ev.payload.endedAt) > 0 ? Number(ev.payload.endedAt) : Date.now()
@@ -972,6 +1010,8 @@ class AgentBridge {
       case 'agent/notice':
         // 运行期非致命提示（如 max_tokens 截断后自动续跑）：只更新提示文案，不动执行状态
         view.notice = ev.payload.message
+        view.noticeKind = ev.payload.kind
+        view.turnTruncated = ev.payload.kind === 'truncated-giveup' || ev.payload.kind === 'truncated-empty'
         break
       case 'agent/error':
         view.lastError = ev.payload.message

@@ -8,6 +8,7 @@
 import { ref } from 'vue'
 import { usestore } from '@/store'
 import { deepSeekModel, setDeepSeekModel } from '@/shared/llmSources'
+import { DEFAULT_MAX_TOKENS } from '@/shared/outputTokens'
 import type { ChatConfig } from '@/types/chat'
 
 export interface ChatModelsDeps {
@@ -107,7 +108,8 @@ export function useChatModels(deps: ChatModelsDeps) {
         break
     }
     llmConfig.temperature = config.temperature
-    llmConfig.max_tokens = config.maxTokens
+    // 最大令牌数不再由聊天 / 模型设置决定：内部统一上限，请求层按上下文自动拟合
+    llmConfig.max_tokens = DEFAULT_MAX_TOKENS
     llmConfig.stream = config.stream
     // 聊天级思考强度覆盖（模型选择面板里改；缺省跟随全局设置）
     if (config.reasoningEffort) llmConfig.think = config.reasoningEffort

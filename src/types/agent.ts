@@ -35,6 +35,11 @@ export interface AgentOptions {
   /** 通用 LLM 配置（temperature/max_tokens/...） */
   llmConfig?: any
   /**
+   * 独立的压缩摘要模型路由（参照 DSH compaction-basic 的 summarizationProvider/Model）。
+   * 缺省时摘要复用主对话模型；提供后只影响上下文压缩的旁路摘要请求。
+   */
+  compactLlm?: { provider: string; config: any; llmConfig: any; contextLimit?: number }
+  /**
    * 显式声明该模型是否支持图片输入（三态：true/false，缺省=按来源+模型名启发式判断）。
    * false 时 read_image / 截图会直接返回文本说明，不再把图片发给服务端（避免 400 中止整轮）。
    */
@@ -284,7 +289,7 @@ export type AgentEventType =
   | 'agent/error'
 
 /** 上下文压缩触发方式：自动（占用达阈值）/ 后端报超限后重试 / 手动 */
-export type AgentCompactionKind = 'auto' | 'overflow-retry' | 'manual'
+export type AgentCompactionKind = 'auto' | 'overflow-retry' | 'max-tokens-lowered' | 'manual'
 
 /** 单步 LLM 的 token 用量（真实 usage，用于上下文占用圆环与累计消耗展示） */
 export interface AgentStepUsage {
@@ -428,9 +433,10 @@ export interface AgentEventMap {
    * 运行期提示（非致命，不打断 turn）。
    * - `truncated-continue`：模型输出被 max_tokens 截断，已自动续跑；
    * - `truncated-giveup`：连续截断达到上限，停止续跑（任务可能未完成，需要用户干预）；
+   * - `truncated-empty`：输出到达上限但本步没有任何产出（正文 / 思考 / 工具调用均为空）；
    * - `truncated-tool-calls`：带工具调用的一步被截断，本步所有调用均未派发，已提示模型缩小提交量。
    */
-  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered' | 'goal-rounds' | 'goal-stopped' | 'step-limit'; message: string }
+  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-empty' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered' | 'goal-rounds' | 'goal-stopped' | 'step-limit'; message: string }
   'agent/error': { message: string }
 }
 

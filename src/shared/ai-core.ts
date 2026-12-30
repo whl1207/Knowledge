@@ -1,11 +1,13 @@
 import { aikmIpcAvailable } from '@/lib/aikmIpc'
 import {
+    bodyMaxTokensField,
     clampBodyMaxTokens,
     downgradeBodyMaxTokens,
     inferLimitModel,
     inferLimitProvider,
     isMaxTokensTooLargeError,
     MAX_TOKENS_RETRY_LIMIT,
+    parseServerMaxTokensLimit,
 } from './outputTokens'
 // src/shared/ai-core.ts
 // AI 请求执行 + 解析核心（渲染进程与主进程共享的单一数据源）
@@ -552,7 +554,21 @@ async function fetchOllamaContextWindow(config: any, model: string): Promise<Con
  * 会返回 null；上层（src/lib/contextUsage.ts）再按模型标称窗口兜底。走兼容网关时若带窗口字段，
  * 这里读到的真实值优先级高于标称窗口。
  */
+/** 自定义来源可能把请求配置包在 { sources, activeIndex } 容器里：探测前先取出激活来源。 */
+function resolveCompatProbeConfig(config: any): any {
+    if (!config || typeof config !== 'object') return config
+    if (config.api_url || config.base_url || config.endpoint) return config
+    const sources = Array.isArray(config.sources) ? config.sources : []
+    if (!sources.length) return config
+    const index = Number(config.activeIndex)
+    const source = (Number.isInteger(index) && index >= 0 && index < sources.length)
+        ? sources[index]
+        : sources[0]
+    return source ? { ...config, ...source } : config
+}
+
 async function fetchOpenAICompatContextWindow(config: any, model: string): Promise<ContextWindowProbe | null> {
+    config = resolveCompatProbeConfig(config)
     const rawFull = stripTrailingSlash(String((config && (config.api_url || config.base_url || config.endpoint)) || ''))
     // Azure 风格的端点常带 `?api-version=...`：探测 /models 时要先把查询串去掉
     const raw = rawFull.split(/[?#]/)[0]
@@ -1724,11 +1740,17 @@ export class AIUtils {
                 }
             }
 
-            // 工具调用（assistant 消息，function calling 结果回传）
-            if (message.tool_calls && message.tool_calls.length > 0) {
-                formattedMessage.tool_calls = message.tool_calls;
-            }
-            // 工具执行结果（tool 角色，OpenAI 要求 content 为纯字符串 + tool_call_id）
+// 工具调用（assistant 消息，function calling 结果回传）
+if (message.tool_calls && message.tool_calls.length > 0) {
+formattedMessage.tool_calls = message.tool_calls;
+}
+// 推理回放（仅当调用方显式带上 reasoning_content 时才透传；普通消息不会凭空多出该字段）。
+// vLLM / Qwen 等兼容后端可据此让模型接续上一段的思考；不支持的网关会在 agent-loop
+// 的 400 兜底里关闭回放并重发一次。
+if (message.role === 'assistant' && typeof message.reasoning_content === 'string' && message.reasoning_content) {
+formattedMessage.reasoning_content = message.reasoning_content;
+}
+// 工具执行结果（tool 角色，OpenAI 要求 content 为纯字符串 + tool_call_id）
             if (message.role === 'tool') {
                 formattedMessage.content = typeof message.content === 'string'
                     ? message.content
@@ -1814,9 +1836,20 @@ export class AIUtils {
             let detail = ''
             try { detail = await response.clone().text() } catch { /* 读不到报文就不降级 */ }
             if (!isMaxTokensTooLargeError(detail)) break
-            const next = downgradeBodyMaxTokens(body)
+            // 服务端明确给出「最多支持多少 tokens」时直接采用（vLLM 上下文不足 / Anthropic /
+            // OpenAI 的常见 400 都会带这个数），避免盲目减半一路降到 4096；报文没有数字才减半。
+            const field = bodyMaxTokensField(body)
+            const current = field?.get()
+            const hinted = parseServerMaxTokensLimit(detail)
+            let next: number | null
+            if (hinted !== null && typeof current === 'number' && hinted < current) {
+                field!.set(hinted)
+                next = hinted
+            } else {
+                next = downgradeBodyMaxTokens(body)
+            }
             if (next === null) break
-            console.warn(`[llm] 服务端拒绝 max_tokens（${provider || 'unknown'}/${model || 'unknown'}），降级到 ${next} 重试`)
+            console.warn(`[llm] 服务端拒绝 max_tokens（${provider || 'unknown'}/${model || 'unknown'}），${hinted === next ? '按服务端上限' : '降级'}到 ${next} 重试`)
             response = await send()
         }
         return response
@@ -3249,12 +3282,10 @@ export class AIUtils {
             }
 
             const completedCalls = toolCallsAcc.filter(tc => tc && tc.function && tc.function.name);
-            // 空正文 + 无工具调用 + 被 max_tokens 截断：明确报错。
-            // 若静默返回空内容，上层（agent 循环）会误判为“空流”反复重试并最终产出空结果，
-            // 掩盖真实原因（max_tokens 太小 / 模型加载的上下文不足 / 思考耗尽输出预算）
-            if (!fullContent && completedCalls.length === 0 && finishReason === 'length') {
-                throw new Error('模型输出在产生正文前达到 max_tokens 上限（finish_reason=length），请增大 max_tokens 或提高模型上下文长度');
-            }
+            // finish_reason=length 是正常的「输出到上限」终止，不是请求失败：
+            // 对齐 DSH 的 max-tokens 语义，把已产出的正文 / 思考原样返回，由上层决定续跑或提示用户。
+            // 之前这里在正文为空时直接抛错，思考耗尽输出预算会被误报成执行错误；调用方拿不到
+            // finish_reason，也没有机会保留已生成的思考内容。
             if (completedCalls.length > 0) options?.onToolCalls?.(completedCalls);
             const usageCache = AIUtils.readUsageCache(finalUsage);
             options?.onComplete?.(fullContent, finalUsage

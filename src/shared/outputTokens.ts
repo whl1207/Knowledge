@@ -1,14 +1,18 @@
 /**
- * outputTokens.ts — 每次请求的输出 token 上限（max_tokens）：夹取 + 400 降级
+ * outputTokens.ts — 每次请求的输出 token 上限（max_tokens）：按上下文拟合 + 夹取 + 400 降级
  *
  * 为什么需要它：
  *  - `max_tokens` 是「本次最多生成多少 token」的**硬上限**。太小 → 频繁撞截断
  *    （智能体里表现为工具参数 JSON 半截、整步工具调用作废并触发续跑）；
  *    太大 → 严格的服务端直接 400（例如 gpt-4o 最多 16384、claude-3-haiku 只有 4096）。
- *  - ai-km 的「设置 → 模型 → 最大令牌数」是**全局单值**，原样透传给所有来源
- *    （OpenAI / Azure / Anthropic / Google / 本地 / 自定义）。所以既不能一味调大，
- *    也不该逼用户为每个来源手填：这里按来源/模型把用户值**夹取**到已知上限内；
- *    万一仍被服务端拒绝（400 且报文指向 max_tokens），再自动降一档重试，用户配置不动。
+ *  - AI-KM 已移除「设置 → 模型 → 最大令牌数」的手填项，统一使用内置上限，并按每个
+ *    请求的剩余上下文拟合；同时按来源/模型把上限**夹取**到已知输出上限内；
+ *    万一仍被服务端拒绝（400 且报文指向 max_tokens），优先采用报文声明的上限，否则降一档重试。
+ *
+ * 拟合（对齐 DSH 的 fitOutputCap）：每次请求按「模型上下文窗口 − 估算输入」计算本次真正
+ * 能输出多少；剩余空间先留出四分之一（最多 32,768 tokens）作为估算误差余量，且不低于
+ * 1,024 tokens（除非用户配置本身更低）。这样不会把配置的大值原样发给上下文已经较满的请求，
+ * 等服务端 400 后再一路减半到 4,096。
  *
  * 口径（宁可不夹，也不要误伤）：
  *  - 只收录**确定会拒绝超额值**的云端官模（OpenAI / Azure 的 4o/4/3.5 小上限家族、
@@ -19,9 +23,14 @@
  */
 
 import { normalizeLlmType } from './llmSources'
+import { estimateTokens, estimateToolSchemaTokens, IMAGE_TOKEN_ESTIMATE } from './contextBudget'
 
-/** 「最大令牌数」的默认值（设置 → 模型；新建聊天会快照这个值） */
-export const DEFAULT_MAX_TOKENS = 32_768
+/**
+ * 内部统一输出上限（不再暴露为模型设置项）。
+ * 对齐 DSH 的 DeepSeek 适配器默认：256,000 只是**上限**，每次请求再由
+ * fitOutputCap 按模型上下文窗口自动拟合（剩余空间不足时调低，不调高）。
+ */
+export const DEFAULT_MAX_TOKENS = 256_000
 
 /**
  * 设置页允许填写的最大值（不是硬性技术上限，只是防止手滑填出天文数字）。
@@ -34,6 +43,129 @@ export const MIN_MAX_TOKENS = 4_096
 
 /** 降级重试最多尝试次数（4096 为下限，通常 1~2 次就够） */
 export const MAX_TOKENS_RETRY_LIMIT = 3
+
+/** 输出上限拟合：最多为估算误差预留的 token 数（对齐 DSH 的 MARGIN_TOKENS） */
+export const OUTPUT_CAP_MARGIN_TOKENS = 32_768
+
+/** 输出上限拟合：余量占「窗口 − 输入」的比例（对齐 DSH 的 MARGIN_ROOM_SHARE） */
+export const OUTPUT_CAP_MARGIN_SHARE = 4
+
+/** 输出上限拟合的下限（对齐 DSH 的 MIN_REQUEST_TOKENS；用户配置更低时尊重配置） */
+export const OUTPUT_CAP_MIN_TOKENS = 1_024
+
+function jsonTextForTokens(value: unknown): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value === 'string') return value
+  try { return JSON.stringify(value) ?? '' } catch { return '' }
+}
+
+/**
+ * 估算一次聊天请求的输入 token（用于按上下文窗口拟合输出上限）。
+ *
+ * 与 contextBudget 的估算口径保持一致：文本按 CJK/ASCII 分档、工具调用参数按 JSON、
+ * 图片按张数折算（不把 base64 当文本）、工具 schema 按真实序列化体估算。
+ * 兼容 AI-KM 内部消息（`toolCalls` / `images` 数组）与 OpenAI 请求消息（`tool_calls` /
+ * content parts）；用于预算展示时仍以 contextBudget 的 BudgetMessage 口径为准。
+ */
+export function estimateRequestInputTokens(
+  messages: readonly any[] | null | undefined,
+  tools?: readonly any[] | null | undefined,
+): number {
+  let total = 0
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue
+    const content = (m as any).content
+    if (typeof content === 'string') {
+      total += estimateTokens(content)
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part) continue
+        if (typeof part === 'string') { total += estimateTokens(part); continue }
+        if (typeof (part as any).text === 'string') { total += estimateTokens((part as any).text); continue }
+        const p: any = part
+        if (p.type === 'image' || p.type === 'image_url' || p.type === 'input_image'
+          || p.image_url || p.source?.type === 'base64' || p.inline_data || p.inlineData) {
+          total += IMAGE_TOKEN_ESTIMATE
+          continue
+        }
+        total += estimateTokens(jsonTextForTokens(part))
+      }
+    } else if (content && typeof content === 'object') {
+      total += estimateTokens(jsonTextForTokens(content))
+    }
+    // 推理回放字段（仅支持 OpenAI 兼容 reasoning_content 的路由才会带它）也占输入预算
+    const reasoningContent = (m as any).reasoning_content
+    if (typeof reasoningContent === 'string' && reasoningContent) {
+      total += estimateTokens(reasoningContent)
+    }
+    const calls = (m as any).toolCalls ?? (m as any).tool_calls
+    if (calls && (Array.isArray(calls) ? calls.length > 0 : true)) {
+      total += estimateTokens(jsonTextForTokens(calls))
+    }
+    const images = (m as any).images
+    if (Array.isArray(images)) total += images.length * IMAGE_TOKEN_ESTIMATE
+    else if (typeof images === 'number' && images > 0) total += images * IMAGE_TOKEN_ESTIMATE
+    total += 4 // 角色 / 结构开销，与 DSH 的逐消息 ROLE_OVERHEAD 同量级
+  }
+  total += estimateToolSchemaTokens(tools as any)
+  return total
+}
+
+/**
+ * 按模型上下文窗口拟合本次请求的输出上限（对齐 DSH 的 fitOutputCap / fittedRequestCap）。
+ *
+ * room = contextWindow − inputTokens
+ * margin = min(32768, room / 4)
+ * cap = min(配置上限, floor(room − margin))，且不低于 min(1024, 配置上限)
+ *
+ * 上下文未知（<=0）或配置无效时返回配置原值 / undefined，表示不做拟合。
+ */
+export function fitOutputCap(
+  maxTokens: unknown,
+  contextWindow: unknown,
+  inputTokens: unknown,
+): number | undefined {
+  const configured = Math.floor(Number(maxTokens))
+  if (!Number.isFinite(configured) || configured <= 0) return undefined
+  const window = Math.floor(Number(contextWindow))
+  if (!Number.isFinite(window) || window <= 0) return configured
+  const input = Math.max(0, Number(inputTokens) || 0)
+  const room = window - input
+  const margin = Math.min(OUTPUT_CAP_MARGIN_TOKENS, room / OUTPUT_CAP_MARGIN_SHARE)
+  const fitted = Math.min(configured, Math.floor(room - margin))
+  return Math.max(Math.min(OUTPUT_CAP_MIN_TOKENS, configured), fitted)
+}
+
+/**
+ * 从服务端 400 报文里解析它明确声明的「最大输出上限」。
+ *
+ * 常见形态：
+ *  - vLLM / OpenAI 兼容："max_tokens is too large: 32000. This model supports at most
+ *    4096 completion tokens, as 90860 prompt tokens are in the context window ..."
+ *  - Anthropic："max_tokens: 32768 > 4096, which is the maximum allowed number of output tokens"
+ *  - 网关："max_tokens must be less than or equal to 8192"
+ *
+ * 解析不到返回 null；调用方继续走保守的减半降级。只解析数字本身，不信任报文里的其它文本。
+ */
+export function parseServerMaxTokensLimit(text: string): number | null {
+  const s = String(text || '')
+  if (!s) return null
+  const patterns: RegExp[] = [
+    /max_tokens\s*[:=]?\s*\d+\s*>\s*([\d,_]+)/i,
+    /(?:supports?|allows?|maximum|up to|at most|no more than)\s*(?:at most|up to|of)?\s*([\d,_]+)\s*(?:completion\s+|output\s+)?tokens?/i,
+    /(?:at most|up to|maximum(?: of)?|no more than|not exceed|less than or equal to|<=)\s*([\d,_]+)\s*(?:completion\s+|output\s+)?tokens?/i,
+    /(?:max_tokens|max_output_tokens|max_completion_tokens)[^.\n]{0,80}?(?:at most|<=?|maximum(?: of)?|less than or equal to|max)\s*[:=]?\s*([\d,_]+)/i,
+    /最多(?:支持|允许)?\s*([\d,_]+)\s*(?:个)?(?:输出|完成)?\s*(?:token|令牌)/i,
+    /(?:输出|完成)\s*(?:token|令牌)\s*(?:上限|最多)\s*(?:为|是)?\s*([\d,_]+)/i,
+  ]
+  for (const re of patterns) {
+    const m = s.match(re)
+    if (!m) continue
+    const n = Math.floor(Number(String(m[1]).replace(/[,_]/g, '')))
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return null
+}
 
 /**
  * 已知的「模型输出上限」小表（只收小上限、会 400 的家族）。

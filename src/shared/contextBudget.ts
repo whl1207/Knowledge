@@ -83,6 +83,8 @@ export function estimateTokens(text: string): number {
 export interface BudgetMessage {
   role?: string
   content?: string
+  /** assistant 思考内容（推理通道；如果会回放给模型，就必须计入上下文预算） */
+  reasoning?: string
   /** assistant 的工具调用（会随请求回传，必须计入） */
   toolCalls?: any
   /** 附图数量（图片本体不在此处，只按张数估算） */
@@ -92,6 +94,7 @@ export interface BudgetMessage {
 /** 单条消息的 token 估算（正文 + tool_calls + 图片） */
 export function estimateMessageTokens(m: BudgetMessage): number {
   let t = estimateTokens(typeof m?.content === 'string' ? m.content : '')
+  if (typeof m?.reasoning === 'string' && m.reasoning) t += estimateTokens(m.reasoning)
   if (m?.toolCalls && (Array.isArray(m.toolCalls) ? m.toolCalls.length : true)) {
     try { t += estimateTokens(JSON.stringify(m.toolCalls) ?? '') } catch { /* 循环引用兜底 */ }
   }

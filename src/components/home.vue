@@ -622,6 +622,41 @@
               class="message-content"
               v-html="renderMarkdown(stripVisualizationMarkers(unitResultText(unit)))"
             ></div>
+            <!-- 思考步骤独立渲染：不要按普通工具卡片处理。
+                 普通工具卡片的折叠摘要会把整段思考（目前可到十几万字）同时塞进文本节点和
+                 title，既只显示开头看不出思路在推进，又会在每次推理增量时重排超大 DOM。
+                 这里复用专门为思考准备的折叠状态：默认收起，摘要显示最近一个完整段落，
+                 运行中额外显示实时字数；点开后显示完整思考正文。 -->
+            <div
+              v-else-if="unit.stepType === 'reasoning'"
+              class="tool-box reasoning-box"
+              :class="{ 'tool-box-collapsed': !isReasoningExpanded(message.timestamp, unit.id || ui) }"
+            >
+              <div
+                class="tool-box-header"
+                :class="{ running: unit.status === 'running' }"
+                @click="toggleReasoningExpanded(message.timestamp, unit.id || ui)"
+              >
+                <i class="fa" :class="unitToolIcon(unit)"></i>
+                <span class="tool-box-name" :title="unitLabel(unit)">{{ unitLabel(unit) }}</span>
+                <template v-if="!isReasoningExpanded(message.timestamp, unit.id || ui) && reasoningSummary(unit)">
+                  <span class="tool-box-sep">·</span>
+                  <span class="tool-box-summary" :title="reasoningSummary(unit)">{{ reasoningSummary(unit) }}</span>
+                </template>
+                <span v-if="reasoningCharCountLabel(unit)" class="tool-box-suffix">{{ reasoningCharCountLabel(unit) }}</span>
+                <span class="tool-box-status" :class="unit.status">
+                  <i v-if="unit.status === 'running'" class="fa fa-circle-o-notch fa-spin"></i>
+                  <i v-else-if="unit.status === 'success'" class="fa fa-check-circle"></i>
+                  <i v-else-if="unit.status === 'error'" class="fa fa-times-circle"></i>
+                  <i v-else class="fa fa-clock-o"></i>
+                </span>
+              </div>
+              <div
+                v-if="isReasoningExpanded(message.timestamp, unit.id || ui)"
+                class="tool-result-box tool-result-prose scoll"
+                v-html="renderMarkdown(unitResultText(unit))"
+              ></div>
+            </div>
             <!-- 运行中引导单元：和工具同一套行样式（图标 + 标题 · 摘要 + 展开），只是图标与标题不同 -->
             <div
               v-else-if="!isToolUnitClosed(message.timestamp, unit.id || ui)"
@@ -825,6 +860,30 @@
             v-html="renderMarkdown(renderedContent(message))"
           ></div>
 
+          <!-- 输出上限提示（对齐 DSH 的 turn-max-tokens）：截断属于正常结束，正文 / 思考已保留 -->
+          <div
+            v-if="message.role === 'assistant' && !message.isExecuting && message.truncated"
+            class="message-truncation-notice"
+          >
+            <i class="fa fa-scissors"></i>
+            <span>{{ truncationNoticeText(message) }}</span>
+          </div>
+
+          <div
+            v-if="message.role === 'assistant' && !message.isExecuting && message.interrupted"
+            class="message-interrupted-notice"
+          >
+            <i class="fa fa-plug"></i>
+            <span>{{ store.locales === 'zh' ? '上次任务因应用重启或进程中断而停在半途' : 'This run was interrupted by an app restart or process loss' }}</span>
+            <button
+              class="message-resume-btn"
+              :disabled="currentChat.isGenerating || isCurrentChatRunning"
+              @click.stop="resumeInterruptedMessage(message)"
+            >
+              {{ store.locales === 'zh' ? '继续' : 'Continue' }}
+            </button>
+          </div>
+
           <!-- 交付物卡片（present 声明；本轮结束后出现在最终回复之后，与 DSH turn tail 一致） -->
           <div
             v-if="message.role === 'assistant' && !message.isExecuting && deliverableFilesOf(message).length"
@@ -979,6 +1038,18 @@
                 <span style="flex:1">{{ store.locales=='zh' ? '会话操作' : 'Chat Actions' }}</span>
                 <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
                 <ul class="submenu">
+                  <li @click.stop="scrollChatToTopFromMenu">
+                    <i class="fa fa-arrow-up"></i> {{ store.locales=='zh' ? '滚到最上面' : 'Scroll to Top' }}
+                  </li>
+                  <li @click.stop="scrollChatToBottomFromMenu">
+                    <i class="fa fa-arrow-down"></i> {{ store.locales=='zh' ? '滚到最下面' : 'Scroll to Bottom' }}
+                  </li>
+                  <li @click.stop="rebuildChatFromLogFromMenu">
+                    <i class="fa" :class="rebuildingChat ? 'fa-spinner fa-spin' : 'fa-history'"></i>
+                    {{ rebuildingChat
+                      ? (store.locales=='zh' ? '正在根据日志重建…' : 'Rebuilding from log…')
+                      : (store.locales=='zh' ? '基于日志重建会话' : 'Rebuild Chat from Log') }}
+                  </li>
                   <li v-if="contextMenuTargetIndex !== null" @click.stop="branchFromContextMenu">
                     <i class="fa fa-code-fork"></i> {{ store.locales=='zh' ? '从此处分支' : 'Branch from here' }}
                   </li>
@@ -2137,7 +2208,7 @@ import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
 import { getKbProcessingStatus } from '@/services/kbProcessing'
 import { KB_STAGE_DEFS, effectiveKbJobState } from '@/shared/kbProcessing'
-import { chatFollowsGlobalLlm, deepSeekConfig, deepSeekStyleOf, normalizeLlmType, presetFollowsDefaultLlm, resolveLlmSource } from '@/shared/llmSources'
+import { chatFollowsGlobalLlm, deepSeekStyleOf, normalizeLlmType, presetFollowsDefaultLlm, resolveLlmSource } from '@/shared/llmSources'
 import { BUILTIN_AGENT_PRESET_IDS, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
 import {
   estimateChatContextTokens,
@@ -2192,6 +2263,7 @@ import ShellJobsBadge from '@/components/home/ShellJobsBadge.vue'
 import { extractPtcRunOutput, formatPtcValue, type PtcRunOutput } from '@/lib/agent/ptc'
 // 工作区根目录：与智能体工具的相对路径锚点（AgentOptions.cwd）保持同一来源
 import { workspaceRoot } from '@/lib/agent/promptContext'
+import { resolveConfiguredModelRoute } from '@/lib/modelRoute'
 import type { EditDiffFilePreview } from '@/shared/editDiff'
 import type { ChatMode, RelevantBlock, ExecutionUnit, WorkflowUnit, UploadItem, ChatMessage, ChatConfig, Chat, RetrievalStats } from '@/types/chat'
 import {
@@ -3577,6 +3649,8 @@ const isChatMatched = (chat: Chat): boolean => {
 const showBranchTitles = ref(false)  // 分支树是否显示标题文字
 const isTTSSpeaking = ref(false)
 const autoScrollEnabled = ref(true)
+/** 会话操作：“基于日志重建会话”进行中（防止重复触发、菜单显示加载态） */
+const rebuildingChat = ref(false)
 
 const isUserScrolling = ref(false)
 const scrollTimeout = ref<NodeJS.Timeout | null>(null)
@@ -5751,6 +5825,26 @@ const scrollToBottom = () => {
   })
 }
 
+/** 会话操作右键：滚到聊天最上面（停止跟随底部，避免流式输出把视口又拉回去） */
+const scrollChatToTopFromMenu = () => {
+  hideContextMenu()
+  const container = messageContainer.value
+  if (!container) return
+  autoScrollEnabled.value = false
+  isUserScrolling.value = true
+  container.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+/** 会话操作右键：滚到聊天最下面（重新进入跟随底部状态） */
+const scrollChatToBottomFromMenu = () => {
+  hideContextMenu()
+  const container = messageContainer.value
+  if (!container) return
+  autoScrollEnabled.value = true
+  isUserScrolling.value = false
+  container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
+}
+
 // 流式高频滚动：rAF 合并（同一帧只滚一次），直接赋值避免 smooth 动画排队导致的迟钝
 let autoScrollRaf = 0
 const scheduleAutoScroll = () => {
@@ -5760,6 +5854,32 @@ const scheduleAutoScroll = () => {
     const container = messageContainer.value
     if (container && autoScrollEnabled.value) {
       container.scrollTop = container.scrollHeight
+    }
+  })
+}
+
+/**
+ * 折叠 / 展开聊天消息里的思考块、步骤卡片时保持视口稳定。
+ * - 原本跟随底部（autoScrollEnabled）：内容变高或变矮后仍贴底，避免收起思考后停在前文；
+ * - 用户已上滑阅读（autoScrollEnabled=false）：恢复原 scrollTop，不让内容高度变化把视口带走。
+ */
+const toggleWithScrollPreserve = (toggle: () => void) => {
+  const container = messageContainer.value
+  if (!container) {
+    toggle()
+    return
+  }
+  const following = autoScrollEnabled.value
+  const beforeTop = container.scrollTop
+  toggle()
+  void nextTick(() => {
+    const el = messageContainer.value
+    if (!el) return
+    if (following) {
+      el.scrollTop = el.scrollHeight
+      scheduleAutoScroll()
+    } else {
+      el.scrollTop = Math.min(beforeTop, Math.max(0, el.scrollHeight - el.clientHeight))
     }
   })
 }
@@ -8738,9 +8858,6 @@ const onChatsChangedRemote = async () => {
   } catch { /* 存档损坏时忽略 */ }
 }
 
-/** 老聊天「最大令牌数」一次性迁移标记（16000 是旧全局默认值） */
-const MAX_TOKENS_MIGRATION_KEY = 'ai-chats-max-tokens-migrated'
-const LEGACY_DEFAULT_MAX_TOKENS = 16_000
 /** 应用重启时发现的主进程 MCP 遗留会话；懒加载正文时也要把占位消息收口。 */
 const staleMcpChatIds = new Set<string>()
 let startupStaleReconciled = false
@@ -8950,9 +9067,8 @@ const loadChatsFromStorage = async () => {
       autoScrollEnabled.value = true
       isUserScrolling.value = false
       await settleChatScrollToBottom()
-      // 输出上限迁移只做一次：之后用户手动改回 16000 也不再被抬上去
-      let maxTokensMigrated = false
-      try { maxTokensMigrated = localStorage.getItem(MAX_TOKENS_MIGRATION_KEY) === '1' } catch { /* 隐私模式忽略 */ }
+      // 最大令牌数已改为内部统一上限（不再由用户配置）：把旧聊天的历史值归一，
+      // 实际输出上限由请求层按模型剩余上下文自动拟合。
       let maxTokensLifted = false
       chats.value.forEach(chat => {
         // 兼容旧数据：如果没有mode字段，根据配置推断
@@ -8990,11 +9106,7 @@ const loadChatsFromStorage = async () => {
         // effectiveChatModelValue / chatModelContext 解析生效值，不依赖这里的兜底。
         if (chat.config) {
           chat.config.llmType = normalizeLlmType(chat.config.llmType)
-          // 输出上限：老存档的 16000 是旧全局默认值，一次性抬到新默认（用户显式改过的不动）；
-          // 缺失（很老的存档 / 旧导入）也补上默认值，避免请求体里 max_tokens 为空
-          if (typeof chat.config.maxTokens !== 'number' || !(chat.config.maxTokens > 0)) {
-            chat.config.maxTokens = DEFAULT_MAX_TOKENS
-          } else if (!maxTokensMigrated && chat.config.maxTokens === LEGACY_DEFAULT_MAX_TOKENS) {
+          if (chat.config.maxTokens !== DEFAULT_MAX_TOKENS) {
             chat.config.maxTokens = DEFAULT_MAX_TOKENS
             maxTokensLifted = true
           }
@@ -9072,10 +9184,15 @@ const loadChatsFromStorage = async () => {
           if (msg.isExecuting && chat.mcpOrigin !== true && (msg.executionType === 'skill' || msg.executionType === 'workflow')) {
             msg.isExecuting = false
             msg.streaming = false
+            // 智能体任务因应用重启 / 进程中断而停在半途：保留会话 id 后标记可恢复，
+            // 消息下方给出“继续”按钮（由正常发送链路带同一 sessionId 续跑）。
+            if (msg.executionType === 'skill' && msg.agentViewId && chat.agentSessionId) msg.interrupted = true
             chat.isGenerating = false
             chat.activeRequestId = undefined
             if (!msg.content) {
-              msg.content = store.locales=='zh' ? '（执行已中断，请重新运行）' : '(execution interrupted, please rerun)'
+              msg.content = msg.interrupted
+                ? (store.locales=='zh' ? '（上次任务被中断，可在下方点击继续）' : '(Interrupted — click Continue below to resume)')
+                : (store.locales=='zh' ? '（执行已中断，请重新运行）' : '(execution interrupted, please rerun)')
             }
           }
         })
@@ -9086,14 +9203,12 @@ const loadChatsFromStorage = async () => {
           }, 100)
         }
       })
-      // 迁移完成：打标记（即使这次没抬到也记下，避免以后新建的 16000 被误判成旧默认值）
-      if (!maxTokensMigrated) {
-        try { localStorage.setItem(MAX_TOKENS_MIGRATION_KEY, '1') } catch { /* 隐私模式忽略 */ }
-        if (maxTokensLifted) saveChats()
-      }
+      if (maxTokensLifted) saveChats()
       // 当前打开的遗留 MCP 会话在 hydrate 时已收口，把它写回索引/日志；
       // 其余懒加载会话的索引标记已先复位，不影响本轮保存。
       if (staleMcpChatIds.size === 0) saveChats()
+      // 应用重启后的安全恢复询问：本次启动只问当前聊天一次，由用户决定是否继续。
+      setTimeout(() => { maybePromptInterruptedResume() }, 900)
     }
   } catch (e) {
     console.error('加载聊天记录失败:', e)
@@ -11110,6 +11225,53 @@ const markFirstTokenAt = (message: any) => {
   if (message && !message._firstTokenAt) message._firstTokenAt = Date.now()
 }
 
+/** 输出被截断时显示的提示：优先用智能体主进程给的文案，普通聊天用默认文案（对齐 DSH） */
+const truncationNoticeText = (message: any): string => {
+  const custom = String(message?.truncationNotice || '').trim()
+  if (custom) return custom
+  return store.locales === 'zh'
+    ? '输出达到上限，回答被截断；已生成的内容保留在对话中。发送“继续”可让模型接着输出。'
+    : 'Output token limit reached — the reply was cut off; generated output is kept. Send "continue" to resume.'
+}
+
+/**
+ * 应用重启 / 进程中断后的“继续”：不直接改会话日志，而是走正常发送链路发一条“继续”。
+ * 发送链路会复用 chat.agentSessionId（同一会话日志）继续执行；这样预设 / 技能 / 自主
+ * 三种 agent 模式的上下文组装、权限、工具集都与普通发送完全一致。
+ * 临时替换输入框内容，发送后恢复用户原来的草稿与待上传附件。
+ */
+const resumeInterruptedMessage = async (message: any) => {
+  if (!message || currentChat.value?.isGenerating) return
+  const draft = inputText.value
+  const draftUploads = currentUploads.value
+  inputText.value = store.locales === 'zh' ? '继续' : 'Continue'
+  currentUploads.value = []
+  try {
+    await sendMessage({ forceNewTurn: true })
+    if (currentChat.value?.isGenerating) message.interrupted = false
+  } finally {
+    if (!String(inputText.value || '').trim()) inputText.value = draft
+    if (!currentUploads.value.length) currentUploads.value = draftUploads
+  }
+}
+
+let interruptedPromptShown = false
+/** 当前聊天有被应用重启中断的智能体任务时，询问是否继续（对齐 DSH 的 ask 策略） */
+const maybePromptInterruptedResume = () => {
+  if (interruptedPromptShown) return
+  const chat = currentChat.value
+  if (!chat || chat.mcpOrigin || chat.isGenerating) return
+  const msg = [...(chat.messages || [])].reverse().find((m: any) => m?.role === 'assistant' && m?.interrupted)
+  if (!msg) return
+  interruptedPromptShown = true
+  const zh = store.locales === 'zh'
+  ElMessageBox.confirm(
+    zh ? '检测到上次智能体任务被应用重启中断，是否继续？' : 'The last agent run was interrupted by an app restart. Continue it?',
+    zh ? '继续上次任务' : 'Resume interrupted task',
+    { confirmButtonText: zh ? '继续' : 'Continue', cancelButtonText: zh ? '稍后' : 'Later', type: 'warning' },
+  ).then(() => resumeInterruptedMessage(msg)).catch(() => { /* 用户选择稍后；消息下方仍可手动继续 */ })
+}
+
 // 完成一条助手回复：写入最终内容 + token 统计 + 清理生成状态（发送与续接共用）
 const completeAssistantReply = (chatData: any, content: string, metadata?: any) => {
   flushStreamRender()
@@ -11130,6 +11292,15 @@ const completeAssistantReply = (chatData: any, content: string, metadata?: any) 
     // finish_reason、不回 usage，此时 metadata 里没有任何 token 字段。若直接按
     // metadata 取 0，界面会显示「0 tokens」且速度被隐藏，所以这里按输出内容估算。
     const meta = metadata || {}
+    // 输出达到上限是正常终止（对齐 DSH 的 max-tokens）：保留已生成内容，并给用户一个
+    // 可见的“已截断，可继续”提示；不再把这种情况当成请求失败。
+    const finishReason = String(meta.finish_reason ?? meta.finishReason ?? '')
+    if (finishReason) {
+      lastMessage.finishReason = finishReason
+      if (['length', 'max_tokens', 'max_output_tokens'].includes(finishReason.toLowerCase())) {
+        lastMessage.truncated = true
+      }
+    }
     const promptTokens = Number(meta.prompt_tokens ?? meta.promptTokens ?? 0) || 0
     const reportedCompletion = meta.completion_tokens ?? meta.completionTokens
     // 输出 token 估算按正文 + 思考文本计算（思考 token 也计入 completion）
@@ -11283,7 +11454,9 @@ const isMsgThinkCollapsed = (msg: any): boolean => {
 const toggleMsgThinkCollapsed = (msg: any) => {
   if (!msg) return
   // 基于当前实际折叠态取反并显式固化（此后以手动选择为准，不再随流式自动切换）
-  msg.thinkCollapsed = !isMsgThinkCollapsed(msg)
+  toggleWithScrollPreserve(() => {
+    msg.thinkCollapsed = !isMsgThinkCollapsed(msg)
+  })
 }
 const resumeActiveChat = async () => {
   // 仅 Electron 模式有主进程会话可续接；浏览器/LAN 模式无主进程，跳过
@@ -12045,14 +12218,18 @@ const loadContextWindowReal = async (force = false) => {
     // 云端来源（DeepSeek/OpenAI/…）的窗口不会因加载变化，命中否定缓存后不再发请求。
     const loadedKnown = getCachedLoadedContextWindow(key) !== undefined
     const refreshAfter = loadedKnown ? CTX_WINDOW_REFRESH_MS : CTX_WINDOW_REFRESH_MIN_MS
+    // 本地后端需要定期重探「已加载实例」；其它来源若上次探测失败（否定缓存），
+    // 也允许在本轮结束后重试一次，避免服务刚启动时的一次失败把窗口永久锁在 128K。
     const canRefresh = force
-      && LOAD_DEPENDENT_LLM_TYPES.has(provider)
+      && (LOAD_DEPENDENT_LLM_TYPES.has(provider) || !getCachedRealContextWindow(key))
       && (Date.now() - contextWindowCacheAt(key)) > refreshAfter
     if (!canRefresh) return
   }
-  // 探测用配置：DeepSeek 是单来源 + 接口样式，两种样式的 Key / 地址要互相补齐
-  // （/models 需要鉴权；取错块就会漏掉 Key，只能回落标称窗口）
-  const cfg = provider === 'deepseek' ? deepSeekConfig(llm) : ((llm as any)[provider] || {})
+  // 探测用配置必须按「当前聊天的来源索引」解析：
+  // 自定义来源在 llm.custom 里是 { sources, activeIndex } 容器，api_url / api_key 在 sources[i] 里；
+  // 直接把容器传给探测函数会拿不到地址 → 读不到 262144 等真实窗口 → 悄悄退回 128K 兜底。
+  // resolveLlmSource 同时处理 DeepSeek 的 api_style 配置块和自定义来源的合并配置。
+  const cfg = resolveLlmSource(llm, provider, customSourceIndex).config
   // 用带来源的探测：loaded = 已加载实例真正生效的值（含 Ollama 手动设置的上下文长度），
   // 它才能压过「上次记住的值」；模型未加载时拿到的只能是模型上限（model-max）。
   const probe = await AIUtils.fetchModelContextWindowDetail(provider, cfg, model)
@@ -12404,6 +12581,26 @@ const compactChatBeforeSend = async (chatData: any): Promise<boolean> => {
 /** 一次性 LLM 调用（无工具）：供压缩摘要等旁路请求复用当前聊天模型配置 */
 const runOneShotLlm = async (prompt: string): Promise<string> => {
   let out = ''
+  const route = (store.AIconfig.llm as any).compactRoute
+  const resolved = route?.provider && route?.model
+    ? resolveConfiguredModelRoute(store.AIconfig.llm, route)
+    : null
+  if (resolved) {
+    try {
+      await AIUtils.sendChat(
+        resolved.provider,
+        resolved.config,
+        { ...resolved.llmConfig, ...(resolved.contextLimit > 0 ? { context_window: resolved.contextLimit } : {}) },
+        [{ role: 'user', content: prompt }],
+        { onStream: (chunk: string) => { out += chunk } },
+      )
+      return out
+    } catch (e) {
+      // DSH 的压缩模型回退：独立摘要模型不可用时回到当前主模型，不因此中断对话。
+      console.warn('[compact] 摘要模型调用失败，回退当前主模型:', e)
+      out = ''
+    }
+  }
   await store.sendToAI([{ role: 'user', content: prompt }], {
     onStream: (chunk: string) => { out += chunk },
   })
@@ -12798,7 +12995,8 @@ async function generateChatTitle(_firstResponse: string, chatData?: any, firstTe
       // 标题只要一行：关掉深度思考，避免模型输出「思考 + 标题」污染结果
       think: 'none',
       temperature: typeof targetChat.config?.temperature === 'number' ? targetChat.config.temperature : base.temperature,
-      max_tokens: typeof targetChat.config?.maxTokens === 'number' ? targetChat.config.maxTokens : base.max_tokens,
+  // 标题只需要一行：输出上限封顶 512，避免内部统一上限（256000）让这个短请求携带超大上限
+  max_tokens: Math.min(512, typeof targetChat.config?.maxTokens === 'number' ? targetChat.config.maxTokens : base.max_tokens),
     }
 
     const title = await AIUtils.sendChat(
@@ -12850,6 +13048,112 @@ const deleteMessage = async (index: number) => {
   if (hasAgentSession) resetAgentChatSession(chat)
   chat.messages.splice(restoredIndex, 1)
   saveChats()
+}
+
+const rebuildChatFromLogFromMenu = () => {
+  hideContextMenu()
+  void rebuildChatFromLog()
+}
+
+/**
+ * 基于本聊天的会话日志重建消息列表（会话操作）。
+ *
+ * 日志是 append-only 的：界面删除消息 / reset 会话不会删掉此前的 agent 事件。
+ * 这里以日志重建 home 的消息（包括被界面删除或清空、但日志仍保留的内容），随后
+ * 结束旧智能体会话；下一次发送会以重建后的消息作为新会话的种子继续。旧日志不删除。
+ */
+const rebuildChatFromLog = async () => {
+  if (rebuildingChat.value) return
+  const chat = currentChat.value
+  if (!chat) return
+  const zh = store.locales == 'zh'
+  if ((chat as any).mcpOrigin) {
+    ElMessage.warning(zh
+      ? 'MCP 会话由主进程管理，不支持从日志重建'
+      : 'MCP sessions are managed by the host process and cannot be rebuilt from the log')
+    return
+  }
+  if (!aikmIpcAvailable()) {
+    ElMessage.warning(zh ? '当前环境不支持读取会话日志' : 'Session logs are unavailable in this environment')
+    return
+  }
+  if (isExecuting.value || isAgentRunActive.value || (chat.messages || []).some((m: any) => m?.isExecuting === true)) {
+    ElMessage.warning(zh
+      ? '当前任务仍在执行，请先停止后再根据日志重建会话'
+      : 'This chat is still running. Stop it before rebuilding from the log')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      zh
+        ? '将根据本聊天的会话日志重建消息列表：日志中保留但界面已删除或清空的消息会重新出现。\n\n重建后会结束当前智能体会话，下一次发送将以重建后的消息开始新的会话；旧日志不会被删除。是否继续？'
+        : 'Rebuild the message list from this chat\'s session log. Messages still in the log but deleted or cleared from the UI will come back.\n\nThe current agent session will end, and the next message will start a fresh session from the rebuilt messages; the old log is kept. Continue?',
+      zh ? '基于日志重建会话' : 'Rebuild Chat from Log',
+      {
+        confirmButtonText: zh ? '重建' : 'Rebuild',
+        cancelButtonText: zh ? '取消' : 'Cancel',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  const rebuild = (aikmDsh as any)?.sessionLog?.rebuildChat
+  if (typeof rebuild !== 'function') {
+    ElMessage.error(zh ? '当前宿主版本不支持从日志重建会话，请更新或重启应用' : 'This host version cannot rebuild chats from logs; update or restart the app')
+    return
+  }
+  rebuildingChat.value = true
+  let pending: { close: () => void } | null = null
+  try {
+    pending = ElMessage.info({ message: zh ? '正在根据日志重建会话…' : 'Rebuilding chat from the session log…', duration: 0 })
+    const result = await rebuild.call((aikmDsh as any).sessionLog, chat.id, zh)
+    pending?.close()
+    pending = null
+    if (String(currentChat.value?.id || '') !== String(chat.id)) return
+    if (isExecuting.value || isAgentRunActive.value || (chat.messages || []).some((m: any) => m?.isExecuting === true)) {
+      ElMessage.warning(zh ? '重建期间聊天开始执行新任务，请稍后重试' : 'The chat started a new run while rebuilding; try again later')
+      return
+    }
+    const messages = Array.isArray(result?.messages) ? result.messages : []
+    if (!messages.length) {
+      ElMessage.warning(zh
+        ? '这个聊天的日志里没有可重建的智能体消息'
+        : 'This chat\'s session log has no agent messages to rebuild')
+      return
+    }
+    // 旧会话不再复用：清掉会话 id / 计划 / 待办，下一次发送基于重建后的消息重新建会话。
+    resetAgentChatSession(chat)
+    delete (chat as any).__windowed
+    delete (chat as any).__hasMoreHistory
+    delete (chat as any).__messageSeqs
+    delete (chat as any)._lazy
+    chat.messages = messages
+    chat.isGenerating = false
+    autoScrollEnabled.value = true
+    isUserScrolling.value = false
+    saveChats()
+    await nextTick()
+    void settleChatScrollToBottom()
+    const restored = Number(result?.restored) || 0
+    ElMessage.success({
+      message: zh
+        ? `已根据日志重建 ${messages.length} 条消息${restored > 0 ? `（恢复 ${restored} 条已删除消息）` : ''}`
+        : `Rebuilt ${messages.length} messages from the session log${restored > 0 ? ` (restored ${restored} deleted)` : ''}`,
+      duration: 4000,
+      showClose: true,
+    })
+  } catch (error: any) {
+    pending?.close()
+    const message = String(error?.message || error || '')
+    ElMessage.error({
+      message: (zh ? '重建会话失败：' : 'Rebuild failed: ') + message,
+      duration: 5000,
+      showClose: true,
+    })
+  } finally {
+    rebuildingChat.value = false
+  }
 }
 
 const copyMessage = async (content: string) => {
@@ -14156,7 +14460,9 @@ const showLiveStepHeader = (message: any): boolean => {
 
 const toggleLiveStepExpanded = (message: any) => {
   const key = String(Number(message?.timestamp) || 0)
-  liveStepExpanded.value = { ...liveStepExpanded.value, [key]: !liveStepExpanded.value[key] }
+  toggleWithScrollPreserve(() => {
+    liveStepExpanded.value = { ...liveStepExpanded.value, [key]: !liveStepExpanded.value[key] }
+  })
 }
 
 /** 用户手动展开过的「整轮过程」（key = 消息时间戳）；手动展开优先于策略 */
@@ -14203,7 +14509,9 @@ const isTurnFolded = (message: any): boolean => {
 
 const toggleTurnFolded = (message: any) => {
   const ts = String(Number(message?.timestamp) || 0)
-  unfoldedTurns.value = { ...unfoldedTurns.value, [ts]: !unfoldedTurns.value[ts] }
+  toggleWithScrollPreserve(() => {
+    unfoldedTurns.value = { ...unfoldedTurns.value, [ts]: !unfoldedTurns.value[ts] }
+  })
 }
 
 /** 折叠行文案：已执行 N 步（含耗时，若有） */
@@ -14330,7 +14638,9 @@ const isToolUnitExpanded = (msgTs: number, unitId: string | number): boolean => 
 }
 const toggleToolUnitExpanded = (msgTs: number, unitId: string | number) => {
   const k = toolExpandedKey(msgTs, unitId)
-  expandedToolUnits.value = { ...expandedToolUnits.value, [k]: !isToolUnitExpanded(msgTs, unitId) }
+  toggleWithScrollPreserve(() => {
+    expandedToolUnits.value = { ...expandedToolUnits.value, [k]: !isToolUnitExpanded(msgTs, unitId) }
+  })
 }
 
 /** 思考折叠项独立于工具卡片：默认收起，避免长 reasoning 抢占正文空间。 */
@@ -14341,7 +14651,9 @@ const isReasoningExpanded = (msgTs: number, unitId: string | number): boolean =>
 }
 const toggleReasoningExpanded = (msgTs: number, unitId: string | number) => {
   const key = reasoningUnitKey(msgTs, unitId)
-  reasoningExpandedUnits.value = { ...reasoningExpandedUnits.value, [key]: !isReasoningExpanded(msgTs, unitId) }
+  toggleWithScrollPreserve(() => {
+    reasoningExpandedUnits.value = { ...reasoningExpandedUnits.value, [key]: !isReasoningExpanded(msgTs, unitId) }
+  })
 }
 
 /** 取最近一个完整段落的第一行作为折叠摘要（与 DSH 的 ReasoningRow 一致，不调用模型）。 */
@@ -14358,6 +14670,15 @@ const reasoningSummary = (unit: any): string => {
   const first = source.split('\n').map((line) => line.trim()).find(Boolean) || text.split('\n')[0] || ''
   const summary = first.replaceAll('**', '').replace(/\s+/g, ' ').trim()
   return summary.length > 160 ? `${summary.slice(0, 157)}…` : summary
+}
+
+/** 运行中的思考步骤附上实时字数：即使当前段落很长，用户也能看出模型仍在推进。 */
+const reasoningCharCountLabel = (unit: any): string => {
+  if (!unit || unit.status !== 'running') return ''
+  const count = String(unitResultText(unit) || '').length
+  if (!count) return ''
+  const compact = count >= 10000 ? `${(count / 1000).toFixed(1)}k` : String(count)
+  return store.locales == 'zh' ? `${compact} 字` : `${compact} chars`
 }
 /** 折叠态单行摘要：优先输出，其次输入/路径/错误；压缩换行与连续空白为单个空格（不换行、无多余空格） */
 /**
@@ -16599,6 +16920,68 @@ select {
   padding: 0 6px;
   border-radius: 4px;
   white-space: nowrap;
+}
+
+/* 输出被 max_tokens 截断的提示（正文 / 思考已保留） */
+.message-truncation-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(230, 162, 60, 0.45);
+  border-radius: 6px;
+  background: rgba(230, 162, 60, 0.10);
+  color: var(--fontColor, #333);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.message-truncation-notice i {
+  margin-top: 2px;
+  color: #e6a23c;
+}
+
+.message-interrupted-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(144, 147, 153, 0.35);
+  border-radius: 6px;
+  background: rgba(144, 147, 153, 0.10);
+  color: var(--fontColor, #333);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.message-interrupted-notice i {
+  color: var(--fontSecondaryColor, #909399);
+}
+
+.message-interrupted-notice > span {
+  flex: 1;
+}
+
+.message-resume-btn {
+  flex: none;
+  padding: 3px 12px;
+  border: 1px solid var(--accentColor, #0078d4);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accentColor, #0078d4);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.message-resume-btn:hover:not(:disabled) {
+  background: var(--accentColorTransparent, rgba(0, 120, 212, 0.1));
+}
+
+.message-resume-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* 思考中占位样式 */

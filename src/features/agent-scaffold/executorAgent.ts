@@ -22,6 +22,7 @@ import { applyToolPresentation } from '@/lib/agent/presentation'
 import { presetPresentation } from '@/lib/agent/ptc'
 import { normalizeAgentMaxSteps, resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { resolveLlmSource, normalizeLlmType, resolvePresetLlmType, resolvePresetModel } from '@/shared/llmSources'
+import { resolveCompactLlmOption } from '@/lib/modelRoute'
 import { renderTemplate, buildStructuredOutputInstruction } from './render'
 import { tryParseJson } from './parsers'
 import type {
@@ -342,7 +343,8 @@ export class AgentExecutor implements PipelineExecutor {
     }
 
     const options = await buildBatchAgentOptions(unit, this.config, this.store, ctx.runtime)
-    const view = await agentBridge.create(options)
+    const compactLlm = resolveCompactLlmOption(this.store?.AIconfig?.llm)
+    const view = await agentBridge.create(compactLlm ? { ...options, compactLlm } : options)
     this.viewSlot.set(view.id, ctx.slotIndex)
     ctx.attachSession(unit, view.id)
 

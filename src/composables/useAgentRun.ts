@@ -29,7 +29,17 @@ import { requestUserAnswers, questionsOf, dismissAsk } from '@/store/askUser'
 import { dismissPlanReview } from '@/store/planReview'
 // 会话视图 → 消息投影（与集群模式共用同一实现，保证工具调用/思考/来源样式一致）
 import { projectStepsToUnits, projectVisualizations, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview } from '@/lib/agent/projection'
-import { estimateAgentSeedTokens, resolveLimitFor, getTokenScale, rememberTokenScale, tokenScaleKey } from '@/lib/contextUsage'
+import {
+  estimateAgentSeedTokens,
+  resolveLimitFor,
+  getTokenScale,
+  rememberTokenScale,
+  tokenScaleKey,
+  realContextWindowCacheKey,
+  hasProbedRealContextWindow,
+  setCachedRealContextWindow,
+  rememberProbedContextWindow,
+} from '@/lib/contextUsage'
 import {
   buildSkillAgentOptions,
 
@@ -50,6 +60,7 @@ import { agentSessionSignature } from '@/shared/agentSession'
 import { buildAgentAttachmentContext } from '@/shared/fileAttachmentContext'
 import { normalizeLlmType, resolveLlmSource, resolvePresetLlmType, resolvePresetModel } from '@/shared/llmSources'
 import { AIUtils } from '@/shared/ai-core'
+import { resolveConfiguredModelRoute } from '@/lib/modelRoute'
 import { buildKbRetrievalOptions } from '@/shared/kbAiClient'
 import {
   applySelectionToConfig,
@@ -190,6 +201,24 @@ export function useAgentRun(deps: AgentRunDeps) {
     // 聊天级「思考强度」覆盖（模型选择面板里改；缺省跟随全局「设置 → 模型」）
     if (chat.config.reasoningEffort) llmConfig.think = chat.config.reasoningEffort
     return { provider: type, config, llmConfig }
+  }
+
+  /** 把设置页选择的独立摘要模型注入 AgentOptions（缺省回落主模型，不影响主对话请求） */
+  const withConfiguredCompactLlm = (options: AgentOptions): AgentOptions => {
+    if (options.compactLlm) return options
+    const route = (store.AIconfig.llm as any).compactRoute
+    if (!route || !route.provider || !route.model) return options
+    const resolved = resolveConfiguredModelRoute(store.AIconfig.llm, route)
+    if (!resolved) return options
+    return {
+      ...options,
+      compactLlm: {
+        provider: resolved.provider,
+        config: resolved.config,
+        llmConfig: resolved.llmConfig,
+        contextLimit: resolved.contextLimit,
+      },
+    }
   }
 
   /**
@@ -334,6 +363,10 @@ export function useAgentRun(deps: AgentRunDeps) {
           ? (store.locales == 'zh'
             ? '上下文超限，已自动压缩较早的对话并重试'
             : 'Context limit exceeded — earlier turns were summarized and the request retried.')
+          : compaction.kind === 'max-tokens-lowered'
+            ? (store.locales == 'zh'
+              ? '输出上限因上下文不足被调低，已丢弃本次截断回复并自动压缩较早对话后重试'
+              : 'The output cap was lowered by the remaining context — the truncated reply was discarded, earlier turns were summarized and the request retried.')
           : (store.locales == 'zh'
             ? '上下文占用较高，已自动压缩较早的对话（原消息仍保留）'
             : 'Context was getting long — earlier turns were summarized (original messages are kept).'))
@@ -526,11 +559,17 @@ export function useAgentRun(deps: AgentRunDeps) {
       // 不再要求“至少一条真实输出/工具时间线”——若智能体启动即报错/超时且无任何产出，
       // 也必须立即清理转圈并解锁聊天，否则该聊天会因 isExecuting/isGenerating 残留而永久卡死。
       const finalReplyDone = v.status === 'idle' && sawRunning && !v.pendingQuestion && !v.pendingPlanReview && assistantMsg.isExecuting
-      if (finalReplyDone) {
-        assistantMsg.isExecuting = false
-        assistantMsg.streaming = false
-        assistantMsg.stopping = false
-        assistantMsg.executionTime = Date.now() - assistantMsg.timestamp
+  if (finalReplyDone) {
+    assistantMsg.isExecuting = false
+    assistantMsg.streaming = false
+    assistantMsg.stopping = false
+    // 本轮以输出上限截断正常收尾（truncated-giveup / truncated-empty）：把提示持久化到
+    // 消息上，刷新 / 切模块后仍能看到“已截断，可继续”，而不是只剩一段没有解释的思考。
+    if ((v as any).turnTruncated) {
+      assistantMsg.truncated = true
+      if (v.notice) assistantMsg.truncationNotice = v.notice
+    }
+    assistantMsg.executionTime = Date.now() - assistantMsg.timestamp
         // 结束却无任何产出（如启动即报错/无输出）：补一条可见提示，避免空白幽灵气泡；
         // 该标记同时用于跳过“用错误文本生成聊天标题”
         const noRealOutput = !Boolean(
@@ -681,6 +720,12 @@ export function useAgentRun(deps: AgentRunDeps) {
         msg.isExecuting = false
         msg.streaming = false
         msg.stopping = false
+        // 非用户手动停止：说明是应用重启 / 主进程丢失后残留的执行态，标记可恢复
+        if (!force && viewId && chat.agentSessionId) msg.interrupted = true
+        if (view?.turnTruncated) {
+          msg.truncated = true
+          if (view.notice) msg.truncationNotice = view.notice
+        }
         if (!msg.executionTime) msg.executionTime = Date.now() - (msg.timestamp || Date.now())
         // 结束却无任何产出：补提示，避免空白幽灵气泡（手动停止 / 有 lastError / 中断各给提示）
         const hadOutput = Boolean(
@@ -922,6 +967,10 @@ export function useAgentRun(deps: AgentRunDeps) {
     let chat = targetChat || getCurrentChat()
     const isForeground = () => !isolatedInput && String(getCurrentChat()?.id || '') === String(chatId)
     const chatId = String(chat.id)
+    // 新一轮已经开始：清掉旧消息上的「中断恢复」标记，避免本轮运行期间/结束后继续按钮仍可点
+    for (const m of (chat.messages || [])) {
+      if (m && m.role === 'assistant' && m.interrupted) m.interrupted = false
+    }
     // 清空聊天 / 切换会话可能发生在 create 的异步间隙里：以「发起这次任务时的最后一条消息」
     // 作为锚点，异步返回后若它已不在聊天里（被清空/被替换），说明本次任务已作废，
     // 不能再把迟到的 agent 会话挂到已清空的聊天上继续推理。
@@ -955,11 +1004,41 @@ export function useAgentRun(deps: AgentRunDeps) {
       const taskImages = await toTaskImages(images)
       if (abortIfStale()) return null
       // 上下文窗口上限：与主页圆环同源解析（手填 > 已加载实例探测 > 记住值 > 模型上限 > 来源默认），
-      // 交给主进程做请求前预算检查与主动压缩（P0 上下文压缩）
+      // 交给主进程做请求前预算检查与主动压缩（P0 上下文压缩）。
+      // 自定义来源要按本次运行实际使用的来源取索引（聊天可能绑定的是非激活来源）；
+      // 若主页探测结果还没回来，这里补一次探测，避免首个请求就按 128K 兜底创建智能体。
+      let customSourceIndex: number | undefined
+      if (options.provider === 'custom') {
+        const sources = Array.isArray(store.AIconfig.llm.custom?.sources) ? store.AIconfig.llm.custom.sources : []
+        const configId = (options.config as any)?.id
+        const byId = configId !== undefined && configId !== null
+          ? sources.findIndex((s: any) => s && s.id === configId)
+          : -1
+        const chatIndex = chat.config?.customSourceIndex
+        const activeIndex = store.AIconfig.llm.custom?.activeIndex
+        customSourceIndex = byId >= 0
+          ? byId
+          : (typeof chatIndex === 'number' && chatIndex >= 0 && chatIndex < sources.length
+            ? chatIndex
+            : (typeof activeIndex === 'number' && activeIndex >= 0 ? activeIndex : 0))
+      }
+      const contextModel = String(options.llmConfig?.model || options.config?.model || '')
+      if (options.provider && contextModel) {
+        const probeKey = realContextWindowCacheKey(options.provider, contextModel, customSourceIndex)
+        if (!hasProbedRealContextWindow(probeKey)) {
+          try {
+            const probe = await AIUtils.fetchModelContextWindowDetail(options.provider, options.config, contextModel)
+            setCachedRealContextWindow(probeKey, probe?.limit || 0, probe?.from === 'loaded')
+            if (probe?.from === 'loaded' && rememberProbedContextWindow(store.AIconfig.llm, probeKey, probe.limit)) {
+              store.saveConfig()
+            }
+          } catch { /* 探测失败：继续走手填 / 模型默认兜底，不阻塞发送 */ }
+        }
+      }
       const contextLimit = resolveLimitFor(store.AIconfig.llm, {
         provider: options.provider,
-        model: options.llmConfig?.model || options.config?.model,
-        customSourceIndex: store.AIconfig.llm.custom?.activeIndex,
+        model: contextModel,
+        customSourceIndex,
       }).limit
       // 估算校准系数：按「来源 + 模型」复用上次实测的「真实 / 估算」比值（本地后端 tokenizer 与
       // 字符启发式差异可达 ±30%），主进程据此修正请求前预算，并在运行中继续自校准
@@ -984,7 +1063,7 @@ export function useAgentRun(deps: AgentRunDeps) {
         && chat.agentSessionSignature === sessionSignature
         && !chat.planDecision
       const view = await agentBridge.create({
-        ...options,
+        ...withConfiguredCompactLlm(options),
         // 普通会话也遵守用户的思考强度设置；未显式开启时 Agent 循环仍保持 think=none。
         allowThinking: String((options as any).llmConfig?.think || 'none').toLowerCase() !== 'none',
         // 智能体事件与聊天事件共用 chats/<chatId>/session.jsonl

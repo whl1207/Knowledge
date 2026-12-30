@@ -202,6 +202,14 @@ export interface ChatMessage {
   // 深度思考（<think>…</think>，Qwen3/vLLM 等）
   /** 思考内容（从正文剥离，单独折叠展示） */
   reasoning?: string
+  /** 本轮回复因输出上限被截断（finish_reason=length/max_tokens）：已有内容保留，可发送“继续” */
+  truncated?: boolean
+  /** 截断时展示给用户的提示（智能体模式取主进程 agent/notice 的文案；普通聊天用默认文案） */
+  truncationNotice?: string
+  /** 原始 finish_reason（仅普通聊天收尾时记录，便于诊断） */
+  finishReason?: string
+  /** 本次智能体任务因应用重启 / 进程中断而未正常收尾（可在消息上点击“继续”恢复） */
+  interrupted?: boolean
   /** 思考块手动折叠状态（用户点击后固化；未设置时按“思考中展开/出结果折叠”自动判定） */
   thinkCollapsed?: boolean
 

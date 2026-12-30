@@ -19,6 +19,7 @@
  */
 import { agentBridge, type AgentSessionView } from '@/platform/agentBridge'
 import { buildPresetAgentOptions } from '@/lib/agent/presetOptions'
+import { resolveCompactLlmOption } from '@/lib/modelRoute'
 import { resolveText, stringifyValue } from '../template'
 import type { NodeExecutionContext, NodeExecutionResult, WorkflowNodeExecutor } from '../types'
 
@@ -128,7 +129,8 @@ export const agentExecutor: WorkflowNodeExecutor = {
     const stepLimit = Number(options.maxSteps) > 0 ? `最多 ${options.maxSteps} 步` : '无步数上限'
     ctx.log('info', `智能体「${preset?.name || (store.locales === 'en' ? 'General' : '通用智能体')}」启动：${tools.length} 个工具，${stepLimit}`)
 
-    const view = await agentBridge.create(options)
+    const compactLlm = resolveCompactLlmOption(store?.AIconfig?.llm)
+    const view = await agentBridge.create(compactLlm ? { ...options, compactLlm } : options)
     const abort = (): void => { void agentBridge.cancel(view.id, 'user').catch(() => { /* 已收敛 */ }) }
     if (ctx.signal.aborted) abort()
     ctx.signal.addEventListener('abort', abort, { once: true })

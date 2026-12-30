@@ -28,6 +28,10 @@ export interface IpcRendererApi {
 
 /** 命名空间 IPC（preload 的 `dsh` 对象） */
 export interface AikmDshApi {
+  /** 聊天内可视化卡片导出（PNG / 独立 HTML） */
+  visualization: {
+    export(payload: import('@/shared/visualizationExport').VisualizationExportPayload): Promise<import('@/shared/visualizationExport').VisualizationExportResult>
+  }
   sessionLog: {
     list(): Promise<Array<{ id: string; events: number; lastTs: number }>>
     /** 外部渠道（微信等）的会话摘要，按最近活动倒序 */
@@ -50,6 +54,8 @@ export interface AikmDshApi {
     derive(requestId: string): Promise<import('@/types/session-log').DerivedMessage[]>
     /** 从某个聊天的会话日志读取 HTML 可视化正文（渲染层按需调用） */
     readVisualization(chatId: string, id: string, sessionId?: string): Promise<import('@/shared/visualization').VisualizationRecord | null>
+    /** 按聊天会话日志重建消息（恢复界面已删除、日志仍保留的内容；旧日志不删除） */
+    rebuildChat(chatId: string, zh?: boolean): Promise<import('@/lib/agent/sessionLogImport').RebuiltChatResult>
     integrity(requestId: string): Promise<import('@/types/session-log').SessionLogIntegrity>
     append(requestId: string, type: 'tool/result' | 'user/message', event: any): Promise<{ success: boolean }>
     clearAll(): Promise<{ success: boolean }>

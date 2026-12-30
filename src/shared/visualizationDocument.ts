@@ -37,18 +37,55 @@ function baseDocumentCss(theme: VisualizationTheme, opts: { standalone?: boolean
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: ${background}; color: var(--aikm-fg); overflow: ${overflow}; }
-body { padding: 12px; font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; overflow-wrap: anywhere; }
+body { padding: 12px; font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI Emoji', 'Apple Color Emoji', 'Noto Color Emoji', sans-serif; overflow-wrap: anywhere; }
 a { color: var(--aikm-accent); }
 `.trim()
 }
 
-export function visualizationCsp(): string {
+/**
+ * 给模型 HTML 自带的 font-family 声明追加 Emoji 字体回退（保留原字体，只补末尾）。
+ * 否则模型常见的 `font-family: Arial, sans-serif` 会盖掉 base 的字体栈；而我们的
+ * 本地 Emoji @font-face 不在它的候选列表里，UOS 上表情仍会空白。
+ */
+function addEmojiFallbackToCss(css: string): string {
+  return css.replace(/font-family\s*:\s*([^;{}]+)/gi, (match, rawValue: string) => {
+    if (/noto color emoji/i.test(rawValue)) return match
+    const importantMatch = /\s*!important\s*$/i
+    const important = importantMatch.test(rawValue)
+    const value = rawValue.replace(importantMatch, '').trim()
+    if (!value) return match
+    return `font-family: ${value}, 'Noto Color Emoji'${important ? ' !important' : ''}`
+  })
+}
+
+function addEmojiFontFallback(html: string): string {
+  let out = html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_m, open: string, css: string, close: string) =>
+    `${open}${addEmojiFallbackToCss(css)}${close}`)
+  out = out.replace(/\bstyle\s*=\s*"([^"]*)"/gi, (_m, value: string) =>
+    `style="${addEmojiFallbackToCss(value)}"`)
+  out = out.replace(/\bstyle\s*=\s*'([^']*)'/gi, (_m, value: string) =>
+    `style='${addEmojiFallbackToCss(value)}'`)
+  // SVG 的 font-family 表现属性（不在 style 块里）
+  out = out.replace(/\bfont-family\s*=\s*("([^"]*)"|'([^']*)')/gi, (match, _quoted, dq: string | undefined, sq: string | undefined) => {
+    const value = dq !== undefined ? dq : (sq || '')
+    if (!value || /noto color emoji/i.test(value)) return match
+    return `font-family="${`${value}, 'Noto Color Emoji'`.replace(/"/g, '&quot;')}"`
+  })
+  return out
+}
+
+export function visualizationCsp(opts: { assetSource?: string } = {}): string {
+  // 宿主内置资产（Noto Color Emoji 的 CSS / woff2）来自应用自身目录：
+  // 生产是 file:，开发是 http://localhost:5173；只给这一来源放行，模型自带的
+  // 外部字体/样式仍会被 findExternalVisualizationAssets 拦截且不在白名单里。
+  const assetSource = String(opts.assetSource || '').trim()
+  const extra = assetSource && !/[\s;'"]/.test(assetSource) ? ` ${assetSource}` : ''
   return [
     "default-src 'none'",
     "script-src 'unsafe-inline'",
-    "style-src 'unsafe-inline'",
+    `style-src 'unsafe-inline'${extra}`,
     'img-src data: blob:',
-    'font-src data:',
+    `font-src data:${extra}`,
     "connect-src 'none'",
     'media-src data: blob:',
     "frame-src 'none'",
@@ -75,6 +112,17 @@ function runtimeScript(token: string): string {
     } catch (e) {}
     return text.slice(0, 300);
   }
+  // 卡片提供宿主右键菜单（导出图片 / HTML）。iframe 里的右键不会冒泡到父页面，
+  // 这里把坐标转给宿主；不 stopPropagation，页面自己的右键交互仍可收到事件。
+  document.addEventListener('contextmenu', function (ev) {
+    try {
+      post('contextmenu', {
+        x: Math.round((ev && ev.clientX) || 0),
+        y: Math.round((ev && ev.clientY) || 0),
+      });
+    } catch (e) {}
+    try { if (ev && ev.preventDefault) ev.preventDefault(); } catch (e) {}
+  }, true);
   post('boot', {});
   window.addEventListener('error', function (ev) {
     post('error', { message: shortError(ev && (ev.error || ev.message || ev)) });
@@ -125,15 +173,28 @@ export function buildVisualizationDocument(input: {
   theme: VisualizationTheme
   token: string
   zh?: boolean
+  /** 可选：宿主内置的 Emoji @font-face 样式（应用相对路径转成绝对 URL） */
+  emojiStyleHref?: string
+  /** 上面的样式/字体所在来源（file: 或页面 origin），只用于放行本地字体 */
+  emojiStyleSource?: string
 }): string {
-  const fragment = String(input.fragment || '')
-  const csp = visualizationCsp()
+  const fragment = input.emojiStyleHref
+    ? addEmojiFontFallback(String(input.fragment || ''))
+    : String(input.fragment || '')
+  const csp = visualizationCsp({ assetSource: input.emojiStyleSource })
   const baseCss = baseDocumentCss(input.theme)
   const runtime = runtimeScript(input.token)
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp.replace(/"/g, '&quot;')}">`
-  const headInject = `${cspMeta}<style>${baseCss}</style>${runtime}`
+  const emojiLink = input.emojiStyleHref
+    ? `<link rel="stylesheet" href="${String(input.emojiStyleHref).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}">`
+    : ''
+  const headAssets = `${cspMeta}${emojiLink}<style>${baseCss}</style>${runtime}`
   if (/<!doctype|<html[\s>]/i.test(fragment)) {
     let doc = fragment
+    // Blob 文档里没有 <meta charset> 时，非 ASCII（Emoji / 中文）可能按错误编码解析，
+    // 既会让文字变乱，也会让 @font-face 的 unicode-range 匹配不到实际字符。
+    const charsetMeta = /<meta\b[^>]*\bcharset\s*=/i.test(doc) ? '' : '<meta charset="utf-8">'
+    const headInject = `${charsetMeta}${headAssets}`
     if (/<head(\s[^>]*)?>/i.test(doc)) doc = doc.replace(/<head(\s[^>]*)?>/i, (m) => `${m}${headInject}`)
     else if (/<html(\s[^>]*)?>/i.test(doc)) doc = doc.replace(/<html(\s[^>]*)?>/i, (m) => `${m}<head>${headInject}</head>`)
     else doc = headInject + doc
@@ -146,6 +207,7 @@ export function buildVisualizationDocument(input: {
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     cspMeta,
+    emojiLink,
     `<title>${String(input.title || 'Visualization').replace(/[<>]/g, '')}</title>`,
     `<style>${baseCss}</style>`,
     runtime,

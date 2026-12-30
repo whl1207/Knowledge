@@ -11,15 +11,19 @@ import {
   DEFAULT_MAX_TOKENS,
   MAX_TOKENS_SETTING_MAX,
   MIN_MAX_TOKENS,
+  OUTPUT_CAP_MIN_TOKENS,
   bodyMaxTokensField,
   clampBodyMaxTokens,
   clampMaxTokens,
   downgradeBodyMaxTokens,
+  estimateRequestInputTokens,
+  fitOutputCap,
   inferLimitModel,
   inferLimitProvider,
   isMaxTokensTooLargeError,
   knownMaxOutputTokens,
   normalizeRequestedMaxTokens,
+  parseServerMaxTokensLimit,
 } from './outputTokens'
 
 interface Case {
@@ -117,6 +121,55 @@ export function runOutputTokensSelfTest(): Case[] {
   add('不误判：普通鉴权错误', !isMaxTokensTooLargeError('{"error":{"message":"Incorrect API key provided"}}'))
   add('不误判：空串', !isMaxTokensTooLargeError(''))
 
+  // ---------- 按剩余上下文拟合输出上限（对齐 DSH fitOutputCap） ----------
+  add('拟合：上下文未知保持配置原值', fitOutputCap(128_000, 0, 90_000) === 128_000)
+  add('拟合：宽裕窗口不降低配置值', fitOutputCap(128_000, 262_144, 90_860) === 128_000)
+  add('拟合：1M 窗口下 256K 配置保持原值', fitOutputCap(256_000, 1_048_576, 90_000) === 256_000)
+  {
+    // 262144 − 90860 = 171284；余量 min(32768, 42821) = 32768；可输出 138516
+    const v = fitOutputCap(256_000, 262_144, 90_860)
+    add('拟合：256K 配置在 262144 窗口拟合为 138516', v === 138_516, String(v))
+  }
+  {
+    // 98304 − 90860 = 7444；余量 1861；拟合 5583
+    const v = fitOutputCap(32_000, 98_304, 90_860)
+    add('拟合：32K 配置在 98304 窗口拟合为 5583（而非整 32K）', v === 5_583, String(v))
+  }
+  add('拟合：极小剩余空间保底 1024', fitOutputCap(32_000, 100_000, 99_500) === OUTPUT_CAP_MIN_TOKENS)
+  add('拟合：配置低于 1024 时尊重配置', fitOutputCap(512, 8_000, 7_000) === 512)
+  add('拟合：输入为空时按空余空间计算', fitOutputCap(32_000, 65_536, 0) === 32_000)
+  add('拟合：非法配置返回 undefined', fitOutputCap(0, 100_000, 1_000) === undefined)
+  add('拟合：输入超过窗口仍保底 1024', fitOutputCap(32_000, 100_000, 120_000) === OUTPUT_CAP_MIN_TOKENS)
+
+  // ---------- 估算请求输入（用于拟合） ----------
+  {
+    const plain = estimateRequestInputTokens([{ role: 'user', content: 'hello world' }])
+    const withImage = estimateRequestInputTokens([{ role: 'user', content: 'hello world', images: ['x'] }])
+    add('输入估算：图片按张数与正文一起计入', withImage - plain === 800, `${plain}/${withImage}`)
+    const withCalls = estimateRequestInputTokens([
+      { role: 'assistant', content: '', tool_calls: [{ function: { name: 'read_file', arguments: '{"path":"a"}' } }] },
+    ])
+    const withoutCalls = estimateRequestInputTokens([{ role: 'assistant', content: '' }])
+    add('输入估算：OpenAI 形态的 tool_calls 也计入', withCalls > withoutCalls, `${withoutCalls}/${withCalls}`)
+    const withReasoning = estimateRequestInputTokens([{ role: 'assistant', content: '', reasoning_content: 'thinking about the next step' }])
+    add('输入估算：回放的 reasoning_content 计入', withReasoning > withoutCalls, `${withoutCalls}/${withReasoning}`)
+    const withTools = estimateRequestInputTokens([{ role: 'user', content: 'hi' }], [{ type: 'function', function: { name: 'read_file' } }])
+    const withoutTools = estimateRequestInputTokens([{ role: 'user', content: 'hi' }])
+    add('输入估算：工具 schema 计入', withTools > withoutTools, `${withoutTools}/${withTools}`)
+  }
+
+  // ---------- 服务端 400 给出的输出上限 ----------
+  add('服务端上限：vLLM 上下文不足',
+    parseServerMaxTokensLimit('max_tokens is too large: 32000. This model supports at most 4096 completion tokens, as 90860 prompt tokens are in the context window (98304 - 90860 = 7444).') === 4_096)
+  add('服务端上限：OpenAI 文案',
+    parseServerMaxTokensLimit('max_tokens is too large: 32768. This model supports at most 16384 completion tokens, whereas you provided 32768.') === 16_384)
+  add('服务端上限：Anthropic 文案',
+    parseServerMaxTokensLimit('max_tokens: 32768 > 4096, which is the maximum allowed number of output tokens for claude-3-haiku-20240307') === 4_096)
+  add('服务端上限：必须小于等于文案',
+    parseServerMaxTokensLimit('max_tokens must be less than or equal to 8192') === 8_192)
+  add('服务端上限：没有数字返回 null', parseServerMaxTokensLimit('max_tokens 超过上限，请调小') === null)
+  add('服务端上限：空串返回 null', parseServerMaxTokensLimit('') === null)
+
   // ---------- 来源 / 模型推断 ----------
   add('推断来源：Anthropic 端点', inferLimitProvider('https://api.anthropic.com/v1/messages') === 'anthropic')
   add('推断来源：Anthropic 头（自建网关）', inferLimitProvider('https://gw.example.com/v1/messages', { 'anthropic-version': '2023-06-01' }) === 'anthropic')
@@ -130,6 +183,7 @@ export function runOutputTokensSelfTest(): Case[] {
 
   // 一致性：默认值必须落在设置范围内，否则设置页会显示一个填不进去的值
   add('默认值在设置范围内', DEFAULT_MAX_TOKENS > MIN_MAX_TOKENS && DEFAULT_MAX_TOKENS <= MAX_TOKENS_SETTING_MAX)
+  add('默认上限与 DSH 对齐为 256000', DEFAULT_MAX_TOKENS === 256_000)
 
   return cases
 }

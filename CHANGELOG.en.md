@@ -13,13 +13,30 @@
 
 - **Inline HTML visualizations**: agents can write charts or dashboards directly into the current session log and place them inline in the reply with a marker, with chunked generation progress, sandboxed rendering, on-demand loading and theme adaptation, without using workspace files.
 - **Legacy dashboard migration**: inline HTML charts previously generated as workspace files are imported into the session log when an old chat is opened, while the original files are left in place.
+- **Visualization card export**: right-click a visualization card to choose "Export as Image" or "Export as HTML"; images keep the current theme and the page's rendered content (including Canvas charts), and standalone HTML opens directly in a browser.
+- **Rebuild chat from session log**: Chat Actions now rebuilds messages from this chat's session log, restoring attempts and replies that were deleted or cleared from the UI with their final pre-deletion content; the old log is kept, and the next message starts a fresh agent session from the rebuilt messages.
+- **Quick chat scrolling**: Chat Actions now includes "Scroll to Top" and "Scroll to Bottom".
+- **Dedicated summarization model**: model settings now let context compaction use a separate configured source and model, falling back to the current model if summarization fails.
 
 ### Changed
 
 - **Export chat to workspace**: the menu now writes to the current chat's workspace (hidden when no workspace is selected), Markdown no longer includes export metadata, and interactive charts are saved as standalone HTML files linked at their positions in the reply.
 - **Message context menu**: work step display, while-running display and collapse timing now live under "Step Display"; branch from here, compact context and clear chat now live under "Chat Actions".
+- **Visualize enabled by default in Normal mode**: Normal mode's default tools already include visualize; existing profiles with a saved tool whitelist missing it get a one-time migration on startup (it can still be turned off in Tool Management afterwards).
 - **Export message as Markdown**: the desktop app now uses a Save As dialog and reports the saved location, removes export metadata from the Markdown, and saves interactive charts as standalone HTML files linked at their positions in the reply.
 - **Table column widths**: the Markdown reader and Word export now keep a readable width for short label columns and distribute the remaining width to long text columns.
+- **Context window detection**: custom sources now read the real model window (for example 262144) from the active source, and agents probe before their first run instead of falling back to 128K.
+- **Automatic output cap fitting**: manual max-token configuration has been removed from model settings; each request now fits its output cap to the remaining model context (built-in ceiling 256000), and truncated replies keep generated reasoning and offer to continue.
+- **Continuation cap after truncation**: fixed the next request's output cap being accidentally lowered to 32768 after a truncated step; the continuation boost now only raises smaller caps and never reduces the unified 256000 default.
+- **Markdown reading position**: refreshing or reloading the same file now keeps the current scroll position; switching files still starts from the top.
+- **Edit step diffs**: fixed some edit steps showing only line numbers and +/- markers without the changed text, and restored diff contents from raw tool results when loading existing chats.
+- **Bundled emoji font**: packaged Noto Color Emoji for Linux (including UOS) and enabled font fallbacks in chat messages, the Markdown reader, Mermaid charts and HTML visualizations so emoji icons render instead of appearing blank.
+- **Thinking fold scrolling**: expanding or collapsing live thinking, tool steps or a whole process now preserves the chat scroll position—staying pinned to the bottom when following, and not jumping back when reading older messages.
+- **Live thinking step updates**: a running collapsed thinking step now shows the latest complete paragraph and a live character count, while expanding it shows the full streaming reasoning; the whole long thought is no longer stuffed into the collapsed summary, so the UI no longer looks frozen.
+- **Long-task reliability**: when a lowered context-fitted output cap truncates a reply it is discarded, history is compacted and the step retried; goals pause automatic rounds on output-cap endings, and compatible sources replay prior reasoning to avoid rethinking from scratch.
+- **Agent progress updates**: agents now give a 1–2 sentence update before starting and at natural checkpoints.
+- **Interrupted task continuation**: after an app restart, interrupted agent messages show a Continue button that resumes the same session.
+- **Image offload**: older tool images become persistent path references under context pressure and can still be reopened with read_image.
 
 ## 2026-12-29
 

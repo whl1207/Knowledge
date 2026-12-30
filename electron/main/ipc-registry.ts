@@ -35,7 +35,8 @@ import { cuaService } from './cua-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
 import { streamSlimLegacyKb } from './kb-stream-slim'
 import { getSubagentCatalog, resumeSubagentForParent, closeSubagentForParent, disposeSubagentsForOwner } from './tools'
-import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
+import { projectSessionEvents, rebuildChatHistoryFromEvents } from '@/lib/agent/sessionLogImport'
+import { exportVisualization } from './visualization-export'
 
 type IpcHandler = (payload: any, event: IpcMainInvokeEvent) => Promise<any> | any
 
@@ -359,13 +360,26 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
     sessionLog.clearAll()
     return { success: true }
   })
-  registerIpc('sessionLog:clearBefore', (payload) => {
-    const cutoffTs = payload?.cutoffTs
-    const cutoff = typeof cutoffTs === 'number' && cutoffTs > 0 ? cutoffTs : null
-    return { removed: sessionLog.clearBefore(cutoff) }
-  })
+registerIpc('sessionLog:clearBefore', (payload) => {
+  const cutoffTs = payload?.cutoffTs
+  const cutoff = typeof cutoffTs === 'number' && cutoffTs > 0 ? cutoffTs : null
+  return { removed: sessionLog.clearBefore(cutoff) }
+})
 
-  // ---------------- agent:*（Agent 循环标准化） ----------------
+// ---------------- visualization:*（聊天内可视化卡片导出） ----------------
+registerIpc('visualization:export', (payload, event) => {
+  return exportVisualization(payload, event)
+})
+
+// ---------------- sessionLog:rebuildChat（基于聊天日志重建消息） ----------------
+registerIpc('sessionLog:rebuildChat', (payload) => {
+  const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : ''
+  if (!chatId) throw new IPCError('INVALID_ARGUMENT', '缺少 chatId')
+  const events = sessionLog.readFileEvents(chatStore.chatSessionPath(chatId))
+  return rebuildChatHistoryFromEvents(events, { zh: payload?.zh !== false })
+})
+
+// ---------------- agent:*（Agent 循环标准化） ----------------
   registerIpc('agent:create', (payload) => {
     const options = payload?.options
     if (!options?.provider) throw new IPCError('INVALID_ARGUMENT', '缺少 provider')

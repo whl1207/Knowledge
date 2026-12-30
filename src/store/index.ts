@@ -20,7 +20,7 @@ import { migratePresetToolBundles, syncCapabilityBooleans } from '@/lib/agent/ca
 import { normalizeWebSearchConfig, newWebSearchCustomSource, toCustomProviderId, type WebSearchConfig, type WebSearchCustomSource } from '@/shared/webSearch'
 import { normalizeWebFetchConfig, type WebFetchConfig, type WebFetchChannelId } from '@/shared/webFetch'
 import { BROWSER_SEARCH_ENGINES, DEFAULT_BROWSER_SEARCH_ENGINE } from '@/shared/browserSearch'
-import { migrateLegacyContextWindow } from '@/lib/contextUsage'
+import { getTokenScale, migrateLegacyContextWindow, resolveLimitFor } from '@/lib/contextUsage'
 import { deepSeekConfig, deepSeekStyleOf, migrateDeepSeekMerge, normalizeLlmType, normalizeLlmTypeList, DEEPSEEK_LEGACY_TYPE } from '@/shared/llmSources'
 // 每次请求的输出上限默认值（与设置页 / 请求侧夹取共用同一份常量，避免各处写死不同数字）
 import { DEFAULT_MAX_TOKENS } from '@/shared/outputTokens'
@@ -891,11 +891,14 @@ export const usestore = defineStore('data', {
                 // 通用配置
                 online: false,
                 temperature: 0.7,
-                // 每次请求的输出上限（聊天创建时会快照到 chat.config.maxTokens）。
-                // 32k：兼顾智能体写文件 / 长文生成不频繁截断，同时被请求侧按模型上限夹取，
-                // 不会因为 gpt-4o / claude-3-haiku 这类小上限模型而 400（见 shared/outputTokens.ts）
-                max_tokens: DEFAULT_MAX_TOKENS,
-                // 上下文窗口上限（历史全局值；已被来源级 contextWindowByProvider 取代，
+// 每次请求的输出上限（聊天创建时会快照到 chat.config.maxTokens）。
+// 256k：与 DSH 的 DeepSeek 适配器默认一致，只作上限；每次请求再由请求层按模型剩余
+// 上下文拟合，已知模型上限与 400 降级继续兜底（见 shared/outputTokens.ts）
+max_tokens: DEFAULT_MAX_TOKENS,
+// 上下文压缩摘要的独立模型路由（来源 + 模型）；null = 跟随当前主模型。
+// 参照 DSH compaction-basic 的 summarizationProvider / summarizationModel。
+compactRoute: null as { provider: string; customSourceId?: number; model: string } | null,
+// 上下文窗口上限（历史全局值；已被来源级 contextWindowByProvider 取代，
                 // 旧存档里可能非 0，由 migrateLegacyContextWindow 一次性下沉到来源级后清零）
                 contextWindow: 0,
                 // 上下文窗口上限——来源级手填覆盖（key = llmType；自定义来源为 'custom:<激活索引>'）
@@ -2443,17 +2446,13 @@ export const usestore = defineStore('data', {
                     needPersist = true
                 }
 
-                // 迁移（最大令牌数）：16000 是旧默认值，仍停在它的存档一次性抬到新默认；
-                // 用户显式改过别的值不动。打标记只做一次——之后手动改回 16000 也不会被再次抬上去。
-                try {
-                    if (localStorage.getItem('llm-max-tokens-migrated') !== '1') {
-                        if (this.AIconfig.llm?.max_tokens === 16_000) {
-                            this.AIconfig.llm.max_tokens = DEFAULT_MAX_TOKENS
-                            needPersist = true
-                        }
-                        localStorage.setItem('llm-max-tokens-migrated', '1')
-                    }
-                } catch { /* 隐私模式：忽略标记写入失败 */ }
+                // 最大令牌数不再由用户配置：统一使用内置上限（256000），请求层再按每个模型
+                // 剩余上下文自动拟合（只调低、不调高）。旧存档里的任意手动值也在这里归一，
+                // 避免旧值继续压低输出上限。
+                if (this.AIconfig.llm && this.AIconfig.llm.max_tokens !== DEFAULT_MAX_TOKENS) {
+                    this.AIconfig.llm.max_tokens = DEFAULT_MAX_TOKENS
+                    needPersist = true
+                }
             }
             if (localStorage.getItem('UI') !== null) {
                 this.UI = JSON.parse(localStorage.getItem('UI')!)
@@ -2710,6 +2709,17 @@ export const usestore = defineStore('data', {
                 } catch (e) {
                     this.remoteRoots = []
                 }
+            }
+
+            // 普通模式默认开启可视化工具：旧存档若已保存显式工具白名单但从未迁移过，补入 visualize。
+            // 用独立标记保证只补一次；之后用户在「设置 → 工具」里关掉，不会被再次强行打开。
+            // （agentTools 为 null 时本就使用默认全集，已包含 visualize；这里只处理旧白名单。）
+            if (localStorage.getItem('aikm-agent-tools-visualize-v1') === null) {
+                if (Array.isArray(this.agentTools) && !this.agentTools.includes('visualize')) {
+                    this.agentTools = [...this.agentTools, 'visualize']
+                    needPersist = true
+                }
+                try { localStorage.setItem('aikm-agent-tools-visualize-v1', '1') } catch { /* 忽略 */ }
             }
 
             // 迁移结果统一落盘（此时 llmSourceStatus / llmDisabledSources 已读入内存，不会被覆盖）
@@ -4778,7 +4788,28 @@ export const usestore = defineStore('data', {
                 // 统一分派到 AIUtils.sendChat（与知识处理模块 kbAiClient 共用同一实现，
                 // 所有 provider 的请求构建/凭据解析/流式/工具调用都在该单一入口完成）
                 const providerConfig = this.currentLLMConfig
-                return await AIUtils.sendChat(llmConfig.type, providerConfig, llmConfig, finalMessages, options)
+                // 把本次来源 / 模型实际生效的上下文窗口交给请求层，由它按「窗口 − 估算输入」
+                // 拟合本次 max_tokens（对齐 DSH 的 fitOutputCap，避免配置值超出剩余空间被 400 拒绝后盲降）
+                const providerType = normalizeLlmType(String(llmConfig.type || ''))
+                const activeConfig = (providerConfig || {}) as any
+                const contextModel = String(activeConfig.model || (llmConfig as any).model || '')
+                let customSourceIndex: number | undefined
+                if (providerType === 'custom') {
+                    const idx = Number((llmConfig as any).custom?.activeIndex)
+                    if (Number.isFinite(idx) && idx >= 0) customSourceIndex = idx
+                }
+                let contextWindow = 0
+                try {
+                    contextWindow = Number(resolveLimitFor(llmConfig, {
+                        provider: providerType,
+                        model: contextModel,
+                        ...(customSourceIndex !== undefined ? { customSourceIndex } : {}),
+                    }).limit) || 0
+                } catch { /* 预算解析失败不阻塞发送 */ }
+                const requestLlmConfig = contextWindow > 0
+                    ? { ...llmConfig, context_window: contextWindow, token_scale: getTokenScale(providerType, contextModel) }
+                    : llmConfig
+                return await AIUtils.sendChat(llmConfig.type, providerConfig, requestLlmConfig, finalMessages, options)
             } catch (error) {
                 console.error('AI请求失败:', error);
                 options?.onError?.(error as Error);

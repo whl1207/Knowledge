@@ -11,6 +11,11 @@ import {
 } from './visualization'
 import { buildStandaloneVisualizationDocument, buildVisualizationDocument, visualizationCsp } from './visualizationDocument'
 import { VisualizationSlotPool } from './visualizationSlots'
+import {
+  planVisualizationCapture,
+  sanitizeVisualizationExportName,
+  visualizationExportFileName,
+} from './visualizationExport'
 
 export interface VisualizationSelfTestCase {
   name: string
@@ -188,6 +193,59 @@ export function runVisualizationSelfTest(): VisualizationSelfTestCase[] {
       && !standalone.includes('Content-Security-Policy')
       && !standalone.includes('parent.postMessage')
       && standalone.includes('<div id="export">x</div>'))
+  const emojiDoc = buildVisualizationDocument({
+    fragment: '<div id="emoji">📊 ✅</div>',
+    title: 'emoji',
+    theme: { bg: '#111', surface: '#222', fg: '#eee', muted: '#999', border: '#444', accent: '#4af', radius: '8px' },
+    token: 'tok-emoji',
+    zh: true,
+    emojiStyleHref: 'file:///opt/AI-KM/fonts/noto-color-emoji/emoji.css',
+    emojiStyleSource: 'file:',
+  })
+  add('可视化 iframe 可加载宿主内置 Emoji 字体样式，且只放行本地来源',
+    emojiDoc.includes('<link rel="stylesheet" href="file:///opt/AI-KM/fonts/noto-color-emoji/emoji.css">')
+      && emojiDoc.includes("style-src 'unsafe-inline' file:")
+      && emojiDoc.includes('font-src data: file:')
+      && emojiDoc.includes('Noto Color Emoji')
+      && !emojiDoc.includes('https://'))
+  const styledEmojiDoc = buildVisualizationDocument({
+    fragment: '<style>.card{font-family:Arial, sans-serif;color:red}</style><div class="card" style="font-family:Tahoma">📊</div><svg><text font-family="Verdana">✅</text></svg>',
+    title: 'emoji-style',
+    theme: { bg: '#111', surface: '#222', fg: '#eee', muted: '#999', border: '#444', accent: '#4af', radius: '8px' },
+    token: 'tok-emoji-style',
+    emojiStyleHref: 'file:///opt/AI-KM/fonts/noto-color-emoji/emoji.css',
+    emojiStyleSource: 'file:',
+  })
+  add('模型 HTML 自带的 font-family（style 块 / 内联样式 / SVG 属性）也会追加 Emoji 回退',
+    styledEmojiDoc.includes("font-family: Arial, sans-serif, 'Noto Color Emoji'")
+      && styledEmojiDoc.includes("font-family: Tahoma, 'Noto Color Emoji'")
+      && styledEmojiDoc.includes('font-family="Verdana, \'Noto Color Emoji\'"'))
+
+  add('可视化 iframe 运行时上报右键坐标，独立导出 HTML 不携带宿主菜单脚本',
+    doc.includes("post('contextmenu'")
+      && doc.includes("addEventListener('contextmenu'")
+      && !standalone.includes("post('contextmenu'"))
+
+  const normalPlan = planVisualizationCapture(760, 1200)
+  add('导出图片：常规尺寸使用 2x 且不截断',
+    normalPlan.width === 760 && normalPlan.height === 1200 && normalPlan.scale === 2 && !normalPlan.truncated)
+  const tallPlan = planVisualizationCapture(760, 45000)
+  add('导出图片：超过 30000px 高度会截断并自动降低倍率',
+    tallPlan.width === 760
+      && tallPlan.height === 30000
+      && tallPlan.truncated
+      && tallPlan.scale >= 1
+      && tallPlan.scale <= 2
+      && Math.round(tallPlan.height * tallPlan.scale) <= 32000
+      && Math.round(tallPlan.width * tallPlan.scale) * Math.round(tallPlan.height * tallPlan.scale) <= 40_000_000)
+  const narrowPlan = planVisualizationCapture(100, 0)
+  add('导出图片：宽度夹取到 320px，无内容高度时返回 0',
+    narrowPlan.width === 320 && narrowPlan.height === 0 && narrowPlan.scale === 1)
+  add('导出文件名过滤非法字符并规避 Windows 保留名',
+    visualizationExportFileName('销售/仪表盘: 2026', 'png') === '销售_仪表盘__2026.png'
+      && visualizationExportFileName('', 'html') === 'visualization.html'
+      && sanitizeVisualizationExportName('CON', 'x') === '_CON'
+      && !/[\\/:*?"<>|]/.test(visualizationExportFileName('a\\b/c:d*e?f"g<h>i|j', 'html')))
 
   const pool = new VisualizationSlotPool(2)
   const first = pool.tryAcquire()

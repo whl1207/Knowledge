@@ -183,6 +183,10 @@ const dsh = {
     readVisualization(chatId: string, id: string, sessionId?: string): Promise<VisualizationRecord | null> {
       return invokeIpc('sessionLog:readVisualization', { chatId, id, ...(sessionId ? { sessionId } : {}) })
     },
+    /** 按聊天会话日志重建消息（恢复界面已删除、但日志仍保留的内容；旧日志不删除） */
+    rebuildChat(chatId: string, zh = true): Promise<{ messages: any[]; restored: number; source: string }> {
+      return invokeIpc('sessionLog:rebuildChat', { chatId, zh })
+    },
     integrity(requestId: string): Promise<SessionLogIntegrity> {
       return invokeIpc('sessionLog:integrity', { requestId })
     },
@@ -194,6 +198,13 @@ const dsh = {
     },
     clearBefore(cutoffTs?: number): Promise<{ removed: number }> {
       return invokeIpc('sessionLog:clearBefore', { cutoffTs: cutoffTs ?? 0 })
+    },
+  },
+
+  /** 聊天内可视化卡片：导出为图片 / 独立 HTML（主进程另存为并写盘） */
+  visualization: {
+    export(payload: any): Promise<any> {
+      return invokeIpc('visualization:export', payload)
     },
   },
 
