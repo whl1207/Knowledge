@@ -813,53 +813,87 @@ function buildOoxml(doc: Document, images: DocxImage[], themeRid?: string, page?
     return best
   }
   /**
-   * 按内容分配列宽：每列至少保留内容所需宽度，多余宽度再均分。
-   * （旧版把总宽按权重等比分配，短列会被超长列挤压成细条，如 P1/【待补充】列）
+   * 按内容分配列宽。
+   * - 内容总宽放得下：每列先占自然宽，多余宽度均分；
+   * - 内容总宽超出页面：不能直接按自然宽等比压缩（「Original language / Chinese」这类
+   *   短标签列会被超长文本列挤成一条细线）。先按「公平份额」把内容较少的列固定为
+   *   自然宽，剩下的宽度再按自然宽比例分给长列。空列也至少保留一条窄边。
    */
   function distributeColWidths(colCount: number, weights: number[], avail?: number): number[] {
     const AVAIL = avail ?? PAGE.contentWTw // 版心宽（按模板）
     const PX_TO_TW = 16 // 1 屏幕像素≈16 twip（略留余量，避免 Word 处换行）
     const CELL_PAD = 216 // 单元格左右边距(108×2)，保证文字不被裁切
-    // 每列“内容自然宽”：实测像素×16 + 单元格左右边距
-    const natural = weights.map((w) => (w > 0 ? Math.round(w * PX_TO_TW) + CELL_PAD : 0))
+    // 每列“内容自然宽”：实测像素×16 + 单元格左右边距；空列不压成 0，保留最小可见宽
+    const natural = weights.map((w) => (w > 0 ? Math.round(w * PX_TO_TW) + CELL_PAD : CELL_PAD + 32))
     const total = natural.reduce((a, b) => a + b, 0)
     if (!(total > 0)) {
       // 全空内容才退回平均
       const base = Math.floor(AVAIL / colCount)
       return natural.map((_, i) => (i === colCount - 1 ? AVAIL - base * (colCount - 1) : base))
     }
-    const out: number[] = []
-    if (total >= AVAIL) {
-      // 内容总宽超出一页：按比例缩到内容区内，避免表格溢出页面
+    if (total <= AVAIL) {
+      // 放得下：每列先占内容宽，再把剩余宽度均分
+      const out: number[] = []
+      const extra = AVAIL - total
+      const per = Math.floor(extra / colCount)
+      let rem = extra - per * colCount
       let acc = 0
       for (let i = 0; i < colCount; i++) {
         if (i === colCount - 1) {
           out.push(Math.max(0, AVAIL - acc))
           break
         }
-        const v = Math.max(1, Math.round((AVAIL * natural[i]) / total))
+        let v = natural[i] + per
+        if (rem > 0) {
+          v += 1
+          rem -= 1
+        }
         out.push(v)
         acc += v
       }
       return out
     }
-    // 常规：每列先占内容宽，再把剩余宽度均分（首/末短列不会被挤压成细条）
-    const extra = AVAIL - total
-    const per = Math.floor(extra / colCount)
-    let rem = extra - per * colCount
+    // 超出一页：迭代找“公平份额”。自然宽不超过公平份额的列（通常是标签/序号列）
+    // 原样保留自然宽；所有剩余长列都大于各自公平份额时停止，再按自然宽比例分剩余宽度。
+    const fixed = new Array<boolean>(colCount).fill(false)
+    let remaining = AVAIL
+    let open = colCount
+    let changed = true
+    while (changed && open > 0) {
+      changed = false
+      const fair = remaining / open
+      for (let i = 0; i < colCount; i++) {
+        if (fixed[i]) continue
+        if (natural[i] <= fair) {
+          fixed[i] = true
+          remaining -= natural[i]
+          open--
+          changed = true
+        }
+      }
+    }
+    const openWeight = natural.reduce((sum, w, i) => sum + (fixed[i] ? 0 : w), 0)
+    const out: number[] = []
     let acc = 0
+    let openLeft = open
     for (let i = 0; i < colCount; i++) {
-      if (i === colCount - 1) {
-        out.push(Math.max(0, AVAIL - acc))
-        break
+      if (fixed[i]) {
+        out.push(natural[i])
+        acc += natural[i]
+        continue
       }
-      let v = natural[i] + per
-      if (rem > 0) {
-        v += 1
-        rem -= 1
-      }
+      openLeft--
+      const v = openLeft <= 0
+        ? Math.max(1, AVAIL - acc)
+        : Math.max(1, Math.round(remaining * (openWeight > 0 ? natural[i] / openWeight : 1 / Math.max(1, open))))
       out.push(v)
       acc += v
+    }
+    // 四舍五入可能带来几 twip 误差，统一让最后一个长列承担，保证总宽正好等于版心宽。
+    const lastOpen = fixed.lastIndexOf(false)
+    if (lastOpen >= 0) {
+      const diff = AVAIL - out.reduce((a, b) => a + b, 0)
+      if (diff !== 0) out[lastOpen] = Math.max(1, out[lastOpen] + diff)
     }
     return out
   }

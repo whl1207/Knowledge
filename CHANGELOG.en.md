@@ -19,6 +19,7 @@
 - **Export chat to workspace**: the menu now writes to the current chat's workspace (hidden when no workspace is selected), Markdown no longer includes export metadata, and interactive charts are saved as standalone HTML files linked at their positions in the reply.
 - **Message context menu**: work step display, while-running display and collapse timing now live under "Step Display"; branch from here, compact context and clear chat now live under "Chat Actions".
 - **Export message as Markdown**: the desktop app now uses a Save As dialog and reports the saved location, removes export metadata from the Markdown, and saves interactive charts as standalone HTML files linked at their positions in the reply.
+- **Table column widths**: the Markdown reader and Word export now keep a readable width for short label columns and distribute the remaining width to long text columns.
 
 ## 2026-12-29
 

@@ -35,6 +35,7 @@
   import { decodeDiagramPath } from '@/shared/drawioRender'
 import { getPlatform, hasCapability } from '@/platform'
 import { sanitizeHtml } from '@/lib/markdown/sanitizeHtml'
+import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
   // 智能操作：与当前 md / Word 文档对话（右侧面板，懒加载）
   const DocChatPanel = defineAsyncComponent(() => import('@/components/knowFile/view/DocChatPanel.vue'))
   // Excalidraw 白板 / draw.io 图表（懒加载入口取自 fileEditors.ts，避免 React/Excalidraw 拖慢首屏）
@@ -666,6 +667,8 @@ import { sanitizeHtml } from '@/lib/markdown/sanitizeHtml'
           anchor: String(t.anchor),
         }))
       await nextTick()
+      // 表格列宽：避免短标签列被超长文本列挤成细条（与 Word 导出同一套公平分配思路）
+      applyPreviewTableWidths(prepRef.value || document.querySelector<HTMLElement>('.prep'))
       await renderMermaidDiagrams(document.querySelector<HTMLElement>('.prep'))
       void renderDrawioDiagrams(document.querySelector<HTMLElement>('.prep'))
       await enhancePythonBlocks(document.querySelector<HTMLElement>('.prep'))
