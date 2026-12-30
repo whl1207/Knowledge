@@ -13,6 +13,7 @@
 
 import type { ToolName } from '@/types/ids'
 import type { EditDiffPreview } from '@/shared/editDiff'
+import type { ToolPolicy } from '@/shared/toolPolicy'
 
 // ---------------------------------------------------------------------------
 // 工具定义
@@ -46,6 +47,11 @@ export interface ToolExecutionContext {
    * - true / 缺省 → 按原样产出图片（请求层仍会在服务端拒绝时自动去图重放）。
    */
   vision?: boolean
+  /**
+   * 父会话当前的临时工具掩码（按 step 冻结的快照）。
+   * 子代理继承父会话的临时限制时，与父有效工具白名单一起应用；不改变沙箱 / 审批权限。
+   */
+  toolPolicyMasks?: ToolPolicy[]
   /** 额外上下文 */
   [key: string]: unknown
 }

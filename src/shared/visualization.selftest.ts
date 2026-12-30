@@ -8,9 +8,11 @@ import {
   visualizationArgsForUi,
   visualizationMarker,
   VISUALIZATION_MESSAGE_TYPE,
+  VISUALIZE_HINT,
 } from './visualization'
 import { buildStandaloneVisualizationDocument, buildVisualizationDocument, visualizationCsp } from './visualizationDocument'
 import { VisualizationSlotPool } from './visualizationSlots'
+import { parseToolArgsSnapshot } from './toolArgs'
 import {
   planVisualizationCapture,
   sanitizeVisualizationExportName,
@@ -53,6 +55,9 @@ export function runVisualizationSelfTest(): VisualizationSelfTestCase[] {
       && folded[0].bytes === utf8ByteLength('<div>ab</div>')
       && folded[0].updatedSeq === 2
       && folded[0].turn === 1)
+  add('可视化提示明确要求不要在展示后逐条复述内容，只保留 marker',
+    VISUALIZE_HINT.includes('不要再用文字逐条复述或总结')
+      && VISUALIZE_HINT.includes('最终回复只需保留 marker'))
 
   const replaced = foldVisualizations([
     ...chunked,
@@ -114,6 +119,12 @@ export function runVisualizationSelfTest(): VisualizationSelfTestCase[] {
       && streamingArgs.htmlChars === 605
       && streamingArgs.htmlBytes > 600)
 
+  const snapshotArgs = visualizationArgsForUi(parseToolArgsSnapshot('{"title":"一次返回","html":"<div>abc</div>"}')) as any
+  add('首个参数事件已是完整 JSON 时也立即给出 HTML 字数（修复流式一直 0 字）',
+    parseToolArgsSnapshot('{"title":"x"') === '{"title":"x"'
+      && snapshotArgs.htmlOmitted === true
+      && snapshotArgs.htmlChars === '<div>abc</div>'.length)
+
   const vizMeta = folded.map((item) => {
     const { html: _html, ...meta } = item
     return meta
@@ -168,6 +179,13 @@ export function runVisualizationSelfTest(): VisualizationSelfTestCase[] {
       && doc.includes('<div id="chart">demo</div>')
       && !visualizationCsp().includes('https://')
       && visualizationCsp().includes("connect-src 'none'"))
+  add('高度回传量 body 的自然内容高度，不再把 iframe 视口高度当内容（避免卡片只增不减留白）',
+    doc.includes('var h = b.scrollHeight || 0')
+      && !doc.includes('Math.max(d ? d.scrollHeight : 0, b ? b.scrollHeight : 0)'))
+  add('高度监听覆盖 body ResizeObserver / window resize / visualViewport',
+    doc.includes('new ResizeObserver(schedule).observe(b)')
+      && doc.includes("window.addEventListener('resize', schedule)")
+      && doc.includes("window.visualViewport.addEventListener('resize', schedule)"))
   add('外部 CDN/脚本资源会被识别并阻止（触发明确错误，而不是 Chart is not defined）',
     findExternalVisualizationAssets('<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>').length === 1
       && findExternalVisualizationAssets('<img src="data:image/png;base64,AAAA">').length === 0

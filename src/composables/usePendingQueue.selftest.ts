@@ -83,7 +83,7 @@ function makeHarness(): Harness {
   return h
 }
 
-const mk = (text: string) => ({ text, display: text, mode: 'agent2' })
+const mk = (text: string) => ({ text, display: text, mode: 'agent' })
 const texts = (h: Harness) => h.api.pending().map((i) => i.text).join(',')
 const pushedTexts = (h: Harness) => h.pushed.join(',')
 

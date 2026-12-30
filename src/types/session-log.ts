@@ -33,7 +33,7 @@ export type SessionEventType =
   | 'assistant/message' // 助手完整消息（模型可见）
   | 'tool/call' // 模型发起的工具调用（模型可见）
   | 'tool/result' // 工具执行结果（模型可见）
-  | 'tools/change' // 本 turn 模型可见工具集变化（能力包 / 插件 / PTC 生效结果）
+  | 'tools/change' // 模型可见工具集变化（按 step 冻结；能力包 / 插件 / 临时掩码 / 条件提供方）
   | 'deliverables/presented' // present 声明的交付文件（本轮结束后展示卡片）
   | 'visualization/write' // 聊天内 HTML 可视化：整份 HTML 按 revision/分块追加写入日志
   | 'assistant/search-status' // 服务端联网搜索状态（deepseek-responses web_search_call，仅 UI 保真）
@@ -163,9 +163,11 @@ export interface SessionEventMap {
     added: string[]
     removed: string[]
     turn: number
+    /** 触发变化的 step（新日志才有；旧日志缺省） */
+    step?: number
     /** native / code（PTC）；旧日志没有 */
     presentation?: string
-    /** 触发原因：turn 开始重新解析，或会话恢复后的首次记录 */
+    /** 触发原因：会话恢复后的首次记录 initial / turn 首步 turn-start / 同 turn 后续步 step-start */
     reason?: string
   }
   'deliverables/presented': {

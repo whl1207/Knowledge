@@ -255,7 +255,7 @@ function syncViewportWidth(): void {
     if (typeof window !== 'undefined') viewportWidth.value = window.innerWidth
 }
 /** 窄屏/细长：不显示左侧分区栏，改成「分区列表 → 分区内容」两级页面。
- *  阈值与主页完全一致：`isTallLayout()` 或窗口宽度 <= 640（home.vue 的 MOBILE_MAX_WIDTH）。 */
+ *  高宽比判定与主页一致；知识库侧栏内容较宽，宽度阈值保留 640px（主页已降到 480px）。 */
 const MOBILE_MAX_WIDTH = 640
 const isNarrow = computed(() => isTallLayout.value || viewportWidth.value <= MOBILE_MAX_WIDTH)
 /** 窄屏一级页面（分区列表）；宽屏恒为 false，左栏常驻 */

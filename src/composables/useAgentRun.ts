@@ -1,13 +1,13 @@
 /**
- * useAgentRun.ts — 智能体模式（agent2，含技能自动识别）/ 技能 / Agent 预设执行
+ * useAgentRun.ts — 统一智能体模式（agent）：未绑定预设时走通用循环，绑定预设时走预设能力
  *
  * 依赖注入（避免循环初始化）：
  *   store、getCurrentChat、saveChats、scrollToBottom、scheduleAutoScroll、
  *   buildUserMessageFromUploads、inputText/currentUploads/autoScrollEnabled（ref）、
  *   skillManager、onSkillList/onSkillHelp。
  *
- * 说明：技能模式与智能体模式已合并（parseSkillIntent 自动识别 $技能名 / 列表 / help）；
- * Agent 预设模式（handleAgentPresetMode）与智能体模式共用同一 agent 循环 +
+ * 说明：原独立技能模式已下线（parseSkillIntent 自动识别 $技能名 / 列表 / help）；
+ * Agent 预设（handleAgentPresetMode）与通用智能体（handleAgentLoopMode）共用同一 agent 循环 +
  * 统一工具注册表；PTC（程序化工具调用 / Code Mode）由**预设的呈现方式**声明
  * （presentation='ptc'，仅改变 run_code 呈现与系统提示叠加的 tools:sdk 段）。
  */
@@ -52,7 +52,8 @@ import { assembleAgentSystemPrompt, buildMcpServersContext, ensureAgentSkills } 
 import { readChatWorkspace } from '@/shared/chatWorkspace'
 // 工具呈现方式：PTC = 补 run_code 白名单 + 系统提示叠加 tools:sdk 段（统一实现在 lib/agent/presentation）
 import { applyToolPresentation } from '@/lib/agent/presentation'
-import { presetPresentation } from '@/lib/agent/ptc'
+import { presetPresentation, presentationToEngine, withPresentationTools } from '@/lib/agent/ptc'
+import { normalizeToolPolicy } from '@/shared/toolPolicy'
 import type { Chat, ChatMessage, ChatDeliverable, UploadItem } from '@/types/chat'
 import type { AgentOptions } from '@/types/agent'
 import { normalizeAgentMaxSteps, resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
@@ -1057,6 +1058,9 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
       // 跨轮持久会话：同一个聊天复用上一条 agent 日志（工具证据 / 图片 / 先读后写观察记录都在）。
       // 配置签名不同（换模型、改系统提示/工具集）或存在待注入的评审裁决时才新建会话。
+      // 临时工具掩码只落在本轮 options 上（不计入会话签名）：清空时显式传 null，
+      // 让沿用中的 Agent 在 applyResumeOptions 里也能清掉旧限制。
+      options.toolPolicy = normalizeToolPolicy((chat as any).toolPolicy) ?? null
       const sessionSignature = agentSessionSignature(options)
       const canResume = options.provider !== 'lan-host'
         && !!chat.agentSessionId
@@ -1195,7 +1199,7 @@ export function useAgentRun(deps: AgentRunDeps) {
   }
 
   /**
-   * 智能体模式（agent2，统一入口）：技能模式已并入本模式。
+ * 通用智能体（未绑定预设）：技能模式已并入本模式。
    * 输入意图解析（parseSkillIntent）：
    *   - 「技能列表 / 有哪些技能…」→ onSkillList 渲染技能目录；
    *   - 「help 技能名 / 帮助 技能名…」→ onSkillHelp 渲染技能帮助；
@@ -1204,7 +1208,7 @@ export function useAgentRun(deps: AgentRunDeps) {
    * 统一走 Agent 循环 + 统一工具注册表。
    */
   const handleAgentLoopMode = async (message: string, targetChat?: Chat, meta?: AgentRunMeta) => {
-    // 先创建用户消息（确保用户输入出现在聊天中；与 handleSkillMode/handleAgentMode 一致）
+    // 先创建用户消息（确保用户输入出现在聊天中；与预设智能体一致）
     const chat = targetChat || getCurrentChat()
     const foreground = !meta?.isolatedInput && String(getCurrentChat()?.id || '') === String(chat.id || '')
     const { content: msgContent, images, fileAttachments } = foreground ? buildUserMessageFromUploads(message) : { content: message, images: undefined, fileAttachments: undefined }
@@ -1426,6 +1430,40 @@ export function useAgentRun(deps: AgentRunDeps) {
     }
   }
 
+  /**
+   * 当前聊天的「基础工具集」配置（右侧栏临时工具面板用）。
+ * 与发送时组装 options 的路径保持一致：预设走能力槽 + 运行门控，通用智能体走
+   * store.agentTools（未配置时回退默认集），并按呈现方式补齐 PTC 的 run_code 通道。
+   * 返回 null 表示该聊天当前不是可调整工具的智能体模式。
+   */
+  const getChatToolSelection = (chat: any): {
+    tools: string[] | null
+    toolsPresentation: 'native' | 'code'
+    label: string
+    mode: 'preset' | 'general'
+  } | null => {
+    if (!chat || chat.mode !== 'agent') return null
+    const preset = (store.agentPresets || []).find((p: any) => p && p.id === chat.config?.presetId)
+    if (preset) {
+      const env = buildPresetToolGateEnv(preset.capabilities || {}, preset, chat)
+      const baseTools = toolsForThisRuntime(buildPresetTools(preset.capabilities || {}, env))
+      const presentation = presetPresentation(preset)
+      return {
+        tools: withPresentationTools(baseTools, presentation),
+        toolsPresentation: presentationToEngine(presentation),
+        label: preset.name || 'agent-preset',
+        mode: 'preset',
+      }
+    }
+    const base = Array.isArray(store.agentTools) ? [...store.agentTools] : [...SKILL_AGENT_DEFAULT_TOOLS]
+    return {
+      tools: toolsForThisRuntime(base),
+      toolsPresentation: 'native',
+      label: 'agent-loop',
+      mode: 'general',
+    }
+  }
+
 
   /** 已启用的 MCP 服务（设置 → MCP 服务中 enabled !== false 的）→ mcp_call 工具上下文 */
   const getActiveMcpServers = (): any[] =>
@@ -1581,6 +1619,8 @@ export function useAgentRun(deps: AgentRunDeps) {
     /** 是否网页端（无 ipcRenderer）：供 home 决定发送前检查项 */
     isLanGuest,
     handleAgentPresetMode,
+    /** 当前聊天的工具基础集 / 呈现方式（右侧栏临时工具面板用） */
+    getChatToolSelection,
     /** 收集当前聊天里正在执行的 agent 会话 id（单智能体 + 集群发言中成员） */
     collectRunningAgentSessions,
     /** 运行中「引导」：把输入作为 steer 投递给运行中的会话（下一个 step 生效），返回受理数 */

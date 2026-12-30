@@ -14,6 +14,7 @@
  */
 
 import type { AgentId } from '@/types/ids'
+import type { ToolPolicy } from '@/shared/toolPolicy'
 
 // ---------------------------------------------------------------------------
 // 状态与选项
@@ -46,6 +47,11 @@ export interface AgentOptions {
   supportsVision?: boolean
   /** 工具白名单：null=全部，[]=全部关闭，其他=仅列表内的工具 */
   tools?: string[] | null
+  /**
+   * 临时工具可见性掩码（对齐 DSH `ctx.tools.restrict`）：只在 `tools` 基础集内取子集，
+   * 不进入会话签名、不会触发新会话；每个模型 step 重新求值。null / 缺省 = 无临时限制。
+   */
+  toolPolicy?: ToolPolicy | null
   /**
    * 工具呈现形态（对齐 DSH 的 per-agent tool presentation）：
    * - `native`（默认）：逐个工具 schema 暴露给模型；
@@ -255,6 +261,39 @@ export interface AgentControl {
   whenIdle(): Promise<void>
   /** 终止 agent（取消 + 等待退出 + 注销） */
   dispose(): Promise<void>
+  /** 更新聊天级临时工具掩码；下一模型 step 生效，不改变会话签名。 */
+  setToolPolicy?(policy: ToolPolicy | null): ToolPolicy | undefined
+  /** 追加一层可撤销的运行时工具掩码（供子代理 / 插件 / 编排临时限制使用）。 */
+  restrictTools?(policy: ToolPolicy): () => void
+}
+
+/** 工具状态条目：基础集内该工具当前是否被状态条件提供方隐藏。 */
+export interface AgentToolStatusItem {
+  name: string
+  description: string
+  available: boolean
+  /** 被条件隐藏时的提供方 id / 原因（未隐藏则缺省） */
+  blockedBy?: string
+  blockedReason?: string
+}
+
+/** 右侧栏「临时工具」面板 / 会话诊断用的工具状态快照。 */
+export interface AgentToolStatus {
+  tools: AgentToolStatusItem[]
+  presentation: 'native' | 'code'
+}
+
+/** 查询工具状态：有活跃 Agent 时以它自己的基础集与状态为准；否则按传入配置解析。 */
+export interface AgentToolStatusRequest {
+  agentId?: string
+  planMode?: boolean
+  options?: {
+    scope?: string
+    tools?: string[] | null
+    toolsPresentation?: 'native' | 'code'
+    label?: string
+    chatId?: string
+  }
 }
 
 // ---------------------------------------------------------------------------

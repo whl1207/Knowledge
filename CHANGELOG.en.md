@@ -11,9 +11,10 @@
 
 ### Added
 
-- **Inline HTML visualizations**: agents can write charts or dashboards directly into the current session log and place them inline in the reply with a marker, with chunked generation progress, sandboxed rendering, on-demand loading and theme adaptation, without using workspace files.
+- **Temporary tool switches**: a new Tools tab in the right sidebar lets you temporarily disable or restore tools within the current base set per chat, with one-click reset; changes apply at the next model step and do not start a new session.
+- **Inline HTML visualizations**: agents can write charts or dashboards directly into the current session log and place them inline in the reply with a marker, with chunked generation progress, sandboxed rendering, on-demand loading and theme adaptation, without using workspace files; a complete visualization is no longer followed by a redundant text recap, the old duplicate generating placeholder is removed, and the live HTML character count now updates correctly instead of staying at 0 while arguments stream.
 - **Legacy dashboard migration**: inline HTML charts previously generated as workspace files are imported into the session log when an old chat is opened, while the original files are left in place.
-- **Visualization card export**: right-click a visualization card to choose "Export as Image" or "Export as HTML"; images keep the current theme and the page's rendered content (including Canvas charts), and standalone HTML opens directly in a browser.
+- **Visualization card export**: use "Export Visualization" in the shared message context menu to choose "Export as Image" or "Export as HTML"; images keep the current theme and the page's rendered content (including Canvas charts), standalone HTML opens directly in a browser, and the card height now shrinks to its content instead of leaving trailing whitespace.
 - **Rebuild chat from session log**: Chat Actions now rebuilds messages from this chat's session log, restoring attempts and replies that were deleted or cleared from the UI with their final pre-deletion content; the old log is kept, and the next message starts a fresh agent session from the rebuilt messages.
 - **Quick chat scrolling**: Chat Actions now includes "Scroll to Top" and "Scroll to Bottom".
 - **Dedicated summarization model**: model settings now let context compaction use a separate configured source and model, falling back to the current model if summarization fails.
@@ -31,10 +32,13 @@
 - **Markdown reading position**: refreshing or reloading the same file now keeps the current scroll position; switching files still starts from the top.
 - **Edit step diffs**: fixed some edit steps showing only line numbers and +/- markers without the changed text, and restored diff contents from raw tool results when loading existing chats.
 - **Bundled emoji font**: packaged Noto Color Emoji for Linux (including UOS) and enabled font fallbacks in chat messages, the Markdown reader, Mermaid charts and HTML visualizations so emoji icons render instead of appearing blank.
-- **Thinking fold scrolling**: expanding or collapsing live thinking, tool steps or a whole process now preserves the chat scroll position—staying pinned to the bottom when following, and not jumping back when reading older messages.
+- **Thinking fold scrolling**: expanding or collapsing live thinking or tool steps now preserves the chat scroll position—staying pinned to the bottom when following, and not jumping back when reading older messages; assistant narration stays visible while the steps between narration fold by the current policy with DSH-style activity titles and duration, and whole-turn folds are gone for both running and completed turns.
+- **Narrow layout**: the width breakpoint drops from 640px to 480px so the chat list and conversation sit side by side again when there is enough room; when the chat list and right sidebar are both open but space is insufficient, the right sidebar automatically becomes a full-content overlay instead of being clipped, while the app top bar and side navigation stay visible; the right sidebar now opens at its minimum width by default, while widths dragged by the user are still saved per chat.
 - **Live thinking step updates**: a running collapsed thinking step now shows the latest complete paragraph and a live character count, while expanding it shows the full streaming reasoning; the whole long thought is no longer stuffed into the collapsed summary, so the UI no longer looks frozen.
 - **Long-task reliability**: when a lowered context-fitted output cap truncates a reply it is discarded, history is compacted and the step retried; goals pause automatic rounds on output-cap endings, and compatible sources replay prior reasoning to avoid rethinking from scratch.
 - **Agent progress updates**: agents now give a 1–2 sentence update before starting and at natural checkpoints.
+- **Run Agent button**: the composer's agent-mode execute button now uses a send icon instead of a play icon.
+- **Unified Agent mode**: the old general agent (agent2) and standalone skill mode (skill) are merged into one Agent mode; existing chats, schedules and imported records migrate automatically, and presets are chosen independently.
 - **Interrupted task continuation**: after an app restart, interrupted agent messages show a Continue button that resumes the same session.
 - **Image offload**: older tool images become persistent path references under context pressure and can still be reopened with read_image.
 

@@ -71,6 +71,10 @@ export interface AikmDshApi {
     list(): Promise<import('@/types/agent').AgentSummary[]>
     dispose(id: string): Promise<{ success: boolean }>
     tools(agentId?: string, scope?: string): Promise<{ name: string; description: string }[]>
+    /** 当前聊天基础工具集的条件可用性（右侧栏临时工具面板用） */
+    toolStatus(payload: import('@/types/agent').AgentToolStatusRequest): Promise<import('@/types/agent').AgentToolStatus>
+    /** 更新活跃 Agent 的聊天级临时工具掩码（下一模型 step 生效） */
+    setToolPolicy(id: string, policy: import('@/shared/toolPolicy').ToolPolicy | null): Promise<{ applied: boolean; policy: import('@/shared/toolPolicy').ToolPolicy | null }>
     state(id: string): Promise<import('@/types/agent').AgentStateView>
     /**
     * 回答 agent 的 ask_user 问题。

@@ -48,6 +48,11 @@ export function runAgentSessionSelfTest(): AgentSessionCase[] {
   const ctxOnly = agentSessionSignature(base({ maxSteps: 12, contextLimit: 32000, tokenScale: 1.2, temperature: 0.1 } as any))
   add('运行参数不影响签名（可原地更新）', a === ctxOnly)
 
+  const tempPolicy = agentSessionSignature(base({
+    toolPolicy: { deny: ['search_files'] },
+  }))
+  add('临时工具掩码不影响签名（同一会话下一步生效，不新建会话）', a === tempPolicy)
+
   add('新日志 signature 相同 → 可恢复', canResumeSessionStart({ provider: 'deepseek', model: 'deepseek-chat', signature: a }, base()))
   add('新日志 signature 不同 → 不可恢复', !canResumeSessionStart({ provider: 'deepseek', model: 'deepseek-chat', signature: 'v1-deadbeef' }, base()))
   add('旧日志无 signature：不自动接管（需显式导入）', !canResumeSessionStart({ provider: 'deepseek', model: 'deepseek-chat' }, base()))

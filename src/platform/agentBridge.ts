@@ -12,7 +12,8 @@
  * 列表，执行细节（循环/工具/状态）都在 agent 循环 + 本桥接层。
  */
 
-import type { AgentEvent, AgentOptions, AgentStateView, AgentStatus, AgentStepUsage, TodoItem, AgentCompactionKind, AskUserAnswer, AskUserQuestion, RunReport, AgentGoal } from '@/types/agent'
+import type { AgentEvent, AgentOptions, AgentStateView, AgentStatus, AgentStepUsage, TodoItem, AgentCompactionKind, AskUserAnswer, AskUserQuestion, RunReport, AgentGoal, AgentToolStatus, AgentToolStatusRequest } from '@/types/agent'
+import { normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
 import type { EditDiffPreview } from '@/shared/editDiff'
 import type { PtcRunPreview } from '@/types/tool'
 import type { SubagentTranscriptMessage } from '@/shared/subagentCatalog'
@@ -21,6 +22,7 @@ import { rendererAgentTransport } from '@/platform/rendererAgent'
 import { isHostGuestRuntime } from '@/platform'
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import { estimateTokens } from '@/shared/contextBudget'
+import { parseToolArgsSnapshot } from '@/shared/toolArgs'
 
 /**
  * 传输层：桌面端 = `window.dsh.agent`（IPC），网页端（局域网共享）= `/api/agent/*`（HTTP + SSE）。
@@ -35,6 +37,10 @@ interface AgentTransport {
   answer(id: string, askId: string, message?: string, answers?: AskUserAnswer[]): Promise<{ success: boolean }>
   setGoal?(id: string, patch: Record<string, unknown> | null): Promise<{ goal: AgentGoal | null }>
   setPlanMode?(id: string, enabled: boolean): Promise<{ enabled: boolean }>
+  /** 更新聊天级临时工具掩码（返回是否应用到活跃会话） */
+  setToolPolicy?(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy?: ToolPolicy | null }>
+  /** 当前基础工具集的条件可用性 */
+  toolStatus?(request: AgentToolStatusRequest): Promise<AgentToolStatus>
   subagents?(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot>
   subagentTranscript?(id: string): Promise<SubagentTranscriptMessage[]>
   resumeSubagent?(parentId: string, childId: string, message: string, options?: { runtime?: any; wait?: boolean }): Promise<any>
@@ -530,6 +536,25 @@ class AgentBridge {
     return !!r?.enabled
   }
 
+  /**
+   * 更新聊天级临时工具掩码。Agent 不在内存 / 当前传输层不支持时返回 applied=false，
+   * 不抛错：调用方已经把它保存到聊天存档，下一次创建 / 恢复会话会携带。
+   */
+  async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
+    const transport = this.transportOrNull()
+    const normalized = normalizeToolPolicy(policy) ?? null
+    if (!transport?.setToolPolicy) return { applied: false, policy: normalized }
+    const res = await transport.setToolPolicy(id, normalized)
+    return { applied: res?.applied === true, policy: normalizeToolPolicy(res?.policy) ?? null }
+  }
+
+  /** 查询工具状态；传输层不支持时返回 null（调用方展示降级 / 不支持说明）。 */
+  async toolStatus(request: AgentToolStatusRequest): Promise<AgentToolStatus | null> {
+    const transport = this.transportOrNull()
+    if (!transport?.toolStatus) return null
+    return await transport.toolStatus(request)
+  }
+
   async subagents(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot> {
     const t = this.dshAgent()
     if (!t.subagents) throw new Error('当前运行方式不支持子智能体目录')
@@ -890,14 +915,19 @@ class AgentBridge {
             }
             if (full || frag) {
               // 尽力解析为对象（JSON 未闭合时保留原始字符串，前端从原文流式提取 content）
-              try { existing.args = JSON.parse(existing._argsRaw || '') } catch { existing.args = existing._argsRaw }
+              existing.args = parseToolArgsSnapshot(existing._argsRaw || '')
             }
           } else {
+            // 首个参数事件可能已经携带完整/部分 JSON（非增量网关会一次给全量参数，
+            // 而 Anthropic 风格会先给一个空片段）。此时必须立刻投影进 args，
+            // 否则工具卡会一直按空参数显示「已生成 0 字」，直到工具开始执行。
+            // 未闭合的 JSON 保留原始字符串，前端仍可从中流式提取字段与字数。
+            const rawArgs = full || frag
             s.toolCalls.push({
               callId,
               name: ev.payload.name || '',
-              args: '',
-              _argsRaw: full || frag,
+              args: parseToolArgsSnapshot(rawArgs),
+              _argsRaw: rawArgs,
               status: 'running',
               startTime: Date.now(),
             })

@@ -1,6 +1,7 @@
 <template>
   <div
     class="ai-chat-container"
+    ref="homeRootRef"
     :class="{ 'drop-files-active': dropFilesActive, narrow: isNarrowLayout }"
     @dragenter="onHomeDragEnter"
     @dragover="onHomeDragOver"
@@ -123,10 +124,9 @@
                 generating: isChatRunning(element.chat),
                 'has-background-execution': globalExecutionState.isExecuting && globalExecutionState.chatId === element.chat.id && currentChatIndex !== element.originalIndex,
                 'chat-retrieval': element.chat.mode === 'retrieval',
-                'chat-workflow': element.chat.mode === 'workflow',
-                'chat-agent': element.chat.mode === 'agent',
-                'chat-agent2': element.chat.mode === 'agent2',
-                'chat-swarm': element.chat.mode === 'swarm',
+                  'chat-workflow': element.chat.mode === 'workflow',
+                  'chat-agent': element.chat.mode === 'agent',
+                  'chat-swarm': element.chat.mode === 'swarm',
                 archived: element.chat.archived
               }"
               @click="openChatFromList(element.chat.id)"
@@ -144,12 +144,9 @@
                     <div v-else-if="element.chat.mode === 'workflow'" class="mode-icon" title="工作流模式">
                       <i class="fa fa-stumbleupon"></i>
                     </div>
-                    <div v-else-if="element.chat.mode === 'agent'" class="mode-icon" title="智能体（Agent 预设）">
-                      <i class="fa fa-user-circle"></i>
-                    </div>
-                    <div v-else-if="element.chat.mode === 'agent2'" class="mode-icon" title="智能体（通用）">
-                      <i class="fa fa-android"></i>
-                    </div>
+                <div v-else-if="element.chat.mode === 'agent'" class="mode-icon" title="智能体">
+                  <i class="fa fa-user-circle"></i>
+                </div>
                     <div v-else-if="element.chat.mode === 'swarm'" class="mode-icon" title="集群（多智能体协作）">
                       <i class="fa fa-users"></i>
                     </div>
@@ -576,32 +573,9 @@
           </div>
           <!-- 智能体/工作流模式：工具调用列表（tool-box 风格：标题 + 参数 + 结果，按时间线排列在内容之前） -->
           <div v-if="message.executionUnits && message.executionUnits.length" class="execution-unit-list">
-            <!-- 整轮折叠开关：跑完的轮次可以「收起过程 / 查看过程」来回切（与档位的收起时机配合） -->
+            <!-- 不再有整轮总折叠（运行中 / 完成态都没有）：过程只在说明之间的各步骤段头上折叠。 -->
             <button
-              v-if="showLiveStepHeader(message)"
-              class="execution-fold-row execution-live-fold"
-              :class="{ expanded: !isLiveStepCollapsed(message) }"
-              @click="toggleLiveStepExpanded(message)"
-            >
-              <i class="fa" :class="isLiveStepCollapsed(message) ? 'fa-chevron-right' : 'fa-chevron-down'"></i>
-              <span>{{ isLiveStepCollapsed(message)
-                ? (store.locales == 'zh'
-                  ? `运行中 · 已折叠 ${(message.executionUnits?.length || 1) - 1} 个已执行步骤 · 查看过程`
-                  : `Running · ${(message.executionUnits?.length || 1) - 1} completed steps hidden · Show process`)
-                : (store.locales == 'zh' ? '运行中 · 收起过程' : 'Running · Hide process') }}</span>
-            </button>
-            <button
-              v-if="canFoldTurn(message)"
-              class="execution-fold-row"
-              :class="{ expanded: !isTurnFolded(message) }"
-              @click="toggleTurnFolded(message)"
-            >
-              <i class="fa" :class="isTurnFolded(message) ? 'fa-chevron-right' : 'fa-chevron-down'"></i>
-              <span>{{ isTurnFolded(message) ? turnFoldLabel(message) : (store.locales=='zh' ? '收起过程' : 'Hide details') }}</span>
-            </button>
-            <template v-if="!isTurnFolded(message)">
-            <button
-              v-if="hiddenUnitCount(message) > 0 && !isLiveStepCollapsed(message)"
+              v-if="hiddenUnitCount(message) > 0"
               class="execution-earlier"
               :title="store.locales == 'zh' ? '加载更早的执行步骤（也会在上滑到顶部时自动加载）' : 'Load earlier steps (also loads when scrolling to the top)'"
               @click="loadEarlierUnits(message)"
@@ -616,9 +590,19 @@
               :key="unit.id || unit.__groupKey || ui"
             >
             <!-- content 单元（每个 step 的中间说明/正文）：与 DSH 一样作为 assistant reply 展示，
-                 不强行归入思考；是否在收起过程后只保留最终回答由展示策略决定。 -->
+                 不强行归入思考，也永远不会随过程折叠——无论整轮是否收起，说明正文都保留。 -->
             <div
-              v-if="unit.stepType === 'content'"
+              v-if="unit.__processGroup"
+              class="execution-fold-row execution-run-fold"
+              :class="{ expanded: unit.__processOpen }"
+              :title="store.locales == 'zh' ? '展开或收起说明之间的这些步骤' : 'Expand or collapse the steps between replies'"
+              @click="toggleProcessGroup(message, unit)"
+            >
+              <i class="fa" :class="unit.__processOpen ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+              <span>{{ processGroupLabel(unit) }}</span>
+            </div>
+            <div
+              v-else-if="unit.stepType === 'content'"
               class="message-content"
               v-html="renderMarkdown(stripVisualizationMarkers(unitResultText(unit)))"
             ></div>
@@ -801,7 +785,6 @@
               </template>
             </div>
             </template>
-            </template>
           </div>
           
           <!-- 深度思考：与普通步骤共用 tool-box 样式，标题为「思考」 -->
@@ -831,27 +814,21 @@
                 <VisualizationCard
                   v-else
                   v-bind="visualizationCardProps(seg.visualization, message)"
+                  @visualization-context-menu="onVisualizationContextMenu"
                 />
               </template>
-              <div v-if="hasRunningVisualization(message)" class="aikm-viz-inline-pending">
-                <i class="fa fa-circle-o-notch fa-spin"></i>
-                <span>{{ store.locales === 'zh' ? '正在生成可视化内容…' : 'Generating visualization content…' }}</span>
-              </div>
             </template>
             <!-- 运行中且时间线正在展示正文单元时，主正文区隐藏；图表仍先在时间线下方给出实时反馈。 -->
             <div
-              v-if="showsExecutingContentUnit(message) && ((Array.isArray(message.visualizations) && message.visualizations.length) || hasRunningVisualization(message))"
+              v-if="showsExecutingContentUnit(message) && Array.isArray(message.visualizations) && message.visualizations.length"
               class="message-visualizations"
             >
               <VisualizationCard
                 v-for="viz in message.visualizations"
                 :key="(viz.sessionId || '') + ':' + viz.id"
                 v-bind="visualizationCardProps(viz, message)"
+                @visualization-context-menu="onVisualizationContextMenu"
               />
-              <div v-if="hasRunningVisualization(message)" class="aikm-viz-inline-pending">
-                <i class="fa fa-circle-o-notch fa-spin"></i>
-                <span>{{ store.locales === 'zh' ? '正在生成可视化内容…' : 'Generating visualization content…' }}</span>
-              </div>
             </div>
           </template>
           <div
@@ -1066,12 +1043,36 @@
               </div>
               <div class="menu-item has-submenu">
                 <i class="fa fa-download"></i>
-                <span style="flex:1">{{ contextMenuTargetIndex !== null ? (store.locales=='zh' ? '导出此消息' : 'Export This Message') : (store.locales=='zh' ? '导出全部' : 'Export All') }}</span>
+                <span style="flex:1">{{ contextMenuVisualization
+                  ? (store.locales=='zh' ? '导出可视化' : 'Export Visualization')
+                  : (contextMenuTargetIndex !== null ? (store.locales=='zh' ? '导出此消息' : 'Export This Message') : (store.locales=='zh' ? '导出全部' : 'Export All')) }}</span>
                 <i class="fa fa-chevron-right" style="font-size:10px;width:auto"></i>
                 <ul class="submenu">
-                  <li v-if="chatWorkspacePath" @click.stop="exportChatToKbFromMenu"><i class="fa fa-folder-open-o"></i> {{ store.locales=='zh' ? '工作区' : 'Workspace' }}</li>
-                  <li @click.stop="exportChatFromMenu"><i class="fa fa-file-text-o"></i> Markdown</li>
-                  <li @click.stop="exportChatToWord"><i class="fa fa-file-word-o"></i> Word</li>
+                  <template v-if="contextMenuVisualization">
+                    <li
+                      class="menu-viz-export"
+                      :class="{ 'menu-disabled': !contextMenuVisualization.canExport }"
+                      :title="contextMenuVisualization.hint || (store.locales=='zh' ? '导出当前可视化卡片为图片' : 'Export this visualization card as an image')"
+                      @click.stop="exportVisualizationFromMenu('png')"
+                    >
+                      <i class="fa fa-file-image-o"></i>
+                      {{ store.locales=='zh' ? '导出为图片' : 'Export as Image' }}
+                    </li>
+                    <li
+                      class="menu-viz-export"
+                      :class="{ 'menu-disabled': !contextMenuVisualization.canExport }"
+                      :title="contextMenuVisualization.hint || (store.locales=='zh' ? '导出当前可视化卡片为独立 HTML' : 'Export this visualization card as standalone HTML')"
+                      @click.stop="exportVisualizationFromMenu('html')"
+                    >
+                      <i class="fa fa-file-code-o"></i>
+                      {{ store.locales=='zh' ? '导出为 HTML' : 'Export as HTML' }}
+                    </li>
+                  </template>
+                  <template v-else>
+                    <li v-if="chatWorkspacePath" @click.stop="exportChatToKbFromMenu"><i class="fa fa-folder-open-o"></i> {{ store.locales=='zh' ? '工作区' : 'Workspace' }}</li>
+                    <li @click.stop="exportChatFromMenu"><i class="fa fa-file-text-o"></i> Markdown</li>
+                    <li @click.stop="exportChatToWord"><i class="fa fa-file-word-o"></i> Word</li>
+                  </template>
                 </ul>
               </div>
             </template>
@@ -1568,7 +1569,7 @@
                 />
               </div>
               <span
-                v-if="currentChat.mode === 'agent' || currentChat.mode === 'agent2'"
+                v-if="currentChat.mode === 'agent'"
                 class="mode-linked-chip composer-chip agent-linked-chip"
                 @click="toggleAgentPicker"
                 :title="getAgentButtonTitle()"
@@ -1858,7 +1859,7 @@
                 :disabled="isSendButtonDisabled"
                 :title="getSendButtonTitle()"
               >
-                <i class="fa" :class="queueMode ? 'fa-plus-square-o' : 'fa-play'"></i>
+            <i class="fa" :class="queueMode ? 'fa-plus-square-o' : (isAgentMode ? 'fa-paper-plane' : 'fa-play')"></i>
                 <!-- 待执行队列条数角标：不打断当前执行，投递前可编辑（见输入框上方的队列面板） -->
                 <span v-if="pendingQueue().length" class="send-queue-badge">{{ pendingQueue().length }}</span>
               </div>
@@ -1874,17 +1875,17 @@
     <!-- 右侧栏开合动画：与左侧聊天列表同一套宽度滑动（内容定宽，过程中不重排） -->
     <Transition name="dock-slide">
       <div
-        v-if="dockState.open"
-        class="chat-dock-wrap"
-        :class="{ narrow: isNarrowLayout }"
-        :style="isNarrowLayout ? undefined : { width: dockState.width + 'px' }"
+    v-if="dockState.open"
+    class="chat-dock-wrap"
+    :class="{ narrow: isDockOverlay }"
+    :style="isDockOverlay ? undefined : { width: dockState.width + 'px' }"
       >
     <ChatDock
       ref="chatDockRef"
       :tabs="dockVisibleTabs"
       :active-tab-id="dockVisibleActiveTabId"
       :width="dockState.width"
-      :narrow="isNarrowLayout"
+    :narrow="isDockOverlay"
       :occluded="dockOccluded"
       :chat-workspace="chatWorkspacePath"
       :no-workspace="noWorkspaceSelected"
@@ -2063,6 +2064,17 @@
           @refresh="loadCurrentChatScheduleTasks"
         />
       </template>
+      <template #tools>
+        <ChatDockTools
+          :agent-id="currentChat.agentSessionId || ''"
+          :chat-id="String(currentChat.id || '')"
+          :selection="currentChatToolSelection"
+          :policy="currentChat.toolPolicy"
+          :plan-mode="!!currentChat.agentPlanMode"
+          :zh="store.locales == 'zh'"
+          @change="onCurrentChatToolPolicyChange"
+        />
+      </template>
     </ChatDock>
       </div>
     </Transition>
@@ -2203,6 +2215,9 @@ import MermaidViewer from '@/components/MermaidViewer.vue'
 import VisualizationCard from '@/components/home/VisualizationCard.vue'
 import { buildVisualizationContentSegments, stripVisualizationMarkers } from '@/shared/visualization'
 import { buildStandaloneVisualizationDocument, type VisualizationTheme } from '@/shared/visualizationDocument'
+import type { VisualizationExportFormat } from '@/shared/visualizationExport'
+import { groupExecutionStepParts } from '@/shared/executionStepGroups'
+import { stepProcessLiveTitle, stepProcessTitle } from '@/shared/stepProcessTitle'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
 import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
@@ -2246,13 +2261,16 @@ import {
   openBranchDockTab,
   openFileDockTab,
   setDockOpen as setDockOpenState,
-  setDockTabView,
-  setDockWidth as setDockWidthState,
-  type ChatDockState,
+    setDockTabView,
+    setDockWidth as setDockWidthState,
+    shouldDockOverlay,
+    type ChatDockState,
   type ChatDockTabKind,
   type ChatDockRecallEntry,
 } from '@/shared/chatDock'
+import { normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
 import ChatDock from '@/components/home/ChatDock.vue'
+import ChatDockTools from '@/components/home/ChatDockTools.vue'
 import ChatDockTrajectory from '@/components/home/ChatDockTrajectory.vue'
 import ChatDockRecall from '@/components/home/ChatDockRecall.vue'
 import ChatDockSubagents from '@/components/home/ChatDockSubagents.vue'
@@ -2299,7 +2317,7 @@ import draggable from 'vuedraggable'
 import { getPlatform, hasCapability, isHostGuestRuntime } from '@/platform'
 import { droppedFilePath, isBinaryDocumentName } from '@/platform/droppedFile'
 import { isReadFailureText, readFailureReason } from '@/shared/readText'
-import { readChatModeSettings, CHAT_MODE_DEFS } from '@/shared/chatModes'
+import { readChatModeSettings, CHAT_MODE_DEFS, normalizeChatMode } from '@/shared/chatModes'
 
 const store = usestore()
 // 把允许 MCP 的预设快照同步给主进程（agent_run 用 preset_id 选择）
@@ -2383,7 +2401,7 @@ const currentChatIndex = currentChatIndexRef
 
 // ==================== 外部会话（微信等渠道）导入 ====================
 // 微信插件的会话是主进程 agent-loop 会话，不在 chats 里；这里把它们列为可导入项。
-// 导入后是一条普通聊天（mode=agent2）：历史作为种子上下文，后续发送会新建 agent 接着聊。
+    // 导入后是一条普通智能体聊天（mode=agent）：历史作为种子上下文，后续发送会新建 agent 接着聊。
 interface ExternalSessionRow {
   id: string
   events: number
@@ -2469,7 +2487,7 @@ const importExternalSession = async (row: ExternalSessionRow) => {  try {
     }
     const chat = createNewChatData()
     chat.title = row.title || `微信 ${row.id.slice(-6)}`
-    chat.mode = 'agent2'
+    chat.mode = 'agent'
     chat.messages = messages
     const start = (events as any[]).find((event) => event?.type === 'session/start')
     for (const message of messages as any[]) {
@@ -3571,21 +3589,35 @@ const onChatListDragEnd = (event?: any) => {
 }
 
 const showSidebar = ref(false)  // 聊天列表侧边栏：初始不显示，由聊天标题左侧的 fa-bars 开关展开
+const homeRootRef = ref<HTMLElement | null>(null)
+/** 主页根容器实际宽度（已扣除应用左侧导航），用于判断右侧栏是否还能按列并排 */
+const homeWidth = ref(0)
+let homeWidthObserver: ResizeObserver | null = null
 // 手机模式（细长窗口「高宽比 > 16:9，典型如安卓竖屏」或窗口宽度过窄）：聊天列表与对话区不再并排，
 // 而是各自占满整屏互相切换——进入主页先看到整屏聊天列表，点某条对话进入整屏对话，对话区左上角
 // fa-bars 再回到列表（见样式 .narrow）。侧栏宽度固定 220px（--chat-sidebar-w）：窗口变窄不再把它
 // 压到 150px，而是直接切进这套整屏做法（原来的 150px 一档已去掉）。
 const isTallLayout = useTallLayout()
 /** 手机模式的宽度阈值：窗口宽度不超过它即整屏切换。
-    比样式里 @media (max-width: 768px) 断点更窄——640~768px 仍保留左右分栏（侧栏固定 220px），
-    媒体查询里的窄屏字号微调照旧生效，只是不再触发手机模式 */
-const MOBILE_MAX_WIDTH = 640
+    左右分栏最少需要：应用左侧导航 44px + 聊天列表 220px + 对话区最小 210px ≈ 474px，
+    门槛取 480px：比这更窄才切换成单栏整屏；480~768px 仍保留聊天列表与对话并排，
+    媒体查询里的窄屏字号微调照旧生效。 */
+const MOBILE_MAX_WIDTH = 480
 const isMobileWidth = ref(false)
 const syncMobileWidth = (): void => {
   if (typeof window === 'undefined') return
   isMobileWidth.value = window.innerWidth <= MOBILE_MAX_WIDTH
 }
 const isNarrowLayout = computed(() => isTallLayout.value || isMobileWidth.value)
+/**
+ * 右侧栏是否需要改为覆盖当前内容区的整屏抽屉：
+ * - 主页本身已是窄屏单栏模式；或
+ * - 当前窗口宽度放不下「左侧聊天列表 + 最小对话区 + 最小右侧栏」。
+ * 右侧栏按列布局时若空间不足，会被挤出窗口右侧；覆盖层能保证它完整可见。
+ * 覆盖层相对 home 根容器定位，因此应用顶栏 mainPanel 与左侧导航仍保持可见。
+ */
+const isDockOverlay = computed(() =>
+  isNarrowLayout.value || shouldDockOverlay(homeWidth.value, showSidebar.value))
 
 onMounted(() => {
   if (typeof window === 'undefined') return
@@ -3593,6 +3625,17 @@ onMounted(() => {
   // 模型面板是 teleport 到 body 的 fixed 面板：窗口缩放后要跟着按钮重新落位
   window.addEventListener('resize', onWindowResizeForModelPicker)
   syncMobileWidth()
+  const root = homeRootRef.value
+  if (root) {
+    homeWidth.value = root.getBoundingClientRect().width
+    if (typeof ResizeObserver !== 'undefined') {
+      homeWidthObserver = new ResizeObserver((entries) => {
+        const measured = entries[0]?.contentRect?.width || root.getBoundingClientRect().width
+        if (measured > 0) homeWidth.value = measured
+      })
+      homeWidthObserver.observe(root)
+    }
+  }
 })
 onBeforeUnmount(() => {
   unregisterLeaveGuard?.()
@@ -3600,6 +3643,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', syncMobileWidth)
   window.removeEventListener('resize', onWindowResizeForModelPicker)
   if (modelPickerRepositionRaf) { cancelAnimationFrame(modelPickerRepositionRaf); modelPickerRepositionRaf = 0 }
+  homeWidthObserver?.disconnect()
+  homeWidthObserver = null
 })
 
 // ==================== 安卓返回手势（本模块内的界面栈） ====================
@@ -3751,6 +3796,23 @@ const contextMenuVisible = ref(false)
 const contextMenuPos = ref({ x: 0, y: 0 })
 const contextMenuTargetIndex = ref<number | null>(null)
 const isInputContextMenu = ref(false)
+/**
+ * 右键来源是一张可视化卡片时，消息区的「导出」子菜单换成 PNG / HTML 两项。
+ * 这是同一条消息右键菜单的上下文，不是另一套独立菜单。
+ */
+interface ContextMenuVisualization {
+  chatId: string
+  id: string
+  sessionId?: string
+  title?: string
+  width: number
+  canExport: boolean
+  hint: string
+  key: string
+}
+const contextMenuVisualization = ref<ContextMenuVisualization | null>(null)
+/** 当前正在导出的可视化（防止同一张图重复导出） */
+const visualizationExportingKey = ref('')
 /** 右键「压缩上下文」进行中（避免重复触发） */
 const compactingContext = ref(false)
 /** 右键打开菜单时保存的用户选中文字 */
@@ -3767,6 +3829,7 @@ const hideContextMenu = () => {
   contextMenuTargetIndex.value = null
   isInputContextMenu.value = false
   contextMenuSelectedText.value = ''
+  contextMenuVisualization.value = null
 }
 
 /**
@@ -3825,18 +3888,34 @@ const onChatNavContextMenu = (e: MouseEvent, chatIndex: number | null = null, wo
   })
 }
 
-const onMessageContextMenu = (e: MouseEvent) => {
+/**
+ * 在消息区打开**同一条**右键菜单（消息右键 / 可视化卡片右键都走这里）。
+ * 可视化只额外携带 contextMenuVisualization，让导出子菜单换成 PNG / HTML 两项。
+ */
+const openMessageContextMenuAt = (
+  clientX: number,
+  clientY: number,
+  opts: {
+    targetEl?: Element | null
+    visualization?: ContextMenuVisualization | null
+  } = {},
+) => {
   if (currentChat.value.messages.length === 0) return
-  e.preventDefault()
   chatNavMenuVisible.value = false
-  
+  hideBranchContextMenu()
+  isInputContextMenu.value = false
+  contextMenuVisualization.value = opts.visualization ?? null
+
   // 右键时保存用户选中的文字（点击菜单项后选中状态可能丢失）
   const sel = window.getSelection()
   contextMenuSelectedText.value = sel?.toString().trim() || ''
-  
-  // 查找右键点击的是哪条消息
-  const target = e.target as HTMLElement
-  const msgItem = target.closest('.message-item')
+
+  // 查找右键点击的是哪条消息。iframe 内的右键由卡片回传坐标与 iframe 元素，
+  // 因此这里既能处理普通消息 DOM，也能把卡片右键定位到它所在的消息项。
+  const target = (opts.targetEl
+    || document.elementFromPoint(clientX, clientY)
+    || null) as HTMLElement | null
+  const msgItem = target?.closest?.('.message-item') || null
   if (msgItem) {
     const container = messageContainer.value
     if (container) {
@@ -3852,12 +3931,113 @@ const onMessageContextMenu = (e: MouseEvent) => {
   } else {
     contextMenuTargetIndex.value = null
   }
-  
+
   contextMenuPos.value = {
-    x: Math.min(e.clientX, window.innerWidth - 200),
-    y: e.clientY
+    x: Math.min(clientX, window.innerWidth - 200),
+    y: clientY
   }
   contextMenuVisible.value = true
+}
+
+const onMessageContextMenu = (e: MouseEvent) => {
+  if (currentChat.value.messages.length === 0) return
+  e.preventDefault()
+  openMessageContextMenuAt(e.clientX, e.clientY, { targetEl: e.target as Element })
+}
+
+/** 可视化卡片的右键：坐标为视口坐标，anchorEl 用于定位所属消息；复用消息右键菜单。 */
+const onVisualizationContextMenu = (payload: any) => {
+  const chat = currentChat.value
+  if (!chat || !Array.isArray(chat.messages) || !chat.messages.length) return
+  const anchorEl = (payload?.anchorEl || null) as Element | null
+  const chatId = String(payload?.chatId || chat.id || '')
+  const id = String(payload?.id || '')
+  if (!chatId || !id) return
+  const viz: ContextMenuVisualization = {
+    chatId,
+    id,
+    ...(payload?.sessionId ? { sessionId: String(payload.sessionId) } : {}),
+    ...(payload?.title ? { title: String(payload.title) } : {}),
+    width: Number(payload?.width) || 736,
+    canExport: payload?.canExport === true,
+    hint: String(payload?.hint || ''),
+    key: `${chatId}:${id}`,
+  }
+  openMessageContextMenuAt(Number(payload?.x) || 0, Number(payload?.y) || 0, {
+    targetEl: anchorEl || document.elementFromPoint(Number(payload?.x) || 0, Number(payload?.y) || 0),
+    visualization: viz,
+  })
+}
+
+/**
+ * 从消息右键菜单的「导出可视化」子菜单导出当前卡片（PNG / 独立 HTML）。
+ * 导出执行沿用原来的主进程读取会话日志 / 离屏截图链路；卡片本身不再维护独立菜单。
+ */
+const exportVisualizationFromMenu = async (format: VisualizationExportFormat): Promise<void> => {
+  const viz = contextMenuVisualization.value
+  if (!viz) return
+  const zh = store.locales == 'zh'
+  if (!viz.canExport) {
+    hideContextMenu()
+    ElMessage.warning(viz.hint || (zh ? '可视化尚未准备好，暂时无法导出' : 'The visualization is not ready to export yet'))
+    return
+  }
+  hideContextMenu()
+  if (visualizationExportingKey.value === viz.key) return
+  const api = (aikmDsh as any)?.visualization?.export
+  if (!aikmIpcAvailable() || typeof api !== 'function') {
+    ElMessage.error(zh
+      ? '当前宿主版本不支持导出，请更新或重启应用'
+      : 'This host version cannot export visualizations; update or restart the app')
+    return
+  }
+  visualizationExportingKey.value = viz.key
+  let pending: { close: () => void } | null = null
+  if (format === 'png') {
+    pending = ElMessage.info({ message: zh ? '正在生成图片…' : 'Generating image…', duration: 0 })
+  }
+  try {
+    const result: any = await api.call((aikmDsh as any).visualization, {
+      format,
+      chatId: viz.chatId,
+      id: viz.id,
+      ...(viz.sessionId ? { sessionId: viz.sessionId } : {}),
+      title: String(viz.title || '').trim() || (zh ? '可视化' : 'Visualization'),
+      theme: currentVisualizationTheme(),
+      zh,
+      width: viz.width,
+    })
+    pending?.close()
+    pending = null
+    if (!result || result.canceled) return
+    if (result.success === false) throw new Error(String(result.error || (zh ? '导出失败' : 'Export failed')))
+    const savedPath = String(result.path || '').trim()
+    const label = format === 'png' ? (zh ? '图片' : 'image') : 'HTML'
+    ElMessage.success({
+      message: (zh ? `已导出为${label}` : `Exported as ${label}`) + (savedPath ? `：${savedPath}` : ''),
+      duration: 4500,
+      showClose: true,
+    })
+    if (result.truncated) {
+      ElMessage.warning({
+        message: zh
+          ? '内容高度超过 30000px，图片只保留了上部内容'
+          : 'The page exceeded 30000px in height; the image only includes the top portion',
+        duration: 6000,
+        showClose: true,
+      })
+    }
+  } catch (error: any) {
+    pending?.close()
+    const message = String(error?.message || error || '')
+    ElMessage.error({
+      message: (zh ? '导出失败：' : 'Export failed: ') + message,
+      duration: 5000,
+      showClose: true,
+    })
+  } finally {
+    if (visualizationExportingKey.value === viz.key) visualizationExportingKey.value = ''
+  }
 }
 
 const clearCurrentChatFromMenu = async () => {
@@ -4202,7 +4382,7 @@ const openRecallForMessage = (message: any, index: number) => {
 watch(() => recallEntries.value.length, (next, previous) => {
   if (next <= (previous || 0)) return
   const mode = String(currentChat.value?.mode || '')
-  if (mode !== 'agent' && mode !== 'agent2') return
+  if (mode !== 'agent') return
   const kind = activeDockTabView.value?.kind
   if (!dockState.value.open || !kind || kind === 'recall') openRecallDock()
 })
@@ -4268,9 +4448,9 @@ const emptyChatHintSub = computed(() => {
     case 'workflow':
       return zh ? '先选择工作流，再描述要执行的任务' : 'Pick a workflow, then describe the task to run'
     case 'agent':
-      return zh ? '交给智能体预设：自主规划并调用工具完成' : 'Hand it to an agent preset: it plans and uses tools autonomously'
-    case 'agent2':
-      return zh ? '交给普通模式：自主规划并调用工具完成' : 'Hand it to Normal mode: it plans and uses tools autonomously'
+      return currentChat.value?.config?.presetId
+        ? (zh ? '交给智能体预设：自主规划并调用工具完成' : 'Hand it to an agent preset: it plans and uses tools autonomously')
+        : (zh ? '交给通用智能体：自主规划并调用工具完成' : 'Hand it to the general agent: it plans and uses tools autonomously')
     case 'swarm':
       return zh ? '多智能体集群：拆解任务、分工协作完成' : 'Swarm: several agents split up and complete the work'
     default:
@@ -4720,11 +4900,6 @@ const dispatchQueuedItem = async (chatId: string, item: PendingQueueItem) => {
     case 'swarm':
       await handleSwarmMode(item.text)
       break
-    case 'skill':
-    case 'agent2':
-      if (isBrowser) await handleBrowserAgentMode(item.text)
-      else await handleAgentLoopMode(item.text)
-      break
     case 'agent':
       if (isBrowser) await handleBrowserAgentMode(item.text)
       else await handleAgentMode(item.text)
@@ -5081,7 +5256,7 @@ const isSendButtonDisabled = computed(() => {
   const chat = currentChat.value
   const isSwarm = chat.mode === 'swarm'
   // 网页端（局域网共享）智能体模式：模型来自主机，不要求本端选模型
-  const hostAgent = isBrowser && (chat.mode === 'agent' || chat.mode === 'agent2' || chat.mode === 'skill')
+  const hostAgent = isBrowser && chat.mode === 'agent'
   // 运行中：输入不锁死——Enter / 点击发送按钮 = 加入待执行队列；点队列里的「插话发送」才进下一步
   const canQueueInput = composerQueuing.value && (!!inputText.value.trim() || currentUploads.value.length > 0)
   return Boolean(
@@ -5090,7 +5265,7 @@ const isSendButtonDisabled = computed(() => {
     (!canQueueInput && isSwarm && swarmRunning.value) ||
     (!inputText.value.trim() && currentUploads.value.length === 0) ||
     // 集群不要求顶层模型（各成员用自己预设的模型）
-    (!isSwarm && !hostAgent && !(isAgentLikeMode.value
+    (!isSwarm && !hostAgent && !(isAgentMode.value
       ? effectiveChatModelValue.value.model
       : chat.config.model))
   )
@@ -5098,7 +5273,7 @@ const isSendButtonDisabled = computed(() => {
 
 /** 网页端智能体模式（主机侧执行）：本端模型选择不参与，隐藏之 */
 const hostAgentMode = computed(() =>
-  isBrowser && (currentChat.value.mode === 'agent' || currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill')
+  isBrowser && currentChat.value.mode === 'agent'
 )
 
 /** 网页端可选的智能体（主机返回的 agents；按 id 去重，首位为普通模式） */
@@ -5493,18 +5668,10 @@ const getInputPlaceholder = (): string => {
       : 'Running: Enter queues (delivered at the next step), Ctrl+Enter jumps the queue, Shift+Enter for a new line'
   }
   switch (currentChat.value.mode) {
-    case 'skill':
-      return store.locales == 'zh' 
-        ? '输入需求，AI将自动使用技能... (Enter发送，Shift+Enter换行)'
-        : 'Enter your request, AI will use skills automatically... (Enter to send, Shift+Enter for new line)';
     case 'agent':
       return store.locales == 'zh'
         ? (currentChat.value.config.presetId ? '以 Agent 预设角色对话... (Enter发送，Shift+Enter换行)' : '以普通模式自主执行任务... (Enter发送，Shift+Enter换行)')
         : (currentChat.value.config.presetId ? 'Chat as the Agent preset role... (Enter to send, Shift+Enter for new line)' : 'Chat in Normal mode... (Enter to send, Shift+Enter for new line)');
-    case 'agent2':
-      return store.locales == 'zh'
-        ? '以普通模式自主执行任务... (Enter发送，Shift+Enter换行)'
-        : 'Chat in Normal mode... (Enter to send, Shift+Enter for new line)';
     case 'swarm':
       return store.locales == 'zh'
         ? '向集群派发任务，@成员名可点名... (Enter发送，Shift+Enter换行)'
@@ -5546,8 +5713,6 @@ const getSendButtonTitle = (): string => {
   switch (currentChat.value.mode) {
     case 'swarm':
       return store.locales == 'zh' ? '派发集群任务 (Enter)' : 'Dispatch swarm task (Enter)'
-    case 'skill':
-    case 'agent2':
     case 'agent':
       return store.locales == 'zh' ? '执行智能体任务 (Enter)' : 'Run Agent task (Enter)'
     case 'workflow':
@@ -6619,11 +6784,6 @@ const openToolWrittenFile = (p: string) => {
 }
 
 /** visualize 工具仍在生成参数/执行 → 先显示一张轻量占位卡，避免大图表长时间“没反应”。 */
-const hasRunningVisualization = (message: any): boolean => {
-  const units = Array.isArray(message?.executionUnits) ? message.executionUnits : []
-  return units.some((unit: any) => unit && unit.description === 'visualize' && unit.status === 'running')
-}
-
 /** 运行中且时间线已有正文单元：主正文区隐藏，视觉卡片改在时间线下方先展示。 */
 const showsExecutingContentUnit = (message: any): boolean =>
   message?.isExecuting === true
@@ -7120,6 +7280,11 @@ const showSchedulePanel = ref(false)
 const openSchedulePanel = () => {
   showSchedulePanel.value = !showSchedulePanel.value
 }
+// 点击会话列表 / 新建会话 / 分支切换后，离开定时任务面板并回到目标会话。
+// 同一会话点击不会改变 currentChat.id，因此 openChatFromList 里还有一次直接关闭。
+watch(() => currentChat.value?.id, () => {
+  if (showSchedulePanel.value) showSchedulePanel.value = false
+})
 let unsubScheduleDeliver: (() => void) | null = null
 // 当前会话关联的定时任务：右侧快捷按钮与「定时任务」标签页的数据源。
 // 归属判断在纯函数 chatSchedules.ts 中，包含创建者、目标会话、涉及/实际投递会话。
@@ -7156,19 +7321,17 @@ watch(currentChatScheduleId, () => {
 /** 应用任务指定的执行智能体：agentPresetId = 用该预设；agentMode='normal' = 不带预设的普通对话 */
 const applyScheduledAgent = (chat: any, tpl: any): boolean => {
   if (!chat || !tpl) return false
-  if (tpl.agentMode === 'normal') {
+  const tplMode = normalizeChatMode(tpl.agentMode)
+  if (tplMode === 'normal') {
     chat.mode = 'normal'
     if (chat.config) delete chat.config.presetId
     return true
   }
-  if (tpl.agentMode === 'agent2' || tpl.agentMode === 'skill') {
-    chat.mode = tpl.agentMode
-    if (chat.config) delete chat.config.presetId
-    return true
-  }
-  if (tpl.agentPresetId || tpl.agentMode === 'agent') {
+  if (tplMode === 'agent' || tpl.agentPresetId) {
     chat.mode = 'agent'
-    chat.config = { ...(chat.config || {}), ...(tpl.agentPresetId ? { presetId: String(tpl.agentPresetId) } : {}) }
+    chat.config = { ...(chat.config || {}) }
+    if (tpl.agentPresetId) chat.config.presetId = String(tpl.agentPresetId)
+    else delete chat.config.presetId
     return true
   }
   return false
@@ -7197,7 +7360,7 @@ const kickScheduledFlush = (delay = 0) => {
   if (scheduledFlushTimer) clearTimeout(scheduledFlushTimer)
   scheduledFlushTimer = setTimeout(() => { scheduledFlushTimer = null; flushScheduledRuns() }, Math.max(0, delay))
 }
-const isBackgroundAgentMode = (mode: unknown): boolean => mode === 'agent' || mode === 'agent2' || mode === 'skill'
+const isBackgroundAgentMode = (mode: unknown): boolean => mode === 'agent'
 const waitForChatIdle = async (chatId: string, timeoutMs = 2 * 60 * 60 * 1000): Promise<boolean> => {
   const deadline = Date.now() + timeoutMs
   // 给 send() 一点时间把 isGenerating / view.running 置起来，避免紧接着的首次检查误判已完成。
@@ -7221,7 +7384,7 @@ const waitForAgentViewIdle = async (viewId: string, timeoutMs = 2 * 60 * 60 * 10
 
 /**
  * 让定时任务在原生会话里自动开一轮：
- * - 智能体类聊天（agent/agent2/skill）：直接把目标聊天传给 useAgentRun，不依赖 currentChat；
+ * - 智能体聊天（agent）：直接把目标聊天传给 useAgentRun，不依赖 currentChat；
  * - 普通 / 知识库等旧模式：仅在目标聊天当前空闲且处于前台时走旧发送路径；
  * - 非前台普通聊天暂时留在持久队列，等用户切到该聊天后自动续走，不抢当前会话焦点。
  */
@@ -7234,8 +7397,7 @@ const runScheduledItem = async (chat: any, item: ScheduledRunItem) => {
     let view: any = null
     let summary = ''
     if (isBackgroundAgentMode(chat.mode)) {
-      if (chat.mode === 'agent') view = await handleAgentMode(item.prompt, chat, meta)
-      else view = await handleAgentLoopMode(item.prompt, chat, meta)
+    view = await handleAgentMode(item.prompt, chat, meta)
       if (!view) throw new Error('智能体会话未能启动')
       void reportScheduleExecution({ taskId: item.taskId, scheduledAt: item.scheduledAt, chatId: String(chat.id), status: 'running' }).catch(() => { /* 状态回报失败不中止任务 */ })
       const settled = await waitForAgentViewIdle(String(view.id))
@@ -7475,7 +7637,7 @@ onMounted(async () => {
   // 监听 store.skillsPath 的变化
   watch(() => store.skillsPath, async (newPath) => {
     // 智能体模式（含已并入的技能模式）需要技能目录：变化时重新加载
-    if ((currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill') && newPath) {
+    if (currentChat.value.mode === 'agent' && newPath) {
       await loadSkills()
     }
   })
@@ -7491,7 +7653,7 @@ onMounted(async () => {
       autoScrollEnabled.value = true
       scrollToBottom()
       // 智能体模式不显示"正在生成回复"指示（agent 循环自带状态，避免 fa-refresh 残留）
-      if (currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill' || currentChat.value.mode === 'agent') {
+      if (currentChat.value.mode === 'agent') {
         return
       }
       // 设置初始步骤
@@ -7532,7 +7694,7 @@ onMounted(async () => {
   watch(() => currentChat.value?.id, () => { kickScheduledFlush(0) })
 
   // 如果当前聊天是智能体模式（含已并入的技能模式），加载技能目录供 $技能名 触发
-  if (currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill') {
+  if (currentChat.value.mode === 'agent') {
     await loadSkills()
   }
 
@@ -7610,8 +7772,8 @@ const loadSkills = async (forceRefresh: boolean = false) => {
       const skillNames = availableSkills.value.map(s => s.name).join(', ')
       //console.log(`可用技能: ${skillNames}`)
       
-      // 智能体模式（agent2）：技能仅作静默预加载，不显示 step-success 成功指示
-      if (currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill') {
+      // 智能体模式（agent）：技能仅作静默预加载，不显示 step-success 成功指示
+      if (currentChat.value.mode === 'agent') {
         globalExecutionState.value.currentStep = ''
         globalExecutionState.value.stepIcon = ''
         globalExecutionState.value.stepIndicatorClass = ''
@@ -7680,9 +7842,9 @@ watch(showAgentPresetPicker, (open) => {
   }
 })
 
-/** 选择普通模式：清空预设，走通用 agent 循环（agent2 语义） */
+/** 选择通用智能体：清空预设，走未绑定预设的 agent 循环 */
 const selectGeneralAgent = () => {
-  currentChat.value.mode = 'agent2'
+  currentChat.value.mode = 'agent'
   currentChat.value.config.presetId = undefined
   currentChat.value.config.workflowPath = undefined
   currentChat.value.config.workflowData = undefined
@@ -7931,14 +8093,12 @@ const selectWorkflow = async () => {
 
 // ==================== 对话模式下拉框切换 ====================
 
-// 模式下拉显示值：内部 mode 'agent2'（普通模式）在下拉中显示为 'agent'（智能体）
-const modeSelectValue = computed(() => {
-  return currentChat.value.mode === 'agent2' ? 'agent' : currentChat.value.mode
-})
+// 模式下拉显示值：通用智能体与预设智能体统一为 mode='agent'
+const modeSelectValue = computed(() => normalizeChatMode(currentChat.value.mode))
 
 // 模式下拉选项（普通 / 知识库 / 工作流 / 智能体）
-// 「智能体」= 普通模式（agent2 语义，默认）与 Agent 预设（agent）的统一入口：
-// 选择「智能体」默认走普通模式，可在旁边的预设选择器中切换为某个预设。
+// 「智能体」是唯一入口：是否绑定预设由 config.presetId 决定，
+// 未绑定走通用循环，绑定后走该预设能力；旁边的预设选择器可随时切换。
 const modeOptions = computed(() => {
   const isZh = store.locales == 'zh'
   const settings = readChatModeSettings(store.AIconfig)
@@ -7972,7 +8132,7 @@ const showPermissionPicker = ref(false)
 /** 权限控件只在真正会调工具的会话模式展示；LAN 访客由主机的协作权限决定，不在访客端改。 */
 const showsPermissionChip = computed(() =>
   !isBrowser && !!currentChat.value
-  && ['agent', 'agent2', 'skill', 'swarm'].includes(String(currentChat.value.mode || '')))
+    && ['agent', 'swarm'].includes(String(currentChat.value.mode || '')))
 const ensureChatPermission = (chat: any): PermissionSelection => {
   const cfg: any = chat?.config || (chat.config = {})
   if (cfg.permissionPreset === undefined && cfg.sandboxMode === undefined && cfg.approvalPolicy === undefined) {
@@ -8054,8 +8214,6 @@ const MODE_ICONS: Record<string, string> = {
   retrieval: 'fa-book',
   workflow: 'fa-stumbleupon',
   agent: 'fa-user-circle',
-  agent2: 'fa-android',
-  skill: 'fa-cubes',
   swarm: 'fa-users',
 }
 const modeIconOf = (mode: string): string => MODE_ICONS[String(mode)] || 'fa-comment-o'
@@ -8186,7 +8344,7 @@ const onModeSelect = async (event: Event) => {
   // 先关闭 Agent 预设浮层（若切到 agent 模式会重新打开）
   showAgentPresetPicker.value = false
   // 网页端智能体模式：切进来时立刻向主机重取一次智能体清单（避免首次打开时列表为空/过旧）
-  if (isBrowser && (mode === 'agent' || mode === 'agent2' || mode === 'skill')) void refreshLanHostGuestInfo()
+  if (isBrowser && mode === 'agent') void refreshLanHostGuestInfo()
 
   // 选择的是当前模式：不重复处理（重新选择文件请点击旁边的已关联标签）
   if (chat.mode === mode) return
@@ -8200,29 +8358,6 @@ const onModeSelect = async (event: Event) => {
       chat.config.presetId = undefined
       workflowError.value = false
       saveChats()
-      break
-    }
-    case 'skill': {
-      chat.mode = 'skill'
-      chat.config.kbPath = undefined
-      chat.config.workflowPath = undefined
-      chat.config.workflowData = undefined
-      chat.config.presetId = undefined
-      workflowError.value = false
-      saveChats()
-      if (!store.skillsPath) {
-        ElMessage.warning(store.locales == 'zh' ? '请先在配置中设置技能目录路径' : 'Please set the skills directory path in configuration')
-      } else {
-        globalExecutionState.value.currentStep = store.locales == 'zh' ? '正在扫描技能...' : 'Scanning skills...'
-        globalExecutionState.value.stepIcon = 'fa fa-search fa-spin'
-        globalExecutionState.value.stepIndicatorClass = 'step-skill-matching'
-        await loadSkills(true)
-        setTimeout(() => {
-          if (globalExecutionState.value.currentStep.includes('技能') || globalExecutionState.value.currentStep.includes('skill')) {
-            globalExecutionState.value.currentStep = ''
-          }
-        }, 2000)
-      }
       break
     }
     case 'retrieval': {
@@ -8245,8 +8380,8 @@ const onModeSelect = async (event: Event) => {
       break
     }
     case 'agent': {
-      // 「智能体」统一入口：默认进入普通模式（agent2 语义，预设选择器可切到指定预设）
-      chat.mode = 'agent2'
+      // 「智能体」唯一入口：默认不绑定预设，预设选择器可切到指定预设
+      chat.mode = 'agent'
       chat.config.kbPath = undefined
       chat.config.workflowPath = undefined
       chat.config.workflowData = undefined
@@ -8282,23 +8417,6 @@ const onModeSelect = async (event: Event) => {
       } else if (store.skillsPath) {
         // 预热技能目录：成员若启用技能能力，执行时需按需加载 SKILL.md
         void loadSkillList()
-      }
-      break
-    }
-    case 'agent2': {
-      // 智能体模式：Agent 循环 + 统一工具注册表（技能模式已并入，$技能名/技能列表/help 自动识别）
-      chat.mode = 'agent2'
-      chat.config.kbPath = undefined
-      chat.config.workflowPath = undefined
-      chat.config.workflowData = undefined
-      chat.config.presetId = undefined
-      workflowError.value = false
-      saveChats()
-      if (!agentBridge.available) {
-        ElMessage.warning(store.locales == 'zh' ? '当前环境无法运行智能体（缺少智能体循环）' : 'Agent Loop mode is unavailable in this environment')
-      } else if (!isBrowser && store.skillsPath) {
-        // 预热技能目录（供 $技能名 / 技能列表 / help 自动识别）
-        void loadSkills(false)
       }
       break
     }
@@ -9069,7 +9187,8 @@ const loadChatsFromStorage = async () => {
       await settleChatScrollToBottom()
       // 最大令牌数已改为内部统一上限（不再由用户配置）：把旧聊天的历史值归一，
       // 实际输出上限由请求层按模型剩余上下文自动拟合。
-      let maxTokensLifted = false
+  let maxTokensLifted = false
+  let modeMigrated = false
       chats.value.forEach(chat => {
         // 兼容旧数据：如果没有mode字段，根据配置推断
         if (chat.mode === undefined) {
@@ -9082,9 +9201,12 @@ const loadChatsFromStorage = async () => {
           }
         }
 
-        // 技能模式已并入「智能体」：旧存档的 mode='skill' 一律迁移到 agent2
-        if (chat.mode === 'skill') {
-          chat.mode = 'agent2'
+        // 旧版 agent2（通用智能体）与 skill（独立技能模式）统一迁移到单一 agent 模式；
+        // 是否走预设仍由 config.presetId 决定，因此不影响原预设聊天的行为。
+        const normalizedMode = normalizeChatMode(chat.mode)
+        if (normalizedMode !== chat.mode) {
+          chat.mode = normalizedMode as Chat['mode']
+          modeMigrated = true
         }
 
         // 主页「PTC」模式已下线（改为内置「PTC 智能体」预设）：
@@ -9124,6 +9246,8 @@ const loadChatsFromStorage = async () => {
         // 右侧栏（每聊天独立）：旧存档没有这个字段 → 归一化补上默认值（收起 + 文件/终端/浏览器）
         // 归一化同时清掉脏数据（未知标签类型、重复 id、越界宽度），避免存档把界面搞坏
         chat.dock = normalizeDockState(chat.dock)
+        // 聊天级临时工具掩码：旧存档没有该字段 = 无临时限制；脏值按无限制处理。
+        chat.toolPolicy = normalizeToolPolicy(chat.toolPolicy)
         
         // 兼容旧数据 - 使用类型断言处理可能的旧字段
         chat.messages.forEach((msg: any) => {
@@ -9203,7 +9327,7 @@ const loadChatsFromStorage = async () => {
           }, 100)
         }
       })
-      if (maxTokensLifted) saveChats()
+  if (maxTokensLifted || modeMigrated) saveChats()
       // 当前打开的遗留 MCP 会话在 hydrate 时已收口，把它写回索引/日志；
       // 其余懒加载会话的索引标记已先复位，不影响本轮保存。
       if (staleMcpChatIds.size === 0) saveChats()
@@ -9304,8 +9428,8 @@ const createNewChat = async (workspace?: string) => {
     // 从某个工作区分组头「+」新建：明确归属该工作区（否则会被新聊天的 noWorkspace 默认吃掉）
     chat.workspace = ws
     chat.noWorkspace = false
-    // 工作区旁的新建对话默认进入智能体模式（内部 mode = agent2，即「智能体」统一入口）
-    chat.mode = 'agent2'
+    // 工作区旁的新建对话默认进入智能体模式（内部 mode = agent，唯一入口）
+    chat.mode = 'agent'
   }
   chats.value.push(chat)
   currentChatIndex.value = chats.value.length - 1
@@ -9383,8 +9507,8 @@ const switchChat = async (target: number | string) => {
   // 根据当前聊天的模式初始化
   if (currentChat.value.mode === 'workflow' && currentChat.value.config.workflowPath && currentChat.value.config.workflowData) {
     initWorkflowRunner()
-  } else if (currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill') {
-    // 智能体模式（含旧存档技能模式）：切换时加载技能目录供 $技能名 触发
+  } else if (currentChat.value.mode === 'agent') {
+    // 智能体模式：切换时加载技能目录供 $技能名 触发
     await loadSkills()
   }
   if (seq !== switchChatSeq) return
@@ -9839,9 +9963,9 @@ const effectiveChatModelValue = computed<{ provider: string; model: string; cust
   }
 })
 
-/** 当前聊天是否是「智能体 / 技能」模式：这些模式下预设未选模型时不该拦住发送 */
-const isAgentLikeMode = computed(() =>
-  ['agent', 'agent2', 'skill'].includes(String(currentChat.value?.mode || '')))
+/** 当前聊天是否是智能体模式：预设未选模型时不该拦住发送 */
+const isAgentMode = computed(() =>
+  currentChat.value?.mode === 'agent')
 
 /** 模型来源下拉值：custom 编码为 `custom:<来源索引>`，从而把每个自定义来源作为独立选项 */
 const llmTypeSelectModel = computed<string>({
@@ -10331,11 +10455,11 @@ const sendMessage = async (opts?: { forceNewTurn?: boolean }) => {
   }
 
   // 网页端（局域网共享）智能体模式：模型与工具全由主机提供，不再要求本端选模型 / 连接可用
-  const isHostAgentMode = isBrowser && (currentChat.value.mode === 'agent' || currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill')
+  const isHostAgentMode = isBrowser && currentChat.value.mode === 'agent'
 
   // 「智能体 / 技能」模式下预设可「跟随默认」：此时聊天配置里没有具体模型，
   // 但全局来源的模型依然可用（见 effectiveChatModelValue）→ 只要有生效模型就允许发送
-  const requiredModel = isAgentLikeMode.value ? effectiveChatModelValue.value.model : currentChat.value.config.model
+  const requiredModel = isAgentMode.value ? effectiveChatModelValue.value.model : currentChat.value.config.model
   if (!isHostAgentMode && !requiredModel) {
     console.log('请先选择模型')
     return
@@ -10366,19 +10490,14 @@ const sendMessage = async (opts?: { forceNewTurn?: boolean }) => {
   //  保证不会重复请求，结束时的兜底调用也会自行跳过）
   void maybeRefineChatTitle(currentChat.value, message)
 
-  // 根据当前聊天模式处理（技能模式已并入「智能体」：mode='skill' 的旧存档统一走 agent 循环）
-  switch (currentChat.value.mode) {
+// 根据当前聊天模式处理
+switch (currentChat.value.mode) {
     case 'swarm':
       await handleSwarmMode(message)
       break
-    case 'skill':
-    case 'agent2':
-      if (isBrowser) await handleBrowserAgentMode(message)
-      else await handleAgentLoopMode(message)
-      break
-    case 'agent':
-      if (isBrowser) await handleBrowserAgentMode(message)
-      else await handleAgentMode(message)
+  case 'agent':
+    if (isBrowser) await handleBrowserAgentMode(message)
+    else await handleAgentMode(message)
       break
     case 'workflow':
       await runWorkflow(message)
@@ -10392,7 +10511,7 @@ const sendMessage = async (opts?: { forceNewTurn?: boolean }) => {
   // 本轮发送出去后不自动续投；剩余队列等本轮结束或用户点「插话发送」
 }
 
-// ==================== Agent 循环模式（agent2）/ 技能新路径 / 预设工具 ====================
+// ==================== 智能体循环（agent）/ 通用智能体 / 预设工具 ====================
 // 执行逻辑已抽到 composables/useAgentRun.ts（此处仅接线，名称保持与模板一致）
 const {
   buildAgentProviderConfig,
@@ -10401,15 +10520,16 @@ const {
   startAgentSessionInChat,
   handleAgentLoopMode,
   handleAgentPresetMode,
-  handleBrowserAgentMode,
-  /** 运行中投递（steer）：队列消息在 step 边界交给正在执行的会话，不打断本轮 */
-  steerRunningAgents,
+    handleBrowserAgentMode,
+    /** 运行中投递（steer）：队列消息在 step 边界交给正在执行的会话，不打断本轮 */
+    steerRunningAgents,
   reconcileAgentRuns,
   stopAgentsInChat,
   resetAgentChatSession,
   resetAllAgentSessions,
-  disposeAgentRun,
-} = useAgentRun({  getCurrentChat: () => currentChat.value,
+    disposeAgentRun,
+    getChatToolSelection,
+  } = useAgentRun({  getCurrentChat: () => currentChat.value,
   getChatById: (id: string) => (chats.value || []).find((c: any) => String(c?.id) === String(id)),
   saveChats,
   scrollToBottom,
@@ -10429,6 +10549,41 @@ const {
     globalExecutionState.value.stepIndicatorClass = ''
   },
 })
+
+// ==================== 右侧栏「工具」：聊天级临时工具开关 ====================
+// 只做三件事：把掩码写回聊天存档 → 立即保存 → 若当前有活跃 Agent，通知它在下一 step 生效。
+// 不修改全局 store.agentTools / 预设，也不重建会话（toolPolicy 不在会话签名里）。
+const currentChatToolSelection = computed(() => getChatToolSelection(currentChat.value))
+let toolPolicySyncChain: Promise<void> = Promise.resolve()
+const onCurrentChatToolPolicyChange = (policy: ToolPolicy | undefined) => {
+  const chat = currentChat.value
+  if (!chat) return
+  const next = normalizeToolPolicy(policy)
+  if (next) chat.toolPolicy = next
+  else delete chat.toolPolicy
+  saveChats()
+  const agentId = String(chat.agentSessionId || '')
+  if (!agentId) return
+  const capturedChat = chat
+  const capturedPolicy = next ? { ...next, ...(next.allow ? { allow: [...next.allow] } : {}), ...(next.deny ? { deny: [...next.deny] } : {}) } : null
+  // 串行通知主进程，避免快速连续点击时旧掩码后到覆盖新掩码。
+  toolPolicySyncChain = toolPolicySyncChain
+    .then(async () => {
+      const res = await agentBridge.setToolPolicy(agentId, capturedPolicy)
+      if (!res.applied && capturedChat.isGenerating) {
+        ElMessage.warning(store.locales == 'zh'
+          ? '当前智能体会话未接收临时工具调整；设置已保存，下一次发送时会生效'
+          : 'The running agent did not receive the temporary tool change; it is saved and will apply on the next send')
+      }
+    })
+    .catch((e: any) => {
+      if (capturedChat.isGenerating) {
+        ElMessage.warning(store.locales == 'zh'
+          ? `临时工具调整未能通知当前会话（设置已保存，下一次发送生效）：${e?.message || e}`
+          : `Could not notify the running agent (saved for the next send): ${e?.message || e}`)
+      }
+    })
+}
 
 /**
  * 子智能体离线续聊所需的当前模型连接参数：父 Agent 不在内存（应用重启 / 切走后回收）时，
@@ -10625,14 +10780,17 @@ watch(
 // chats-changed 会用新数组/新对象替换会话；对象替换后重新挂当前会话。
 watch(() => chats.value, () => { void attachCurrentMcpMirror() }, { flush: 'post' })
 
-/** Agent 预设模式发送：已迁移到 agent 循环 + 统一工具注册表（useAgentRun.handleAgentPresetMode）。
+/** 统一智能体发送入口（mode 恒为 'agent'）：预设有效时走预设能力，否则走通用循环。
  *   systemPrompt = 预设提示（角色 + 知识库能力说明），能力槽 → 工具白名单，
  *   kbPaths = 预设关联知识库，seedHistory = 聊天历史种子保持上下文。 */
 const handleAgentMode = async (message: string, targetChat?: any, meta?: AgentRunMeta) => {
   const chat = targetChat || currentChat.value
-  const preset = store.agentPresets.find((c: any) => c.id === chat.config?.presetId)
-  if (!preset) return
-  return await handleAgentPresetMode(message, preset, chat, meta)
+  const presetId = String(chat?.config?.presetId || '')
+  const preset = presetId
+    ? (store.agentPresets || []).find((c: any) => c.id === presetId)
+    : null
+  if (preset) return await handleAgentPresetMode(message, preset, chat, meta)
+  return await handleAgentLoopMode(message, chat, meta)
 }
 
 
@@ -12699,7 +12857,7 @@ const resetChatExecutionUi = (chatData: any) => {
  * 停止生成（四种模式统一入口）：
  *  - 普通 / 知识库（主进程流式会话）：abort → 主进程保留已生成内容并回传完成，立即复位解锁；
  *  - 工作流：stopExecution（终止节点执行并复位全局执行状态）；
- *  - 智能体（agent2 / agent 预设 / 技能）：取消会话但**保留记录**（供后续智能体读取上下文），立即复位解锁。
+ *  - 智能体（agent：通用或预设）：取消会话但**保留记录**（供后续智能体读取上下文），立即复位解锁。
  */
 const stopCurrentGeneration = () => {
   const chat = currentChat.value
@@ -13707,6 +13865,9 @@ watch(isNarrowLayout, (tall) => { showSidebar.value = tall }, { immediate: true 
 
 /** 从整屏聊天列表点开某条对话：细长布局下收起列表，让对话占满整屏 */
 const openChatFromList = (chatId: string) => {
+  if (String(currentChat.value?.id || '') === String(chatId || '') && showSchedulePanel.value) {
+    showSchedulePanel.value = false
+  }
   if (isNarrowLayout.value) showSidebar.value = false
   void switchChat(chatId)
 }
@@ -13774,7 +13935,7 @@ const switchToBranchChat = async (node: BranchTreeNode) => {
 const getModelDisplayName = (config: ChatConfig): string => {
   // 智能体模式下预设可「跟随默认」：那时聊天配置里没有具体来源 / 模型，
   // 显示与请求都用实际生效值（全局当前来源与模型）
-  const eff = isAgentLikeMode.value ? effectiveChatModelValue.value : null
+  const eff = isAgentMode.value ? effectiveChatModelValue.value : null
   const model = eff?.model || config.model
   const llmType = eff?.provider || config.llmType
   const customIdx = eff?.customSourceIndex ?? config.customSourceIndex
@@ -13965,13 +14126,18 @@ const unitArgsText = (unit: any): string => {
   const n = unit.description
   const isZh = store.locales == 'zh'
   if (n === 'visualize') {
+    // 参数还没流出 HTML（例如先收到空的参数开始事件）时只显示生成状态，
+    // 不显示误导性的「已生成 0 字」；有内容后才追加字数。
+    const progress = (label: string, chars: number): string => chars > 0
+      ? `${label} · ${isZh ? `已生成 ${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars generated`}`
+      : label
     if (typeof args === 'string') {
       const title = extractStreamedJsonField(args, 'title')
       const html = extractStreamedJsonField(args, 'html')
       const label = title
         ? (isZh ? `正在生成「${title}」…` : `Generating “${title}”…`)
         : (isZh ? '正在生成 HTML 片段…' : 'Generating HTML…')
-      return `${label} · ${isZh ? `已生成 ${formatCharCount(html.length)} 字` : `${formatCharCount(html.length)} chars generated`}`
+      return progress(label, html.length)
     }
     const title = typeof args?.title === 'string' ? args.title.trim() : ''
     const chars = Number(args?.htmlChars) || 0
@@ -13980,7 +14146,7 @@ const unitArgsText = (unit: any): string => {
       const label = title
         ? (isZh ? `正在生成「${title}」…` : `Generating “${title}”…`)
         : (isZh ? '正在生成 HTML 片段…' : 'Generating HTML…')
-      return `${label} · ${isZh ? `已生成 ${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars generated`}`
+      return progress(label, chars)
     }
     if (unit.status === 'running') {
       const label = title
@@ -14401,8 +14567,6 @@ const stepPolicy = computed(() => stepDisplayPolicy(store.UI.stepDetailMode))
 const stepCollapseTiming = computed(() => normalizeStepCollapseTiming(store.UI.stepCollapseTiming))
 /** 运行中显示：all = 完整窗口；current = 只显示最新执行单元 */
 const liveStepPolicy = computed(() => resolveLiveStepMode(store.UI.liveStepMode, store.UI.stepDetailMode))
-/** 用户手动展开运行中过程的临时状态（key = 消息时间戳） */
-const liveStepExpanded = ref<Record<string, boolean>>({})
 
 /** 右键菜单里的「工作步骤展示」档位项（与设置页同源） */
 const STEP_MODE_OPTIONS = computed(() => [
@@ -14436,7 +14600,7 @@ const setLiveStepMode = (mode: string) => {
   hideContextMenu()
 }
 
-/** 运行中是否只显示当前一步（用户点开过程后临时完整显示）。 */
+/** 运行中是否只显示当前一步；每个步骤段仍可单独展开，不再提供整轮总折叠。 */
 const hasLiveToolUnit = (message: any): boolean =>
   (message?.executionUnits || []).some((u: any) => u && u.stepType !== 'reasoning'
     && u.stepType !== 'content' && u.stepType !== 'guidance')
@@ -14445,30 +14609,10 @@ const isLiveStepCollapsed = (message: any): boolean => {
   if (currentChat.value?.isGenerating !== true || liveStepPolicy.value !== 'current' || !message?.isExecuting) return false
   const units = message?.executionUnits || []
   if (units.length <= 1 || !hasLiveToolUnit(message)) return false
-  return liveStepExpanded.value[String(Number(message?.timestamp) || 0)] !== true
+  return true
 }
 
-const showLiveStepHeader = (message: any): boolean => {
-  // 以聊天级 isGenerating 作为最终闸门：MCP 消息的 isExecuting 可能因快照/重启残留，
-  // 不能因此一直显示「运行中 · 收起过程」。
-  return currentChat.value?.isGenerating === true
-    && liveStepPolicy.value === 'current'
-    && !!message?.isExecuting
-    && (message?.executionUnits?.length || 0) > 1
-    && hasLiveToolUnit(message)
-}
-
-const toggleLiveStepExpanded = (message: any) => {
-  const key = String(Number(message?.timestamp) || 0)
-  toggleWithScrollPreserve(() => {
-    liveStepExpanded.value = { ...liveStepExpanded.value, [key]: !liveStepExpanded.value[key] }
-  })
-}
-
-/** 用户手动展开过的「整轮过程」（key = 消息时间戳）；手动展开优先于策略 */
-const unfoldedTurns = ref<Record<string, boolean>>({})
-
-/** 这一轮是否**可以**折叠（档位允许 + 跑完并记了耗时 + 确有工具步骤） */
+/** 这一轮的步骤段是否按默认策略收起（档位允许 + 跑完并记了耗时 + 确有工具步骤） */
 const canFoldTurn = (message: any): boolean => {
   if (!stepPolicy.value.foldCompletedTurns) return false
   // 运行中的轮次不能出现「收起过程」的完成态折叠行。
@@ -14485,10 +14629,9 @@ const canFoldTurn = (message: any): boolean => {
   return true
 }
 
-/** 这一轮的过程现在是否处于折叠状态 */
+/** 已完成轮次的步骤段默认是否收起；只有步骤段本身有展开/收起标题，不再有整轮总折叠。 */
 const isTurnFolded = (message: any): boolean => {
   const ts = Number(message?.timestamp) || 0
-  if (ts && unfoldedTurns.value[ts]) return false
   if (!canFoldTurn(message)) return false
   let hasNewer = false
   if (stepCollapseTiming.value === 'next-input') {
@@ -14505,65 +14648,6 @@ const isTurnFolded = (message: any): boolean => {
     hasNewerMessage: hasNewer,
     userExpanded: false,
   })
-}
-
-const toggleTurnFolded = (message: any) => {
-  const ts = String(Number(message?.timestamp) || 0)
-  toggleWithScrollPreserve(() => {
-    unfoldedTurns.value = { ...unfoldedTurns.value, [ts]: !unfoldedTurns.value[ts] }
-  })
-}
-
-/** 折叠行文案：已执行 N 步（含耗时，若有） */
-/** 工具过程按操作类别汇总（对齐 DSH 的 process summary，而不是只报一个总步数）。 */
-const processCategoryOf = (unit: any): string => {
-  const name = String(unit?.description || '')
-  if (/^(read_file|read_image|list_dir|search_files|glob)$/.test(name)) return 'read'
-  if (/^(write_file|replace_in_file|multi_replace)$/.test(name)) return 'write'
-  if (/^(shell|run_code|job_|terminal)/.test(name)) return 'run'
-  if (/^(web_search|web_fetch|server-search)/.test(name)) return 'web'
-  if (/^(run_subagent|resume_subagent|close_subagent|list_agents)$/.test(name)) return 'agent'
-  if (/^(update_plan|update_todo|exit_plan_mode|update_goal)$/.test(name)) return 'plan'
-  return 'tool'
-}
-const processSummaryCache = new WeakMap<any[], { length: number; locale: string; text: string }>()
-const processSummaryText = (units: any[]): string => {
-  const cached = processSummaryCache.get(units)
-  if (cached && cached.length === units.length && cached.locale === store.locales) return cached.text
-  const counts = new Map<string, number>()
-  for (const unit of units) {
-    if (!unit || unit.stepType !== 'tool') continue
-    const kind = processCategoryOf(unit)
-    counts.set(kind, (counts.get(kind) || 0) + 1)
-  }
-  const zh: Record<string, string> = { read: '读取', write: '写入', run: '执行', web: '搜索', agent: '子代理', plan: '计划', tool: '工具' }
-  const en: Record<string, string> = { read: 'read', write: 'write', run: 'run', web: 'search', agent: 'agents', plan: 'plan', tool: 'tools' }
-  const labels = store.locales === 'zh' ? zh : en
-  const text = [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 4)
-    .map(([kind, count]) => `${labels[kind] || labels.tool} ${count}`)
-    .join(' · ')
-  processSummaryCache.set(units, { length: units.length, locale: store.locales, text })
-  return text
-}
-
-const turnFoldLabelCache = new WeakMap<any[], { length: number; ms: number; locale: string; label: string }>()
-const turnFoldLabel = (message: any): string => {
-  const units = (message?.executionUnits || []) as any[]
-  const ms = Number(message?.executionTime) || 0
-  const cached = turnFoldLabelCache.get(units)
-  if (cached && cached.length === units.length && cached.ms === ms && cached.locale === store.locales) return cached.label
-  const steps = units.filter((u) => u && u.description
-    && u.stepType !== 'content' && u.stepType !== 'guidance' && u.stepType !== 'reasoning').length
-  const secs = ms > 0 ? ` · ${(ms / 1000).toFixed(1)}s` : ''
-  const process = processSummaryText(units)
-  const suffix = process ? ` · ${process}` : ''
-  const label = store.locales === 'zh'
-    ? `已执行 ${steps} 步${suffix}${secs} · 查看过程`
-    : `${steps} steps${suffix}${secs} · Show details`
-  turnFoldLabelCache.set(units, { length: units.length, ms, locale: store.locales, label })
-  return label
 }
 
 /**
@@ -14591,21 +14675,115 @@ const executionWindowSize = (message: any): number => {
   const key = executionWindowKey(message)
   return Math.max(EXECUTION_UNIT_WINDOW, Number(executionUnitWindows.value[key]) || EXECUTION_UNIT_WINDOW)
 }
-const hiddenUnitCount = (message: any): number => {
+
+/** 全量排序缓存：流式 step 只在尾部追加时不必每次都重排全部单元。 */
+const orderedUnitCache = new WeakMap<any[], { length: number; units: any[] }>()
+const orderedExecutionUnits = (message: any): any[] => {
   const units = filteredDisplayUnits(message)
-  return Math.max(0, units.length - executionWindowSize(message))
+  const cached = orderedUnitCache.get(units)
+  if (cached && cached.length === units.length) return cached.units
+  const sorted = sortedExecutionUnits(units)
+  orderedUnitCache.set(units, { length: units.length, units: sorted })
+  return sorted
 }
-const displayUnits = (message: any): any[] => {
-  const units = filteredDisplayUnits(message)
-  // 运行中的「只显示当前步骤」：过程组折叠，只渲染最后一个执行单元；
-  // 点开过程头后恢复窗口模式，全部历史仍可查看。
-  if (isLiveStepCollapsed(message)) {
-    return units.length ? [units[units.length - 1]] : []
+const isContentUnit = (unit: any): boolean => unit?.stepType === 'content'
+
+const hiddenUnitCount = (message: any): number => {
+  const units = orderedExecutionUnits(message)
+  const processCount = units.filter((u) => !isContentUnit(u)).length
+  return Math.max(0, processCount - executionWindowSize(message))
+}
+
+/**
+ * 步骤段（说明之间的推理 / 工具）的展开状态。
+ * key = 消息时间戳 + 段首单元 id；用户点过某个段后，以手动状态为准。
+ */
+const processGroupExpanded = ref<Record<string, boolean>>({})
+const processGroupStateKey = (message: any, groupKey: string): string =>
+  `${executionWindowKey(message)}:${groupKey}`
+const toggleProcessGroup = (message: any, group: any) => {
+  const key = processGroupStateKey(message, String(group?.__processGroupKey || ''))
+  if (!key) return
+  toggleWithScrollPreserve(() => {
+    processGroupExpanded.value = {
+      ...processGroupExpanded.value,
+      [key]: !(group?.__processOpen === true),
+    }
+  })
+}
+const processGroupDurationMs = (units: any[]): number => {
+  let start = Infinity
+  let end = 0
+  let running = false
+  for (const unit of units || []) {
+    const s = Number(unit?.startTime) || 0
+    const e = Number(unit?.endTime) || 0
+    if (s > 0 && s < start) start = s
+    if (e > end) end = e
+    if (unit?.status === 'running') running = true
   }
-  const size = executionWindowSize(message)
-  // 只对窗口内的 50 条排序，避免 8000+ 步时每次输入都全量 sort。
-  const windowed = units.length > size ? units.slice(units.length - size) : units
-  return sortedExecutionUnits(windowed)
+  // 运行中的组显示截至当前已运行的时间；下一次步骤事件 / 重绘时会刷新。
+  if (running) end = Math.max(end, Date.now())
+  return Number.isFinite(start) && end > start ? end - start : 0
+}
+const processGroupLabel = (group: any): string => {
+  const units = (group?.__processUnits || []) as any[]
+  const zh = store.locales == 'zh'
+  // DSH 式标题：按工具类别总结「已完成活动」，不做 step 计数；运行中的组用进行时标题。
+  const title = units.some((u) => u?.status === 'running')
+    ? stepProcessLiveTitle(units, zh)
+    : stepProcessTitle(units, zh)
+  // 标题后只追加运行耗时，不再叠加快照式步骤数 / 操作次数。
+  const durationMs = processGroupDurationMs(units)
+  return durationMs > 0 ? `${title} · ${(durationMs / 1000).toFixed(1)}s` : title
+}
+
+const displayUnits = (message: any): any[] => {
+  const ordered = orderedExecutionUnits(message)
+  const processUnits = ordered.filter((u) => !isContentUnit(u))
+  const visibleProcess = new Set(processUnits.slice(-executionWindowSize(message)))
+  const headersVisible = stepPolicy.value.foldCompletedTurns
+  const lastUnit = ordered.length ? ordered[ordered.length - 1] : null
+  const liveCollapsed = isLiveStepCollapsed(message)
+
+  // 完全展开档不设组头：过程行平铺，但仍遵守「运行中只显示当前步骤」与步骤窗口。
+  if (!headersVisible) {
+    return ordered.filter((u) => isContentUnit(u)
+      || (liveCollapsed
+        ? u === lastUnit && lastUnit?.stepType !== 'content'
+        : visibleProcess.has(u)))
+  }
+
+  const folded = isTurnFolded(message)
+  const rows: any[] = []
+  for (const part of groupExecutionStepParts(ordered)) {
+    if (part.kind === 'content') {
+      // 说明正文永不随过程折叠；它们保留步骤之间的阅读节奏。
+      rows.push(part.unit)
+      continue
+    }
+    const units = part.units
+    const key = processGroupStateKey(message, part.key)
+    const containsCurrent = !!lastUnit && lastUnit.stepType !== 'content' && units.includes(lastUnit)
+    const defaultOpen = folded ? false : (liveCollapsed ? containsCurrent : true)
+    const override = processGroupExpanded.value[key]
+    const open = typeof override === 'boolean' ? override : defaultOpen
+    rows.push({
+      __processGroup: true,
+      __processGroupKey: part.key,
+      __processUnits: units,
+      __processOpen: open,
+      id: `process-group:${part.key}`,
+    })
+    if (!open) continue
+    if (liveCollapsed && override === undefined && defaultOpen) {
+      // 运行中「只显示当前步骤」：保留最新过程段里真正当前的那一步。
+      if (containsCurrent) rows.push(lastUnit)
+      continue
+    }
+    rows.push(...units.filter((u) => visibleProcess.has(u)))
+  }
+  return rows
 }
 
 /** 展开更早的步骤；把新增内容上方的高度补回 scrollTop，避免视口突然跳走 */
@@ -15710,17 +15888,8 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   color: #3498db;
 }
 
-.chat-item.chat-skill .mode-icon {
-  color: #9b59b6;
-}
-
 .chat-item.chat-agent .mode-icon {
   color: #16a085;
-}
-
-/* 智能体模式（agent2）：mode-icon 使用技能紫色 rgb(155, 89, 182)，与原版一致 */
-.chat-item.chat-agent2 .mode-icon {
-  color: #9b59b6;
 }
 
 /* 集群模式（swarm）：多智能体协作，使用青蓝色区分 */
@@ -16001,9 +16170,17 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   overflow: visible;
 }
 .chat-dock-wrap.narrow {
-  /* 窄屏右侧栏是 fixed 整屏二级界面，wrapper 不占布局宽度 */
+  /* 右侧栏改为覆盖层时（窄屏或三栏宽度不足）相对 home 根容器整屏展示，wrapper 不占布局宽度 */
   width: 0 !important;
   flex: 0 0 0;
+  overflow: visible;
+}
+/* 整屏覆盖界面由 ChatDock 自己相对 home 根容器绝对定位；开合动画不能再用
+   0 宽的 wrapper 裁切它，否则面板会在过渡期间整块消失。 */
+.chat-dock-wrap.narrow.dock-slide-enter-active,
+.chat-dock-wrap.narrow.dock-slide-leave-active,
+.chat-dock-wrap.narrow.dock-slide-enter-from,
+.chat-dock-wrap.narrow.dock-slide-leave-to {
   overflow: visible;
 }
 .dock-slide-enter-active,
@@ -17207,19 +17384,6 @@ select {
   display: flex;
   flex-direction: column;
   }
-  .aikm-viz-inline-pending {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 8px 0;
-  padding: 8px 2px;
-  color: var(--fontColor);
-  font-size: 10.5px;
-  opacity: .82;
-  box-sizing: border-box;
-  }
-  .aikm-viz-inline-pending > .fa { color: var(--fontActiveColor); }
-
 .message-content :deep(p) {
   margin: 4px 0;
 }
@@ -17407,7 +17571,7 @@ select {
   margin-top: 0;
 }
 
-/* 整轮折叠：跑完的轮次可「收起过程 / 查看过程」来回切 */
+/* 过程折叠行：只用于说明之间的各步骤段折叠，不再有整轮总折叠 */
 .execution-fold-row {
   display: flex;
   align-items: center;
@@ -20013,6 +20177,14 @@ select {
   background: var(--menuActiveColor);
   font-size: 10px;
   opacity: 0.9;
+}
+.knowfile-menu .context-menu .submenu li.menu-disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.knowfile-menu .context-menu .submenu li.menu-disabled:hover {
+  background: transparent;
+  color: inherit;
 }
 
 </style>

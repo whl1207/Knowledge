@@ -434,6 +434,14 @@ registerIpc('sessionLog:rebuildChat', (payload) => {
     const { agentId, scope } = payload || {}
     return agentLoop.listAgentTools(agentId, scope)
   })
+  registerIpc('agent:tool-status', (payload) => {
+    return agentLoop.inspectAgentToolStatus(payload || {})
+  })
+  registerIpc('agent:set-tool-policy', (payload) => {
+    const { id, policy } = payload || {}
+    if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')
+    return agentLoop.setAgentToolPolicy(String(id), policy ?? null)
+  })
   registerIpc('agent:state', (payload) => {
     const { id } = payload || {}
     if (!id) throw new IPCError('INVALID_ARGUMENT', '缺少 id')

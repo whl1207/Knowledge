@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import {
   VISUALIZATION_MAX_BYTES,
@@ -15,7 +14,6 @@ import {
   type VisualizationTheme,
 } from '@/shared/visualizationDocument'
 import { visualizationSlots, type VisualizationSlotLease } from '@/shared/visualizationSlots'
-import type { VisualizationExportFormat } from '@/shared/visualizationExport'
 
 defineOptions({ name: 'VisualizationCard' })
 
@@ -33,6 +31,21 @@ const props = defineProps<{
   /** 当前回答是否仍在执行：用于区分“正在生成”和“生成被中断” */
   active?: boolean
   zh?: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'visualization-context-menu', payload: {
+    x: number
+    y: number
+    anchorEl: HTMLElement | null
+    chatId: string
+    id: string
+    sessionId?: string
+    title: string
+    canExport: boolean
+    hint: string
+    width: number
+  }): void
 }>()
 
 type Phase = 'idle' | 'fetching' | 'queued' | 'mounting' | 'rendering' | 'ready' | 'error'
@@ -65,10 +78,6 @@ const frameSrc = ref('')
 const height = ref(INITIAL_HEIGHT)
 const runtimeStage = ref<'boot' | 'painted' | ''>('')
 const now = ref(Date.now())
-const menuOpen = ref(false)
-const menuPos = ref({ x: 0, y: 0 })
-const menuRef = ref<HTMLElement | null>(null)
-const exportFormat = ref<VisualizationExportFormat | null>(null)
 
 let alive = true
 let observer: IntersectionObserver | null = null
@@ -351,7 +360,7 @@ function onMessage(event: MessageEvent): void {
     const rect = iframe.getBoundingClientRect()
     const x = Number(data.x)
     const y = Number(data.y)
-    openMenuAt(rect.left + (Number.isFinite(x) ? x : 0), rect.top + (Number.isFinite(y) ? y : 0))
+    emitContextMenu(rect.left + (Number.isFinite(x) ? x : 0), rect.top + (Number.isFinite(y) ? y : 0), iframe)
     return
   }
   if (data.kind === 'size') {
@@ -389,10 +398,9 @@ function reload(): void {
   void loadHtml()
 }
 
-const canExport = computed(() => isDone.value && !!html.value && !!props.chatId && !!props.id && !exportFormat.value)
+const canExportNow = computed(() => isDone.value && !!html.value && !!props.chatId && !!props.id)
 
-const menuHint = computed(() => {
-  if (exportFormat.value) return zh.value ? '正在导出，请稍候…' : 'Exporting…'
+const exportHint = computed(() => {
   if (!isDone.value) {
     return zh.value ? '可视化尚未生成完成，暂时无法导出' : 'The visualization is still being generated; export is not available yet'
   }
@@ -400,106 +408,34 @@ const menuHint = computed(() => {
   return ''
 })
 
-function closeMenu(): void {
-  menuOpen.value = false
-}
-
-function openMenuAt(x: number, y: number): void {
-  if (!alive) return
-  menuPos.value = { x, y }
-  menuOpen.value = true
-  void nextTick(() => {
-    const el = menuRef.value
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    const maxX = Math.max(8, window.innerWidth - rect.width - 8)
-    const maxY = Math.max(8, window.innerHeight - rect.height - 8)
-    menuPos.value = {
-      x: Math.min(Math.max(8, x), maxX),
-      y: Math.min(Math.max(8, y), maxY),
-    }
-  })
-}
-
-function onRootContextMenu(event: MouseEvent): void {
-  openMenuAt(event.clientX, event.clientY)
-}
-
-function onMenuKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && menuOpen.value) closeMenu()
-}
-
-function exportWidth(): number {
+function exportCardWidth(): number {
   const measured = Number(rootRef.value?.getBoundingClientRect().width) || 0
   const fallback = wide.value ? 1024 : 736
   return Math.max(320, Math.min(1280, Math.round(measured || fallback)))
 }
 
-async function exportVisualization(format: VisualizationExportFormat): Promise<void> {
-  if (exportFormat.value) return
-  if (!isDone.value) {
-    ElMessage.warning(zh.value ? '可视化尚未生成完成，暂时无法导出' : 'The visualization is still being generated; export is not available yet')
-    return
-  }
-  if (!html.value) {
-    ElMessage.warning(zh.value ? '可视化正在加载，请稍候再试' : 'The visualization is still loading; try again shortly')
-    return
-  }
-  const api = (aikmDsh as any)?.visualization?.export
-  if (!aikmIpcAvailable() || typeof api !== 'function') {
-    ElMessage.error(zh.value
-      ? '当前宿主版本不支持导出，请更新或重启应用'
-      : 'This host version cannot export visualizations; update or restart the app')
-    return
-  }
-  closeMenu()
-  exportFormat.value = format
-  let pending: { close: () => void } | null = null
-  if (format === 'png') {
-    pending = ElMessage.info({ message: zh.value ? '正在生成图片…' : 'Generating image…', duration: 0 })
-  }
-  try {
-    const result: any = await api.call((aikmDsh as any).visualization, {
-      format,
-      chatId: props.chatId,
-      id: props.id,
-      ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-      title: String(props.title || '').trim() || title.value,
-      theme: readTheme(),
-      zh: zh.value,
-      width: exportWidth(),
-    })
-    pending?.close()
-    pending = null
-    if (!result || result.canceled) return
-    if (result.success === false) throw new Error(String(result.error || (zh.value ? '导出失败' : 'Export failed')))
-    const savedPath = String(result.path || '').trim()
-    const label = format === 'png' ? (zh.value ? '图片' : 'image') : 'HTML'
-    ElMessage.success({
-      message: (zh.value ? `已导出为${label}` : `Exported as ${label}`) + (savedPath ? `：${savedPath}` : ''),
-      duration: 4500,
-      showClose: true,
-    })
-    if (result.truncated) {
-      ElMessage.warning({
-        message: zh.value
-          ? '内容高度超过 30000px，图片只保留了上部内容'
-          : 'The page exceeded 30000px in height; the image only includes the top portion',
-        duration: 6000,
-        showClose: true,
-      })
-    }
-  } catch (error: any) {
-    pending?.close()
-    const message = String(error?.message || error || '')
-    ElMessage.error({
-      message: (zh.value ? '导出失败：' : 'Export failed: ') + message,
-      duration: 5000,
-      showClose: true,
-    })
-  } finally {
-    exportFormat.value = null
-  }
+/**
+ * 卡片不再自己弹菜单：右键坐标交给主页，由主页打开与消息区相同的右键菜单，
+ * 只在菜单的「导出」里换入图片 / HTML 这两项。
+ */
+function emitContextMenu(x: number, y: number, anchorEl: HTMLElement | null): void {
+  if (!alive) return
+  emit('visualization-context-menu', {
+    x,
+    y,
+    anchorEl,
+    chatId: props.chatId,
+    id: props.id,
+    ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+    title: title.value,
+    canExport: canExportNow.value,
+    hint: exportHint.value,
+    width: exportCardWidth(),
+  })
+}
+
+function onRootContextMenu(event: MouseEvent): void {
+  emitContextMenu(event.clientX, event.clientY, rootRef.value)
 }
 
 function syncState(): void {
@@ -582,9 +518,6 @@ watch(
 onMounted(() => {
   alive = true
   window.addEventListener('message', onMessage)
-  window.addEventListener('scroll', closeMenu, true)
-  window.addEventListener('resize', closeMenu)
-  window.addEventListener('keydown', onMenuKeydown)
   stopSlotWatch = visualizationSlots.subscribe(() => {
     if (phase.value !== 'queued' || !visible.value || !isDone.value) return
     if (html.value) void mountWhenSlot()
@@ -610,12 +543,8 @@ onBeforeUnmount(() => {
   stopSlotWatch?.()
   stopSlotWatch = null
   window.removeEventListener('message', onMessage)
-  window.removeEventListener('scroll', closeMenu, true)
-  window.removeEventListener('resize', closeMenu)
-  window.removeEventListener('keydown', onMenuKeydown)
   resetFrame()
   stopClock()
-  closeMenu()
 })
 </script>
 
@@ -626,7 +555,7 @@ onBeforeUnmount(() => {
     :class="{ wide: wide, failed: phase === 'error' }"
     :style="{ maxWidth: cardWidth }"
     :aria-label="title"
-    @contextmenu.prevent="onRootContextMenu"
+    @contextmenu.stop.prevent="onRootContextMenu"
   >
     <div v-if="!isDone" class="aikm-viz-state">
       <div class="aikm-viz-state-main">
@@ -683,43 +612,6 @@ onBeforeUnmount(() => {
     </div>
   </section>
 
-  <!-- 右键菜单：Teleport 到 body，避免被聊天滚动容器裁切；样式沿用当前主题变量 -->
-  <Teleport to="body">
-    <div
-      v-if="menuOpen"
-      class="aikm-viz-menu-overlay"
-      @mousedown="closeMenu"
-      @contextmenu.prevent="closeMenu"
-    ></div>
-    <div
-      v-if="menuOpen"
-      ref="menuRef"
-      class="aikm-viz-menu"
-      :style="{ left: menuPos.x + 'px', top: menuPos.y + 'px' }"
-      role="menu"
-      @contextmenu.prevent
-    >
-      <div
-        class="aikm-viz-menu-item"
-        :class="{ disabled: !canExport }"
-        role="menuitem"
-        @click="exportVisualization('png')"
-      >
-        <i class="fa" :class="exportFormat === 'png' ? 'fa-spinner fa-spin' : 'fa-file-image-o'"></i>
-        <span>{{ exportFormat === 'png' ? (zh ? '正在生成图片…' : 'Generating image…') : (zh ? '导出为图片' : 'Export as Image') }}</span>
-      </div>
-      <div
-        class="aikm-viz-menu-item"
-        :class="{ disabled: !canExport }"
-        role="menuitem"
-        @click="exportVisualization('html')"
-      >
-        <i class="fa" :class="exportFormat === 'html' ? 'fa-spinner fa-spin' : 'fa-file-code-o'"></i>
-        <span>{{ exportFormat === 'html' ? (zh ? '正在导出 HTML…' : 'Exporting HTML…') : (zh ? '导出为 HTML' : 'Export as HTML') }}</span>
-      </div>
-      <div v-if="menuHint" class="aikm-viz-menu-hint">{{ menuHint }}</div>
-    </div>
-  </Teleport>
 </template>
 
 <style scoped>
@@ -728,7 +620,7 @@ onBeforeUnmount(() => {
   margin: 10px 0;
   box-sizing: border-box;
 }
-.aikm-viz-frame-wrap { position: relative; overflow: hidden; transition: height .12s ease-out; }
+.aikm-viz-frame-wrap { position: relative; overflow: hidden; }
 .aikm-viz-frame {
   display: block;
   width: 100%;
@@ -816,54 +708,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .aikm-viz-retry:hover { color: var(--fontActiveColor); border-color: var(--fontActiveColor); }
-.aikm-viz-menu-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 99999;
-  background: transparent;
-}
-.aikm-viz-menu {
-  position: fixed;
-  z-index: 100000;
-  display: flex;
-  flex-direction: column;
-  min-width: 176px;
-  padding: 4px;
-  box-sizing: border-box;
-  background: var(--menuColor);
-  color: var(--fontColor);
-  border: 1px solid var(--borderColor);
-  border-radius: 6px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
-  font-size: 12px;
-  user-select: none;
-}
-.aikm-viz-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 4px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.aikm-viz-menu-item:hover { background: var(--backgroundColor); }
-.aikm-viz-menu-item > i { width: 16px; text-align: center; opacity: 0.85; }
-.aikm-viz-menu-item.disabled { opacity: 0.45; cursor: default; }
-.aikm-viz-menu-item.disabled:hover { background: transparent; }
-.aikm-viz-menu-hint {
-  max-width: 230px;
-  margin-top: 4px;
-  padding: 6px 10px 4px;
-  border-top: 1px solid var(--borderColor);
-  font-size: 10px;
-  line-height: 1.5;
-  white-space: normal;
-  opacity: 0.62;
-}
 @media (prefers-reduced-motion: reduce) {
   .aikm-viz-progress > span { animation: none; width: 100%; }
-  .aikm-viz-frame-wrap { transition: none; }
 }
 </style>

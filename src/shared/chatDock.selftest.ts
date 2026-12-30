@@ -38,6 +38,7 @@ import {
   setDockOpen,
   setDockTabView,
   setDockWidth,
+  shouldDockOverlay,
   type ChatDockState,
 } from './chatDock'
 
@@ -74,10 +75,22 @@ export function runChatDockSelfTest(): ChatDockCase[] {
   add('房间夹取：大窗口按 72% 比例放行', clampDockWidthInRoom(99999, 2340) === Math.floor(2340 * DOCK_MAX_ROOM_RATIO), String(clampDockWidthInRoom(99999, 2340)))
   add('房间夹取：超宽窗口仍受硬上限约束', clampDockWidthInRoom(99999, 6000) === DOCK_MAX_WIDTH_ABS, String(clampDockWidthInRoom(99999, 6000)))
   add('房间夹取：按房间里给聊天区留 ' + DOCK_MIN_CHAT_WIDTH + 'px', clampDockWidthInRoom(900, 1000) === 1000 - DOCK_MIN_CHAT_WIDTH, String(clampDockWidthInRoom(900, 1000)))
-  add('房间夹取：默认宽度在普通窗口里不超上限', clampDockWidthInRoom(DOCK_DEFAULT_WIDTH, 679) === 679 - DOCK_MIN_CHAT_WIDTH, String(clampDockWidthInRoom(DOCK_DEFAULT_WIDTH, 679)))
+  add('房间夹取：首次展开默认宽度就是最小宽度，不再额外变宽',
+    clampDockWidthInRoom(DOCK_DEFAULT_WIDTH, 679) === DOCK_MIN_WIDTH)
   add('房间夹取：房间极小仍保底右侧栏最小宽度', clampDockWidthInRoom(900, 400) === DOCK_MIN_WIDTH, String(clampDockWidthInRoom(900, 400)))
   add('房间夹取：roomWidth 非法时只做固定夹取', clampDockWidthInRoom(500, 0) === 500)
   add('房间夹取：目标值非法时落回默认值', clampDockWidthInRoom('x', 800) === DOCK_DEFAULT_WIDTH)
+  add('首次展开默认用最小宽度，但已有聊天保存过的宽度继续保留',
+    defaultDockState().width === DOCK_MIN_WIDTH
+      && normalizeDockState({ width: 420, tabs: [] }).width === 420)
+  add('覆盖层：左侧聊天列表 + 最小对话区 + 最小右侧栏刚好放下时保持并排',
+    shouldDockOverlay(DOCK_MIN_CHAT_WIDTH + DOCK_MIN_WIDTH + 220, true) === false)
+  add('覆盖层：其余空间再少 1px 就改为覆盖层，避免右侧栏被裁切',
+    shouldDockOverlay(DOCK_MIN_CHAT_WIDTH + DOCK_MIN_WIDTH + 219, true) === true)
+  add('覆盖层：聊天列表收起时按更小的组合宽度判断',
+    shouldDockOverlay(DOCK_MIN_CHAT_WIDTH + DOCK_MIN_WIDTH, false) === false
+      && shouldDockOverlay(DOCK_MIN_CHAT_WIDTH + DOCK_MIN_WIDTH - 1, false) === true)
+  add('覆盖层：宽度尚未测量时保持列布局', shouldDockOverlay(0, true) === false)
 
   // 2. 定时任务标签：单例，存档类型合法
   {
@@ -293,7 +306,7 @@ export function runChatDockSelfTest(): ChatDockCase[] {
     add('分支标签：空白页选分支 → 复用已有，空白页消失', merged.tabs.length === b2.tabs.length && activeDockTab(merged)?.kind === 'branch')
 
     const branchKinds = DOCK_TAB_KINDS.join(',')
-    add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回、子智能体、电脑操作与定时任务', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents,cua,schedules', branchKinds)
+  add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回、子智能体、电脑操作、定时任务与临时工具', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents,cua,schedules,tools', branchKinds)
   add('子智能体：是单例标签，重复添加只切到已有标签', (() => {
     const first = addDockTab(defaultDockState(), 'subagents', 9301)
     const second = addDockTab(first, 'subagents', 9302)

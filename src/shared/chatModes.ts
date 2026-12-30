@@ -17,7 +17,7 @@ export const CHAT_MODE_DEFS: ChatModeDef[] = [
   { value: 'normal', labelZh: '普通', labelEn: 'Normal', icon: 'fa-comment-o' },
   { value: 'retrieval', labelZh: '知识库', labelEn: 'Knowledge Base', icon: 'fa-book' },
   { value: 'workflow', labelZh: '工作流', labelEn: 'Workflow', icon: 'fa-stumbleupon' },
-  // 内部 agent2 = 通用智能体；下拉统一显示「智能体」
+  // 唯一「智能体」入口：选中后写入 mode='agent'；是否绑定预设由 config.presetId 决定
   { value: 'agent', labelZh: '智能体', labelEn: 'Agent', icon: 'fa-user-circle' },
   { value: 'swarm', labelZh: '集群', labelEn: 'Swarm', icon: 'fa-users' },
 ]
@@ -25,7 +25,18 @@ export const CHAT_MODE_DEFS: ChatModeDef[] = [
 /** 默认只开前四个；集群默认关闭 */
 export const DEFAULT_ENABLED_CHAT_MODES: ChatModeId[] = ['normal', 'retrieval', 'workflow', 'agent']
 
-export const DEFAULT_CHAT_MODE = 'agent2'
+export const DEFAULT_CHAT_MODE = 'agent'
+
+/**
+ * 旧版模式值归一化：
+ * - agent2 = 旧「通用智能体」（未绑定预设），并入 agent；
+ * - skill = 已下线的独立技能模式，并入 agent。
+ * 旧聊天、旧配置和旧定时任务模板在读入时都走这里。
+ */
+export function normalizeChatMode(value: unknown): string {
+  const mode = String(value ?? '').trim()
+  return mode === 'agent2' || mode === 'skill' ? 'agent' : mode
+}
 
 export interface ChatModeSettings {
   enabled: ChatModeId[]
@@ -37,17 +48,14 @@ export function readChatModeSettings(config: any): ChatModeSettings {
   const raw = config?.chatModes && typeof config.chatModes === 'object' ? config.chatModes : {}
   const valid = new Set(CHAT_MODE_DEFS.map((d) => d.value))
   const list: ChatModeId[] = Array.isArray(raw.enabled)
-    ? raw.enabled.map((v: any) => String(v)).filter((v: string): v is ChatModeId => valid.has(v as ChatModeId))
+    ? raw.enabled
+      .map((v: any) => normalizeChatMode(v))
+      .filter((v: string): v is ChatModeId => valid.has(v as ChatModeId))
     : []
   const enabled = list.length ? Array.from(new Set(list)) : [...DEFAULT_ENABLED_CHAT_MODES]
-  const wanted = String(raw.default || DEFAULT_CHAT_MODE)
-  const defaultMode = enabled.includes((wanted === 'agent2' ? 'agent' : wanted) as ChatModeId)
+  const wanted = normalizeChatMode(raw.default || DEFAULT_CHAT_MODE)
+  const defaultMode = enabled.includes(wanted as ChatModeId)
     ? wanted
-    : (enabled.includes('agent') ? 'agent2' : enabled[0])
+    : (enabled.includes('agent') ? 'agent' : enabled[0])
   return { enabled, default: defaultMode }
-}
-
-/** UI 值（agent / swarm …）→ 聊天存档里的 mode（agent2 / …） */
-export function chatModeToStored(value: string): string {
-  return value === 'agent' ? 'agent2' : value
 }

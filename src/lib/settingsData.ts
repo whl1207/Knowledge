@@ -12,6 +12,7 @@ import { aikmIpc, aikmIpcOrNull } from '@/lib/aikmIpc'
 import { loadChatArchive, scheduleChatArchiveSave, flushChatArchive } from '@/lib/chatArchive'
 import { isBuiltinAgentPreset } from '@/shared/builtinAgentPresets'
 import { parseBackupText } from '@/shared/fullBackup'
+import { normalizeChatMode } from '@/shared/chatModes'
 
 /** 浏览器 localStorage 配额按 UTF-16 码元计（key + value 每字符 2 字节），Electron 上限约 100MB */
 export const LOCAL_STORAGE_LIMIT = 100 * 1024 * 1024 // 100MB
@@ -159,7 +160,9 @@ export const parseChatsFile = (text: string, zh = true): any[] => {
   const data = JSON.parse(text)
   const list = Array.isArray(data) ? data : (data && Array.isArray(data.chats) ? data.chats : null)
   if (!list) throw new Error(zh ? '不是有效的聊天导出文件' : 'not a valid chats export file')
-  return list.filter((c: any) => c && typeof c === 'object' && (Array.isArray(c.messages) || c.config))
+  return list
+    .filter((c: any) => c && typeof c === 'object' && (Array.isArray(c.messages) || c.config))
+    .map((c: any) => c.mode === undefined ? c : { ...c, mode: normalizeChatMode(c.mode) })
 }
 
 /** 导出全部聊天记录（含分支 / 知识库来源 / 工具调用时间线等完整字段）为 JSON 备份文件 */

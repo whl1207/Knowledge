@@ -54,6 +54,8 @@ import { isBotChallengePage, extractDoiFromUrl, fetchDoiViaCrossref } from '@/sh
 import { htmlToMarkdown } from '@/shared/htmlToMarkdown'
 import { computeEditDiff, makeEditDiffPreview, countTextLines, EDIT_DIFF_MAX_CHARS, type EditDiffFilePreview } from '@/shared/editDiff'
 import { toolResultBudgetForWindow } from '@/shared/toolResultBudget'
+import { applyToolPolicies } from '@/shared/toolPolicy'
+import { normalizeChatMode } from '@/shared/chatModes'
 import { maxMcpGuardTimeoutMs, mcpToolAwareTimeoutMs } from '@/shared/mcpTimeout'
 import { isLanProtectedKbPath, normalizeLanKbPath } from '@/shared/lanSharing'
 import {
@@ -4095,7 +4097,9 @@ function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
   }
   // 可视化只在主对话里渲染（子代理的 chatId 不会绑定到聊天的 session.jsonl）。
   // 不向子代理暴露，避免它调用后没有聊天卡片可显示。
-  return tools.filter((name) => name !== 'visualize')
+  // 最后再应用父会话当前 step 的临时掩码：强制加入的通信工具 / 显式 tools 参数也不能绕过。
+  const parentMasks = Array.isArray((ctx as any).toolPolicyMasks) ? (ctx as any).toolPolicyMasks : []
+  return applyToolPolicies(tools.filter((name) => name !== 'visualize'), parentMasks)
 }
 
 /** 子代理默认系统提示（无 systemPrompt / member 时用） */
@@ -4553,6 +4557,7 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
   }
 
   const childTools = resolveChildTools(input, ctx)
+  const parentToolMasks = Array.isArray((ctx as any).toolPolicyMasks) ? (ctx as any).toolPolicyMasks : []
   const labelBase = String(input?.description ?? '').trim() || prompt.replace(/\s+/g, ' ').slice(0, 24)
   const label = memberName ? `subagent:${memberName}` : `subagent:${labelBase}`
 
@@ -4576,7 +4581,11 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
     // 以父级模型配置为底，再叠加群成员 / 调用方显式覆盖；凭据只留在主进程内存，不写入子代理目录。
     config: mergeFilled(parentConfig, parentModel ? { model: parentModel } : {}, member?.config, input?.config, input?.model ? { model: String(input.model) } : {}),
     llmConfig: mergeFilled(parentLlmConfig, member?.llmConfig, input?.llmConfig),
-    tools: Array.isArray(input?.tools) ? childTools : (member?.tools ?? childTools),
+    // 成员预设自带的工具白名单也要受父会话当前临时掩码约束（只缩小，不能借成员绕过）。
+    tools: applyToolPolicies(
+      Array.isArray(input?.tools) ? childTools : (Array.isArray(member?.tools) ? member.tools : childTools),
+      parentToolMasks,
+    ),
     cwd: member?.cwd || ctx.cwd,
     label,
     maxSteps: Math.min(50, Math.max(1, Number(input?.maxSteps ?? member?.maxSteps) || 10)),
@@ -5138,8 +5147,9 @@ async function resolveChatIdForContext(ctx: ToolExecutionContext): Promise<strin
 function defaultScheduleTemplate(chat: any): any {
   if (!chat || typeof chat !== 'object') return undefined
   const mode = String(chat.mode || '')
+  const normalizedMode = normalizeChatMode(mode)
   const agentMode = mode === 'normal' ? 'normal'
-    : (mode === 'agent' || mode === 'agent2' || mode === 'skill') ? mode : undefined
+    : normalizedMode === 'agent' ? 'agent' : undefined
   const cfg = chat.config && typeof chat.config === 'object' ? chat.config : {}
   const keep = ['llmType', 'customSourceIndex', 'model', 'temperature', 'reasoningEffort', 'presetId', 'kbPath', 'kbTopK', 'retrievalStrategy', 'permissionPreset', 'sandboxMode', 'approvalPolicy']
   const config: Record<string, any> = {}
@@ -5379,7 +5389,7 @@ async function visualizeHtml(input: any, ctx: ToolExecutionContext): Promise<Too
       visualization,
       ...(done ? { marker: visualizationMarker(id) } : {}),
       ...(done
-        ? { hint: '已写入会话日志。请把 marker 单独放一行在最终回复的期望位置（不要放进代码块）；不写 marker 时图表默认显示在这轮回答开头。不要再用 write_file / present。' }
+        ? { hint: '已写入会话日志并会在聊天中完整展示。请把 marker 单独放一行在最终回复的期望位置（不要放进代码块）；可视化已经是给用户看的完整内容，不要再用文字复述或总结其中已展示的内容，最终回复只保留 marker 即可，确有图中没有的新信息时才简短补充。不要再用 write_file / present。' }
         : { hint: '已保存当前分块。请用同一 id 且 append=true 继续追加，最后一块传 done=true；完成后用返回的 marker 在最终回复中定位图表；不要改用 write_file。' }),
     },
   }
@@ -5434,7 +5444,7 @@ export function registerCoreTools(): void {
                     config: { type: 'object' },
                     agentPresetId: { type: 'string' },
                     agentPresetName: { type: 'string' },
-                    agentMode: { type: 'string', enum: ['agent', 'agent2', 'skill', 'normal'] },
+          agentMode: { type: 'string', enum: ['agent', 'normal'] },
                     sandboxMode: { type: 'string', enum: ['safe', 'workspace', 'trusted'] },
                   },
                 },
@@ -5629,7 +5639,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('visualize', '把自包含 HTML 图表 / 仪表盘 / 交互式页面直接写入当前会话日志，并在聊天中内联渲染（不写工作区文件，不需要 present，不要输出文件路径）。需要图表、仪表盘或交互式解释时使用；普通表格和简单文字仍用 Markdown。小页面一次提交；超过约 6000 字符时按分块调用：首次传 title + mode + html 且 done=false，后续传返回的 id + append=true + 下一段 html，最后 done=true。完成后工具结果会返回 marker（[[visualize:<id>]]）：请在最终回复中把它单独放一行，放在期望显示图表的位置（不要放入代码块）；不写则默认显示在这轮回答开头。HTML 必须完全自包含：CSS / JS / 数据 / 字体 / 图片全部内联，禁止任何外链、CDN、fetch / XHR / WebSocket；图表优先用内联 SVG / Canvas 绘制，不要依赖 Chart.js 等外部库。避免 100vh / position:fixed；可用 --aikm-bg / --aikm-surface / --aikm-fg / --aikm-muted / --aikm-border / --aikm-accent / --aikm-radius 适配主题；单页上限 1 MiB。', visualizeHtml, {
+    defineTool('visualize', '把自包含 HTML 图表 / 仪表盘 / 交互式页面直接写入当前会话日志，并在聊天中内联渲染（不写工作区文件，不需要 present，不要输出文件路径）。需要图表、仪表盘或交互式解释时使用；普通表格和简单文字仍用 Markdown。小页面一次提交；超过约 6000 字符时按分块调用：首次传 title + mode + html 且 done=false，后续传返回的 id + append=true + 下一段 html，最后 done=true。完成后工具结果会返回 marker（[[visualize:<id>]]）：请在最终回复中把它单独放一行，放在期望显示图表的位置（不要放入代码块）；不写则默认显示在这轮回答开头。可视化本身已经是给用户看的完整内容：完成后不要再用文字逐条复述或总结其中已展示的内容；最终回复只需保留 marker，确有图中未包含的新信息时才用简短文字补充。HTML 必须完全自包含：CSS / JS / 数据 / 字体 / 图片全部内联，禁止任何外链、CDN、fetch / XHR / WebSocket；图表优先用内联 SVG / Canvas 绘制，不要依赖 Chart.js 等外部库。避免 100vh / position:fixed；可用 --aikm-bg / --aikm-surface / --aikm-fg / --aikm-muted / --aikm-border / --aikm-accent / --aikm-radius 适配主题；单页上限 1 MiB。', visualizeHtml, {
       inputSchema: {
         type: 'object',
         properties: {

@@ -23,6 +23,7 @@
 import type {
   AgentEvent, AgentEventMap, AgentEventType, AgentOptions, AgentStateView,
   AgentStatus, AgentSummary, TodoItem, AskUserAnswer, AskUserQuestion, RunReport,
+  AgentToolStatus, AgentToolStatusRequest,
 } from '@/types/agent'
 import type { AgentId } from '@/types/ids'
 import { normalizeLlmType } from '@/shared/llmSources'
@@ -31,6 +32,7 @@ import { classifyLlmFailure, effectiveRetryDelayMs } from '@/shared/llmRetry'
 import { boundToolResult } from '@/shared/toolResultBudget'
 import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
 import { PLAN_REVIEW_ID_PREFIX, isPlanReviewId, parsePlanReviewReply, type PlanReviewOutcome } from '@/shared/agentPlanReview'
+import { applyToolPolicy, normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
 import {
   RENDERER_TOOL_NAMES, executeRendererTool, hostOnlyToolError, isRendererTool,
   rendererToolSchemas, type RendererToolContext,
@@ -167,12 +169,17 @@ class RendererAgent {
   private streamedArgs = new Map<string, string>()
   /** 会话历史（模型可见；与主进程「模型可见即已记录」同一口径） */
   private history: any[] = []
+  /** 当前 step 冻结的可见工具名（每 step 前重新解析；执行与请求同源） */
+  private frozenToolNames: string[] | null = null
+  /** 聊天级临时工具掩码（不进入会话签名；下一 step 生效） */
+  private toolPolicy: ToolPolicy | undefined
 
   constructor(id: string, options: AgentOptions, emit: (ev: AgentEvent) => void, deps: RendererAgentDeps = {}) {
     this.id = id
     this.options = options
     this.emit = emit
     this.deps = deps
+    this.toolPolicy = normalizeToolPolicy(options.toolPolicy)
     if (options.systemPrompt) this.history.push({ role: 'system', content: options.systemPrompt })
     for (const seed of options.seedHistory || []) {
       this.history.push({ role: seed.role, content: seed.content })
@@ -208,6 +215,29 @@ class RendererAgent {
       pendingQuestion: q ? { askId: q.askId, question: askQuestionsDigest(q.questions), questions: q.questions } : null,
       pendingPlanReview: r ? { reviewId: r.reviewId, plan: r.plan } : null,
       runReport: this.runReport,
+    }
+  }
+
+  /** 更新聊天级临时掩码；不进入会话签名，下一模型 step 生效。 */
+  setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
+    this.toolPolicy = normalizeToolPolicy(policy)
+    this.options.toolPolicy = this.toolPolicy ?? null
+    return this.toolPolicy
+  }
+
+  inspectToolStatus(): AgentToolStatus {
+    const base = this.baseToolNames()
+    const byName = new Map(rendererToolSchemas(base).map((schema: any) => [String(schema?.function?.name || ''), schema]))
+    return {
+      presentation: 'native',
+      tools: base.map((name) => {
+        const schema = byName.get(name)
+        return {
+          name,
+          description: String(schema?.function?.description || ''),
+          available: true,
+        }
+      }),
     }
   }
 
@@ -362,6 +392,8 @@ class RendererAgent {
         stepsInTurn++
         const injected = this.drainInjected()
         const step = ++this.stepInTurn
+        // 对齐主进程：每个模型 step 发送前冻结可见工具，当前 step 的请求与执行同源。
+        this.frozenToolNames = this.resolveVisibleToolNames()
         this.fire('agent/step-start', { turn, step })
 
         // 本 step 输入：任务 / 转向（user）；注入内容（system，仅本步可见）
@@ -474,6 +506,7 @@ class RendererAgent {
       const wasAborted = aborted || (this.turnController?.signal.aborted ?? false)
       this.fire('agent/turn-end', { turn, reason: wasAborted ? 'cancelled' : 'completed' })
       this.turnController = null
+      this.frozenToolNames = null
     }
   }
 
@@ -595,13 +628,23 @@ class RendererAgent {
    * 暴露给模型的工具：白名单 ∩ 渲染层能执行的工具。
    * 白名单为 null（= 全部）时用渲染层默认清单，保证手机端不会暴露必然失败的工具。
    */
-  private visibleToolNames(): string[] {
+  /** 未应用临时掩码的基础工具集（渲染层可执行 ∩ 白名单；PTC 在此层退化为原生）。 */
+  private baseToolNames(): string[] {
     const allowed = this.options.tools
     const fallback = Array.from(RENDERER_TOOL_NAMES) as string[]
     // PTC 代码模式：模型以为只有 run_code，本层没有执行器 → 退回原生工具集（否则模型必然失败）
     if (this.options.toolsPresentation === 'code') return fallback.filter((n) => n !== 'run_code')
     if (!Array.isArray(allowed)) return fallback
     return allowed.filter((n) => isRendererTool(n))
+  }
+
+  private resolveVisibleToolNames(): string[] {
+    return applyToolPolicy(this.baseToolNames(), this.toolPolicy)
+  }
+
+  /** 给模型请求 / XML 修复用的工具名：本 step 冻结后优先用冻结快照。 */
+  private visibleToolNames(): string[] {
+    return this.frozenToolNames ?? this.resolveVisibleToolNames()
   }
 
   // ---------------- 工具执行 ----------------
@@ -687,6 +730,11 @@ class RendererAgent {
 
     this.fire('tool/call', { callId, name, args: parsed })
 
+    const frozen = this.frozenToolNames
+    if (frozen && !frozen.includes(name)) {
+      this.pushToolResult(callId, name, false, undefined, `工具 ${name} 不在本 step 冻结的工具集中（下个 step 生效）`)
+      return
+    }
     const whitelist = this.options.tools
     if (Array.isArray(whitelist) && !whitelist.includes(name as any)) {
       this.pushToolResult(callId, name, false, undefined, `工具 ${name} 未启用（不在当前工具白名单中）`)
@@ -795,6 +843,30 @@ class RendererAgentTransport {
     const agent = this.sessions.get(id)
     if (!agent) throw new Error(`会话不存在：${id}`)
     return agent.toStateView()
+  }
+
+  async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
+    const agent = this.sessions.get(id)
+    if (!agent) return { applied: false, policy: normalizeToolPolicy(policy) ?? null }
+    const stored = agent.setToolPolicy(policy)
+    return { applied: true, policy: stored ?? null }
+  }
+
+  async toolStatus(request: AgentToolStatusRequest): Promise<AgentToolStatus> {
+    const live = request.agentId ? this.sessions.get(request.agentId) : undefined
+    if (live) return live.inspectToolStatus()
+    const src = request.options || {}
+    const probeOptions = {
+      provider: 'renderer-probe',
+      config: {},
+      llmConfig: {},
+      ...(src.scope !== undefined ? { scope: src.scope } : {}),
+      ...(src.tools !== undefined ? { tools: src.tools } : {}),
+      ...(src.toolsPresentation !== undefined ? { toolsPresentation: src.toolsPresentation } : {}),
+      ...(src.label !== undefined ? { label: src.label } : {}),
+      ...(src.chatId !== undefined ? { chatId: src.chatId } : {}),
+    } as AgentOptions
+    return new RendererAgent('renderer-probe', probeOptions, () => {}, this.deps).inspectToolStatus()
   }
 
   onEvent(cb: (ev: AgentEvent) => void): () => void {

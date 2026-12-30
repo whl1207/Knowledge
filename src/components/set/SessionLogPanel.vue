@@ -129,6 +129,7 @@
                       </span>
                       <span class="slp-tools-change-meta">
                         {{ isZh ? '第' : 'turn' }} {{ toolChangeSummary(ev)!.turn }} {{ isZh ? '轮' : '' }}
+                        <template v-if="toolChangeSummary(ev)!.step"> · {{ isZh ? '第' : 'step' }} {{ toolChangeSummary(ev)!.step }} {{ isZh ? '步' : '' }}</template>
                         · {{ toolChangeSummary(ev)!.tools.length }} {{ isZh ? '个工具' : 'tools' }}
                         <template v-if="toolChangeSummary(ev)!.presentation === 'code'"> · PTC</template>
                       </span>
@@ -410,6 +411,7 @@ function toolChangeSummary(ev: SessionEvent): {
   added: string[]
   removed: string[]
   turn: number
+  step?: number
   presentation?: string
 } | null {
   if (ev.type !== 'tools/change') return null
@@ -418,6 +420,7 @@ function toolChangeSummary(ev: SessionEvent): {
     added: Array.isArray(ev.added) ? ev.added : [],
     removed: Array.isArray(ev.removed) ? ev.removed : [],
     turn: Number(ev.turn) || 0,
+    ...(Number(ev.step) > 0 ? { step: Number(ev.step) } : {}),
     ...(ev.presentation ? { presentation: String(ev.presentation) } : {}),
   }
 }

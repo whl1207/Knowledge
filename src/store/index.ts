@@ -1111,8 +1111,8 @@ compactRoute: null as { provider: string; customSourceId?: number; model: string
             // 对话模式管理（设置 → 通用 → 基础）：默认启用前四个，集群默认关闭
             chatModes: {
                 enabled: ['normal', 'retrieval', 'workflow', 'agent'] as string[],
-                // 新对话默认模式（agent2 = 通用智能体；UI 下拉显示为「智能体」）
-                default: 'agent2' as string,
+    // 新对话默认模式：唯一「智能体」入口，是否绑定预设由聊天的 config.presetId 决定
+    default: 'agent' as string,
             },
         },
 

@@ -12,10 +12,13 @@ import type { ChatDockState } from '@/shared/chatDock'
 import type { AgentGoal } from '@/types/agent'
 import type { ApprovalPolicy, PermissionPresetId, SandboxMode } from '@/shared/permissionPolicy'
 import type { VisualizationMeta } from '@/shared/visualization'
+import type { ToolPolicy } from '@/shared/toolPolicy'
 
 /** 聊天模式（每条聊天独立）
+ *  agent 是唯一智能体模式：是否绑定预设由 config.presetId 决定；
+ *  旧 agent2 / skill 在载入时迁移为 agent。
  *  code = 旧「主页 PTC 模式」（已下线，存档载入时迁移为 agent + 内置「PTC 智能体」预设，见 home.vue loadChatsFromStorage） */
-export type ChatMode = 'normal' | 'retrieval' | 'workflow' | 'skill' | 'agent' | 'agent2' | 'swarm' | 'code'
+export type ChatMode = 'normal' | 'retrieval' | 'workflow' | 'agent' | 'swarm' | 'code'
 
 /** 知识库相关片段（检索结果展示） */
 export interface RelevantBlock {
@@ -400,7 +403,7 @@ export interface Chat {
   parentId?: string // 父聊天 ID，根聊天为 undefined
   branchMsgIndex?: number // 从父聊天的第几条消息分支（消息索引）
   branchLabel?: string // 分支节点显示标签（从分支消息提取）
-  /** 智能体（agent2）模式的执行展示：当前任务的待办清单（update_todo 维护） */
+  /** 智能体（agent）模式的执行展示：当前任务的待办清单（update_todo 维护） */
   agentTodos?: TodoItem[]
   /**
    * 智能体模式的执行计划（update_plan / exit_plan_mode 维护）。
@@ -410,6 +413,11 @@ export interface Chat {
   agentPlan?: string | null
   /** 计划模式：只读调查，批准后才解除写文件 / 执行命令限制 */
   agentPlanMode?: boolean
+  /**
+   * 本聊天的临时工具掩码：只在本聊天当前基础工具集内取子集，随聊天存档保存，
+   * 可一键恢复默认；不修改全局工具 / 预设，也不参与 agent 会话签名。
+   */
+  toolPolicy?: ToolPolicy
   /** 会话级目标（create_goal / update_goal 维护；GoalBar 与自动轮次） */
   agentGoal?: AgentGoal | null
   /**

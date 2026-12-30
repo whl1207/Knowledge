@@ -51,6 +51,8 @@ import type {
   AgentStepUsage,
   AgentSummary,
   AgentStateView,
+  AgentToolStatus,
+  AgentToolStatusRequest,
   AgentGoal,
   AgentGoalStatus,
   TodoItem,
@@ -61,7 +63,9 @@ import type {
 import type { DerivedMessage, DerivedEntry } from '@/types/session-log'
 import type { ToolResult, ToolDefinition, ToolExecutionContext, ToolImage } from '@/types/tool'
 import { brand, type ToolName, type AgentId } from '@/types/ids'
-import { runCodeFunctionSchema } from './code-sdk'
+import { rebuildPtcSystemPrompt, runCodeFunctionSchema } from './code-sdk'
+import { applyToolPolicies, normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
+import { AgentToolProviderRegistry, type ToolConditionBlock, type ToolConditionContext } from '@/shared/toolConditions'
 import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
 import { PLAN_REVIEW_ID_PREFIX, parsePlanReviewReply, isPlanReviewId, type PlanReviewOutcome } from '@/shared/agentPlanReview'
 import { normalizeAgentRunResult, type AgentRunResult } from '@/lib/plugin/agentContract'
@@ -549,6 +553,91 @@ const PLAN_MODE_BLOCKED_TOOLS = new Set([
   'schedule_create', 'schedule_edit', 'mcp_call',
 ])
 
+/**
+ * 条件工具提供方（对齐 DSH 的按 Agent 状态提供工具）。
+ *
+ * - 工具定义始终留在统一注册表里（设置页 / 其他会话仍能看到）；
+ * - 每次解析工具集时按 Agent 当前状态投影，下一模型 step 生效；
+ * - 只缩小可见集合，执行入口仍保留引擎级守卫（即使模型凭空点名也会被拒绝）。
+ */
+const agentToolConditions = new AgentToolProviderRegistry()
+agentToolConditions.register({
+  id: 'team-scope',
+  tools: Array.from(TEAM_TOOL_NAMES),
+  reason: 'team-only',
+  resolve: (ctx) => ctx.team,
+})
+agentToolConditions.register({
+  id: 'plan-mode',
+  tools: [...Array.from(PLAN_MODE_BLOCKED_TOOLS), 'enter_plan_mode'],
+  reason: 'plan-mode',
+  resolve: (ctx) => !ctx.planMode,
+})
+agentToolConditions.register({
+  id: 'chat-visualization',
+  tools: ['visualize'],
+  reason: 'no-host-log',
+  // visualize 把 HTML 写进 Home 聊天的会话日志；没有 chatId 的会话即使工具在注册表里也不暴露。
+  resolve: (ctx) => ctx.chatLogAvailable,
+})
+
+/** 从 AgentOptions 中提取条件上下文；Team 归属沿用会话创建时的 label / 成员快照。 */
+function toolConditionContext(
+  options: Pick<AgentOptions, 'label' | 'chatId' | 'toolsPresentation'> & { swarmMembers?: unknown },
+  planMode: boolean,
+  agentId?: string,
+): ToolConditionContext {
+  const label = String(options.label || '')
+  return {
+    ...(agentId ? { agentId } : {}),
+    planMode,
+    team: label.startsWith('swarm:') || Boolean(options.swarmMembers),
+    chatLogAvailable: Boolean(options.chatId),
+    presentation: options.toolsPresentation === 'code' ? 'code' : 'native',
+  }
+}
+
+/** 基础工具定义（未应用条件与临时掩码）：白名单解析 + 跨层插件工具解析 + native 结构性隐藏 run_code。 */
+function baseToolDefsFor(options: Pick<AgentOptions, 'scope' | 'tools' | 'toolsPresentation'>): ToolDefinition[] {
+  const whitelist = options.tools
+  let selected: ToolDefinition[]
+  if (!Array.isArray(whitelist)) {
+    selected = toolRegistry.list(options.scope)
+  } else {
+    const byName = new Map<string, ToolDefinition>()
+    for (const name of whitelist) {
+      const n = String(name)
+      const found = toolRegistry.get(n, options.scope) || toolRegistry.getAnywhere(n)
+      if (found) byName.set(n, found)
+    }
+    selected = Array.from(byName.values())
+  }
+  // run_code 是 PTC（Code Mode）专属呈现通道：native 下结构性隐藏；PTC 下按基础白名单与条件决定。
+  if (options.toolsPresentation !== 'code') {
+    selected = selected.filter((d) => d.name !== 'run_code')
+  }
+  return selected
+}
+
+function toolStatusFromDefs(
+  defs: readonly ToolDefinition[],
+  blocked: Map<string, ToolConditionBlock>,
+  presentation: 'native' | 'code',
+): AgentToolStatus {
+  return {
+    presentation,
+    tools: defs.map((d) => {
+      const block = blocked.get(String(d.name))
+      return {
+        name: String(d.name),
+        description: String(d.description || ''),
+        available: !block,
+        ...(block ? { blockedBy: block.providerId, blockedReason: block.reason } : {}),
+      }
+    }),
+  }
+}
+
 const backendInflight = new Map<string, number>()
 /**
  * 各编排运行（AgentBatch / AgentSwarm …）声明的期望并发：scopeId → 并发数。
@@ -775,17 +864,30 @@ class AgentImpl implements AgentControl {
    */
   private reasoningReplayEnabled = false
   /**
-   * 本 turn 冻结的工具定义（P2）：turn 开始时解析一次，运行中注册 / 设置变化
-   * 不会改变本 turn 模型可见 schema 与可执行集合；下个 turn 再重新解析。
+   * 本 step 冻结的工具定义：每个模型 step 发出请求前解析一次。响应期间注册表 / 设置 /
+   * 条件状态 / 临时掩码变化不会改变当前 step 的模型可见 schema 与可执行集合，下一步再重新解析。
+   * 对齐 DSH 的 ToolStep：本步只能调用本步声明过的工具。
    */
   private frozenToolDefs: ToolDefinition[] | null = null
-  /** 上一 turn 记录进会话日志的模型可见工具名，用于产出 tools/change 的 added / removed */
+  /** 上一次记录进会话日志的模型可见工具名，用于产出 tools/change 的 added / removed */
   private lastToolSnapshot: string[] | null = null
+  /**
+   * 上一步冻结的**有效工具定义名单**（含 PTC 下的能力目录）。它比 lastToolSnapshot 更宽：
+   * PTC 下隐藏一个 SDK 能力时模型可见工具仍只有 run_code，但系统提示里的 SDK 声明变了。
+   * 这里用于判断请求面是否变化，变化时让真实用量锚点失效，避免用旧 schema / 旧提示的 token 估算。
+   */
+  private lastRequestToolSurface: string | null = null
+  /** 聊天级临时工具掩码（不进入会话签名；与运行时掩码取交集） */
+  private toolPolicy: ToolPolicy | undefined
+  /** DSH `restrict()` 风格的运行时掩码，一次 turn 内可随时撤销；每层独立参与交集 */
+  private runtimeToolMasks = new Map<number, ToolPolicy>()
+  private runtimeToolMaskSeq = 0
 
   constructor(options: AgentOptions, init: { id?: string; resume?: boolean } = {}) {
     this.id = brand(init.id || `agent-${randomUUID()}`)
     bindAgentChatLog(this.id, options.chatId)
     this.options = { ...options, sessionId: this.id, resume: false }
+    this.toolPolicy = normalizeToolPolicy(options.toolPolicy)
     this.sessionSignature = agentSessionSignature(options)
     this.reasoningReplayEnabled = this.supportsReasoningReplay()
     // 估算校准系数的初始值：渲染层按「来源 + 模型」记住上次实测值（本地后端 tokenizer 偏差可达 ±30%）
@@ -875,6 +977,39 @@ class AgentImpl implements AgentControl {
   applyResumeOptions(options: AgentOptions): void {
     Object.assign(this.options, options, { sessionId: this.id, resume: false })
     this.tokenScale = clampTokenScale(options.tokenScale ?? this.tokenScale)
+    // 临时工具掩码不属于会话签名：恢复同一会话时也能原地更新，下一步生效。
+    if (Object.prototype.hasOwnProperty.call(options, 'toolPolicy')) {
+      this.toolPolicy = normalizeToolPolicy(options.toolPolicy)
+    }
+  }
+
+  /** 更新聊天级临时工具掩码（下一模型 step 生效；不修改基础白名单与权限）。 */
+  setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
+    this.toolPolicy = normalizeToolPolicy(policy)
+    this.options.toolPolicy = this.toolPolicy ?? null
+    return this.toolPolicy
+  }
+
+  /** DSH `restrict()` 风格：追加一层可撤销的运行时工具掩码；返回 disposer。 */
+  restrictTools(policy: ToolPolicy): () => void {
+    const normalized = normalizeToolPolicy(policy)
+    if (!normalized) return () => { /* 空掩码无需撤销 */ }
+    const id = ++this.runtimeToolMaskSeq
+    this.runtimeToolMasks.set(id, normalized)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      this.runtimeToolMasks.delete(id)
+    }
+  }
+
+  /** 当前生效的临时掩码层（聊天级 + 所有运行时 restrict），按插入顺序取交集。 */
+  private effectiveToolPolicyMasks(): ToolPolicy[] {
+    const masks: ToolPolicy[] = []
+    if (this.toolPolicy) masks.push({ ...this.toolPolicy })
+    for (const mask of this.runtimeToolMasks.values()) masks.push({ ...mask })
+    return masks
   }
 
   /**
@@ -1133,11 +1268,7 @@ class AgentImpl implements AgentControl {
     this.repeatCount = 0
     // 时间读数的基线：本轮开始前的「上一条模型可见消息」——不含本轮刚提交的这条用户消息
     this.turnStartedAt = Date.now()
-    // P2：先冻结本 turn 的工具定义，再写 turn/start；`tools/change` 记录的是
-    // 「本 turn 实际下发给模型」的集合，而不是实时注册表（后者可能在本 turn 中途变化）。
-    this.frozenToolDefs = this.visibleToolDefs()
     sessionLog.append(this.id, 'turn/start', { turn })
-    this.logToolSetChange(turn)
     this.emit('agent/turn-start', { turn })
     // 清单的回合边界收口（对齐 DSH todo 投影的 turn/start 语义）：上一轮已全部收口的
     // 清单不带进新任务——旧清单留在界面上会被误读成本轮计划；仍有未完成项时保留
@@ -1212,7 +1343,12 @@ class AgentImpl implements AgentControl {
         // 领取本 step 的注入上下文（inject 只排队不唤醒，在 step 边界消费）
         const injected = this.drainInjected()
         const step = ++this.stepInTurn
+        // 对齐 DSH 的 ToolStep 冻结：每个模型 step 请求前重新解析，下一 step 才生效。
+        // 放在 step/start 与 tools/change 之前，确保日志事件和实际下发的 schema 同源。
+        this.frozenToolDefs = this.visibleToolDefs()
+        this.invalidateAnchorOnSurfaceChange()
         sessionLog.append(this.id, 'step/start', { turn, step })
+        this.logToolSetChange(turn, step, step === 1 ? 'turn-start' : 'step-start')
         this.emit('agent/step-start', { turn, step })
         // 任务进度（无上限时用步数缓慢推进，不伪造固定百分比；有上限才按比例）
         const progress = maxSteps > 0
@@ -1661,6 +1797,8 @@ class AgentImpl implements AgentControl {
     injected: InboxItem[],
     ctx: { turn: number; step: number },
   ): Promise<any[]> {
+    // 冻结工具集已在本 step 开始前解析；PTC 的 SDK 声明跟随这份快照（见 requestSystemPrompt）。
+    const systemPromptForRequest = this.requestSystemPrompt()
     // "模型可见即已记录"：本 step 的输入（用户消息 / 注入上下文）先落盘，
     // 再从日志派生历史——工具续轮时原始输入不会丢失，且可完整重建
     if (injected.length > 0) {
@@ -1733,7 +1871,7 @@ class AgentImpl implements AgentControl {
         // 小窗口保护：系统提示 + 工具 schema 是**不可压缩的固定开销**。若它们本身已达到阈值，
         // 摘要历史永远压不回阈值下——再压只会每步多花一次 LLM 调用（8K/32K 窗口尤其明显）。
         const thresholdTokens = compactThresholdTokens({ limit: budget.limit, reserve: budget.reserve })
-        const fixedOverhead = estimateTokens(String(this.options.systemPrompt || ''))
+        const fixedOverhead = estimateTokens(systemPromptForRequest)
           + estimateToolSchemaTokens(this.visibleTools())
         const overheadTooLarge = fixedOverhead >= thresholdTokens
         if (overheadTooLarge && !this.compactOverheadWarned) {
@@ -1762,13 +1900,19 @@ class AgentImpl implements AgentControl {
     }
     // 记录「本次请求的纯估算值与条目数」：step 结束后用 provider 自报的真实计数校准系数 + 建立锚点
     this.lastRequestEntries = entries.length
+    // PTC 的本步 SDK 声明可能与日志里的初始 systemPrompt 不同（工具按 step 收窄）；
+    // 这里补上系统提示的增量，避免用偏大的估算值把校准系数压小。
+    const systemPromptDelta = this.options.toolsPresentation === 'code'
+      ? estimateTokens(systemPromptForRequest) - estimateTokens(String(this.options.systemPrompt || ''))
+      : 0
     this.lastRequestEstimate = estimateMessagesTokens(this.toBudgetEntries(entries))
+      + systemPromptDelta
       + estimateToolSchemaTokens(this.visibleTools())
-    return this.toRequestMessages(entries)
+    return this.toRequestMessages(entries, systemPromptForRequest)
   }
 
   /** 日志派生条目 → 请求消息（附图按「真实 user 消息序号」挂回；压缩摘要不计入序号） */
-  private toRequestMessages(entries: DerivedEntry[]): any[] {
+  private toRequestMessages(entries: DerivedEntry[], systemPromptOverride?: string): any[] {
     let userSeq = 0
     const replayReasoning = this.shouldReplayReasoning()
     const msgs = entries.map(({ msg }) => {
@@ -1794,6 +1938,13 @@ class AgentImpl implements AgentControl {
       }
       return out
     })
+    // PTC 动态工具集：日志里的 session/start 仍保留创建时的系统提示（审计事实），
+    // 但本步请求使用与冻结工具同源的最新 SDK 声明（缓存前缀在工具集不变时保持稳定）。
+    if (this.options.toolsPresentation === 'code' && typeof systemPromptOverride === 'string') {
+      const sysIdx = msgs.findIndex((m) => m?.role === 'system')
+      if (sysIdx >= 0) msgs[sysIdx] = { ...msgs[sysIdx], content: systemPromptOverride }
+      else msgs.unshift({ role: 'system', content: systemPromptOverride })
+    }
     if (!this.pruneActive) return msgs
     // 剪枝只改发出去的内容，会话日志与界面仍是原文
     const items = msgs.map((m) => ({ role: m.role, content: typeof m.content === 'string' ? m.content : '' }))
@@ -2154,54 +2305,35 @@ class AgentImpl implements AgentControl {
   }
 
   visibleToolDefs(): ToolDefinition[] {
-    const defs = toolRegistry.list(this.options.scope)
-    const whitelist = this.options.tools
-    /**
-     * ⚠️ 关键：白名单里的工具**未必在本会话 scope 的可见集里**。
-     *
-     * `list(scope)` 返回「全局层 + 该 scope 层」，而**插件工具注册在 `plugin:<插件 id>` 这一层**
-     * （见 electron/main/plugin-tools.ts）。`get(name, scope)` 同样只有两跳（该 scope 层 → 全局层），
-     * 也够不到插件层。结果是：用户在预设/工具管理里勾了插件工具，白名单里有名字，
-     * 但**一个都进不了发给模型的工具清单**，调用也只会得到「未知工具」——
-     * 表现就是"勾了却完全用不上"，而且从界面上完全看不出原因。
-     *
-     * 因此白名单存在时，按名字做一次**跨层解析**（`getAnywhere`：全局 → 各 scope 层）。
-     * 只做解析、不放宽判权：能不能执行仍由本会话白名单（下面的引擎守卫）与插件宿主决定。
-     * 解析不到的（拼错 / 插件已卸载）保持"不存在"，依旧 fail-loud。
-     */
-    let selected: ToolDefinition[]
-    // 只有**显式数组**才算白名单；null / undefined 都表示"不限制"（与 run_subagent 的
-    // `tools: null` 语义、以及这里历史上对 null 的处理保持一致）
-    if (!Array.isArray(whitelist)) {
-      selected = defs
-    } else {
-      const byName = new Map<string, ToolDefinition>()
-      for (const name of whitelist) {
-        const n = String(name)
-        const found = toolRegistry.get(n, this.options.scope) || toolRegistry.getAnywhere(n)
-        if (found) byName.set(n, found)
-      }
-      selected = Array.from(byName.values())
-    }
-    // 联网搜索：DeepSeek Responses API 已移除服务端 web_search（官方兼容表：内置工具一律忽略），
-    // 因此不再为 deepseek-responses 隐藏本地 web_search / web_fetch —— 所有后端的联网搜索
-    // 统一由本地工具层提供（能力插槽仍通过 tools 白名单生效）
-    // run_code 是 PTC（Code Mode）专属呈现工具：仅在 toolsPresentation==='code' 时可见，
-    // native 模式一律隐藏（fail-closed），避免 tools=null（全部工具）时泄漏到普通智能体
-    const team = this.isTeamSession()
-    const planMode = getAgentPlanMode(this.id)
-    return selected.filter((d) => {
-      if (d.name === 'run_code') return false
-      if (!team && TEAM_TOOL_NAMES.has(String(d.name))) return false
-      if (planMode && PLAN_MODE_BLOCKED_TOOLS.has(String(d.name))) return false
-      return true
-    })
+    // 1) 基础集：白名单（含跨层插件工具）∩ 结构守卫；这是临时掩码不可突破的上限。
+    // 2) 条件提供方：按本 Agent 当前状态（计划模式 / Team / 是否有聊天日志等）投影。
+    // 3) 临时掩码：聊天级策略 + 可撤销的运行时 restrict，多层取交集（只缩小）。
+    const base = baseToolDefsFor(this.options)
+    const conditionContext = toolConditionContext(this.options, getAgentPlanMode(this.id), this.id)
+    const resolution = agentToolConditions.resolve(base.map((d) => String(d.name)), conditionContext)
+    const available = new Set(resolution.available)
+    const afterConditions = base.filter((d) => available.has(String(d.name)))
+    const allowedByPolicy = new Set(applyToolPolicies(
+      afterConditions.map((d) => String(d.name)),
+      this.effectiveToolPolicyMasks(),
+    ))
+    return afterConditions.filter((d) => allowedByPolicy.has(String(d.name)))
   }
 
-  /** 本 turn 模型实际可见的工具名（PTC 坍缩后只有 run_code） */
+  /** 对外诊断：基础集 + 条件可用性（不受临时掩码影响），供右侧栏展示可调整范围。 */
+  inspectToolStatus(): AgentToolStatus {
+    const base = baseToolDefsFor(this.options)
+    const conditionContext = toolConditionContext(this.options, getAgentPlanMode(this.id), this.id)
+    const resolution = agentToolConditions.resolve(base.map((d) => String(d.name)), conditionContext)
+    return toolStatusFromDefs(base, resolution.blocked, conditionContext.presentation)
+  }
+
+  /** 本 step 模型实际可见的工具名（PTC 坍缩后只有 run_code；run_code 被临时关闭时为空） */
   private modelVisibleToolNames(): string[] {
-    if (this.options.toolsPresentation === 'code') return ['run_code']
     const defs = this.frozenToolDefs ?? this.visibleToolDefs()
+    if (this.options.toolsPresentation === 'code') {
+      return defs.some((d) => String(d.name) === 'run_code') ? ['run_code'] : []
+    }
     return defs.map((d) => d.name)
   }
 
@@ -2234,7 +2366,7 @@ class AgentImpl implements AgentControl {
    * 这不是模型消息，而是审计 / 回放事实：设置 → 智能体 → 日志里可直接看到
    * 「第 N 轮启用了哪些工具、相对上一轮加了/减了什么」，包括 PTC 坍缩为 run_code。
    */
-  private logToolSetChange(turn: number): void {
+  private logToolSetChange(turn: number, step: number, reason: 'turn-start' | 'step-start'): void {
     const tools = this.modelVisibleToolNames()
     const previous = this.lastToolSnapshot
     const added = previous ? tools.filter((n) => !previous.includes(n)) : tools.slice()
@@ -2247,9 +2379,32 @@ class AgentImpl implements AgentControl {
       added,
       removed,
       turn,
+      step,
       presentation: this.options.toolsPresentation === 'code' ? 'code' : 'native',
-      reason: previous === null ? 'initial' : 'turn-start',
+      reason: previous === null ? 'initial' : reason,
     })
+  }
+
+  /** 有效工具表面变化时丢弃旧的真实用量锚点（下一步重新累计到新请求的 usage）。 */
+  private invalidateAnchorOnSurfaceChange(): void {
+    const surface = (this.frozenToolDefs ?? []).map((d) => String(d.name)).join('\u0000')
+    if (this.lastRequestToolSurface !== null && this.lastRequestToolSurface !== surface) {
+      this.tokenAnchor = null
+    }
+    this.lastRequestToolSurface = surface
+  }
+
+  /**
+   * 本 step 实际发给模型的系统提示。PTC 的 SDK 声明必须与冻结工具集同源：
+   * 临时掩码 / 条件提供方在运行中改变工具后，下一 step 的 SDK 声明也要同步收窄，
+   * 不能继续把已隐藏工具声明成可用 API。
+   */
+  private requestSystemPrompt(): string {
+    const base = String(this.options.systemPrompt || '')
+    if (this.options.toolsPresentation !== 'code') return base
+    const defs = (this.frozenToolDefs ?? this.visibleToolDefs())
+      .filter((d) => String(d.name) !== 'run_code')
+    return rebuildPtcSystemPrompt(base, defs)
   }
 
   /** 无 LLM 兜底摘要：保留「谁说了什么 + 工具调用与关键参数」的可操作索引 */
@@ -2257,9 +2412,11 @@ class AgentImpl implements AgentControl {
     // PTC（Code Mode）：能力目录（options.tools）不变，但模型可见的工具
     // schema 坍缩为单个 run_code——模型写程序用 ctx SDK 组合多步操作
     if (this.options.toolsPresentation === 'code') {
-      return [runCodeFunctionSchema() as any]
+      const defs = this.frozenToolDefs ?? this.visibleToolDefs()
+      // 临时掩码关掉 run_code 时整个代码通道都不可见（不能只隐藏能力还保留入口）。
+      return defs.some((d) => String(d.name) === 'run_code') ? [runCodeFunctionSchema() as any] : []
     }
-    // P2：使用本 turn 冻结的定义，而不是每次重新读实时注册表。
+    // 使用本 step 冻结的定义，而不是每次重新读实时注册表。
     const defs = this.frozenToolDefs ?? this.visibleToolDefs()
     return defs.map((d) => ({
       type: 'function',
@@ -2876,15 +3033,14 @@ class AgentImpl implements AgentControl {
     this.noteToolRepeat(name, args)
 
     // 引擎级白名单守卫：即使模型试图调用未启用工具，也直接返回失败而不是执行。
-    // P2：本 turn 已冻结工具集时，以冻结集合为准（运行中新注册的工具本 turn 不可见，
-    // 也不能通过幻觉名字绕过）。
+    // 本 step 已冻结工具集时以冻结集合为准（含临时掩码与条件隐藏），不能通过幻觉名字绕过。
     const frozenNames = this.frozenToolDefs?.map((d) => String(d.name))
-    if (frozenNames && name !== 'run_code' && !frozenNames.includes(name)) {
+    if (frozenNames && !frozenNames.includes(name)) {
       return {
         callId,
         name,
         diagnostic: true,
-        result: { ok: false, error: `工具 ${name} 不在本 turn 冻结的工具集中（下个 turn 生效）`, code: 'DENIED' },
+        result: { ok: false, error: `工具 ${name} 不在本 step 冻结的工具集中（下个 step 生效）`, code: 'DENIED' },
       }
     }
     const toolWhitelist = this.options.tools
@@ -3230,8 +3386,11 @@ class AgentImpl implements AgentControl {
       step: this.stepInTurn,
       // 本会话生效窗口：读取类工具据此定单次返回量（避免读了又被裁掉，见 tools.ts defaultReadWindowChars）
       windowTokens: this.effectiveWindowTokens > 0 ? this.effectiveWindowTokens : Number(this.options.contextLimit) || undefined,
-        // 当前 agent 的工具白名单（供 run_subagent 等工具继承父级配置）
-        tools: this.options.tools,
+        // 本 step 实际生效的工具名单（基础集 ∩ 条件提供方 ∩ 临时掩码）。
+        // 供 run_subagent 继承父级当前可见工具、run_code 构建同源 SDK；临时隐藏会随继承传递。
+        tools: (this.frozenToolDefs ?? this.visibleToolDefs()).map((d) => String(d.name)),
+        // 额外传递掩码，供子代理过滤强制加入的通信工具 / 显式 tools 参数，避免绕过父级临时限制。
+        toolPolicyMasks: this.effectiveToolPolicyMasks(),
         // 父级模型配置：子代理缺省必须与父会话一致，否则会退回 ollama/空 model（提示 model not found）
         provider: this.options.provider,
         model: this.lastRequestRoute?.model || String((this.options.config as any)?.model || (this.options.llmConfig as any)?.model || ''),
@@ -3553,6 +3712,44 @@ export function listAgentTools(agentId: string, scope?: string): { name: ToolNam
     .list(scope)
     .filter((d) => d.name !== 'run_code')
     .map((d) => ({ name: d.name, description: d.description }))
+}
+
+/**
+ * 更新某个活跃 Agent 的聊天级临时工具掩码（`agent:set-tool-policy`）。
+ * 不修改全局设置、基础白名单或会话签名；下一次模型 step 生效。Agent 不在内存时仅返回未应用，
+ * 由下一次 create/resume 携带聊天存档里的掩码。
+ */
+export function setAgentToolPolicy(
+  agentId: string,
+  policy: ToolPolicy | null | undefined,
+): { applied: boolean; policy: ToolPolicy | null } {
+  const agent = agents.get(String(agentId || ''))
+  if (!agent) return { applied: false, policy: normalizeToolPolicy(policy) ?? null }
+  const stored = agent.setToolPolicy?.(policy)
+  return { applied: true, policy: stored ?? null }
+}
+
+/**
+ * 右侧栏「临时工具」面板的状态查询。
+ * 有活跃 Agent 时以它自己的基础集、计划模式与条件状态为准；没有时按当前聊天配置临时解析。
+ * 返回的是**未应用临时掩码**的基础工具状态，方便 UI 在本地用同一份掩码函数预览开关结果。
+ */
+export function inspectAgentToolStatus(request: AgentToolStatusRequest = {}): AgentToolStatus {
+  const live = request.agentId ? agents.get(String(request.agentId)) : undefined
+  if (live) return live.inspectToolStatus()
+  const src = request.options || {}
+  const synthetic = {
+    provider: '',
+    scope: src.scope,
+    tools: src.tools,
+    toolsPresentation: src.toolsPresentation,
+    label: src.label,
+    chatId: src.chatId,
+  } as AgentOptions
+  const base = baseToolDefsFor(synthetic)
+  const conditionContext = toolConditionContext(synthetic, request.planMode === true, request.agentId)
+  const resolution = agentToolConditions.resolve(base.map((d) => String(d.name)), conditionContext)
+  return toolStatusFromDefs(base, resolution.blocked, conditionContext.presentation)
 }
 
 // ---------------------------------------------------------------------------

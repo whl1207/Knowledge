@@ -112,8 +112,8 @@ function runtimeScript(token: string): string {
     } catch (e) {}
     return text.slice(0, 300);
   }
-  // 卡片提供宿主右键菜单（导出图片 / HTML）。iframe 里的右键不会冒泡到父页面，
-  // 这里把坐标转给宿主；不 stopPropagation，页面自己的右键交互仍可收到事件。
+  // iframe 里的右键不会冒泡到父页面：把坐标转给宿主，由宿主打开与消息区相同的右键菜单
+  // （导出图片 / HTML 只是该菜单里的两项）。不 stopPropagation，页面自己的右键交互仍可收到事件。
   document.addEventListener('contextmenu', function (ev) {
     try {
       post('contextmenu', {
@@ -134,9 +134,17 @@ function runtimeScript(token: string): string {
   var sentPainted = false;
   function sendSize() {
     raf = 0;
-    var d = document.documentElement;
     var b = document.body;
-    var h = Math.ceil(Math.max(d ? d.scrollHeight : 0, b ? b.scrollHeight : 0));
+    if (!b) return;
+    // 必须量 body 的自然内容高度，不能把 documentElement.scrollHeight 也算进来：
+    // documentElement 的 scrollHeight 至少等于 iframe 当前视口高度，会形成“只增不减”的反馈，
+    // 窗口缩放或内容变短后 iframe 仍停在旧高度，卡片后面就留下忽长忽短的空白。
+    var h = b.scrollHeight || 0;
+    try {
+      var cs = window.getComputedStyle(b);
+      h += (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+    } catch (e) {}
+    h = Math.ceil(h);
     if (!isFinite(h) || h <= 0) return;
     post('size', { height: h });
   }
@@ -153,7 +161,19 @@ function runtimeScript(token: string): string {
   if (document.readyState === 'complete') painted();
   else window.addEventListener('load', painted, { once: true });
   window.addEventListener('resize', schedule);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', schedule);
   try { if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule); } catch (e) {}
+  // 观察 body 才会在内容变矮时（iframe 视口暂时还没变）收到通知；只观察 documentElement 会漏掉。
+  var bodyObserved = false;
+  function observeBody() {
+    if (bodyObserved) return;
+    var b = document.body;
+    if (!b) return;
+    bodyObserved = true;
+    try { if (window.ResizeObserver) new ResizeObserver(schedule).observe(b); } catch (e) {}
+  }
+  if (document.body) observeBody();
+  else window.addEventListener('DOMContentLoaded', observeBody, { once: true });
   try { if (window.ResizeObserver) new ResizeObserver(schedule).observe(document.documentElement); } catch (e) {}
   try {
     if (window.MutationObserver) new MutationObserver(schedule).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });

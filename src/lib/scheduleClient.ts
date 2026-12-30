@@ -23,8 +23,8 @@ export interface ScheduleTarget {
     /** 执行这个任务用的智能体预设 id（空 = 跟随目标对话；'__normal__' = 普通对话，不带预设） */
     agentPresetId?: string
     agentPresetName?: string
-    /** 快捷：'normal' 表示普通对话（不开智能体模式） */
-    agentMode?: 'agent' | 'normal' | 'agent2' | 'skill'
+  /** 快捷：'normal' 表示普通对话；'agent' 表示单一智能体模式（是否带预设看 agentPresetId） */
+  agentMode?: 'agent' | 'normal'
     sandboxMode?: 'safe' | 'workspace' | 'trusted'
   }
   title?: string

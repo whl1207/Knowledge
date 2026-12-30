@@ -171,6 +171,7 @@
           <slot v-else-if="tab.kind === 'subagents'" name="subagents" />
           <slot v-else-if="tab.kind === 'cua'" name="cua" />
           <slot v-else-if="tab.kind === 'schedules'" name="schedules" />
+          <slot v-else-if="tab.kind === 'tools'" name="tools" />
           <ChatDockJobs
             v-else-if="tab.kind === 'jobs'"
             :active="tab.id === activeTabId"
@@ -321,6 +322,7 @@ function kindIcon(kind: ChatDockTabKind): string {
   if (kind === 'subagents') return 'fa-sitemap'
   if (kind === 'cua') return 'fa-desktop'
   if (kind === 'schedules') return 'fa-clock-o'
+  if (kind === 'tools') return 'fa-sliders'
   if (kind === 'new') return 'fa-plus'
   if (kind === 'file') return 'fa-file-text-o'
   return 'fa-folder-open-o'
@@ -337,6 +339,7 @@ function kindLabel(kind: ChatDockTabKind): string {
   if (kind === 'subagents') return props.zh ? '子智能体' : 'Subagents'
   if (kind === 'cua') return props.zh ? '电脑操作' : 'Computer Use'
   if (kind === 'schedules') return props.zh ? '定时任务' : 'Scheduled tasks'
+  if (kind === 'tools') return props.zh ? '工具' : 'Tools'
   if (kind === 'new') return props.zh ? '新标签页' : 'New tab'
   return props.zh ? '工作区' : 'Workspace'
 }
@@ -397,6 +400,11 @@ function kindHint(kind: ChatDockTabKind): string {
       ? '定时任务：查看当前会话创建、投递或关联的任务，可暂停、立即运行和查看运行记录'
       : 'Scheduled tasks: review tasks created for, delivered to or involving this chat; pause, run now and inspect history'
   }
+  if (kind === 'tools') {
+    return props.zh
+      ? '工具：只为本聊天临时开关基础工具集内的工具，下一步生效，可一键恢复默认'
+      : 'Tools: temporarily toggle tools inside this chat’s base set; takes effect next step and can be reset'
+  }
   return props.zh
     ? '工作区：浏览当前工作区的文件树，可打开文件或把路径插入输入框（要打开某个具体文件请用旁边的「文件」按钮）'
     : 'Workspace: browse the current workspace file tree, open files or insert their paths into the input box (use the adjacent File button to open a specific file)'
@@ -425,7 +433,7 @@ const availableKinds = computed(() => DOCK_TAB_KINDS.filter((k) => {
 }))
 /** 类型分组：常用工具 vs 唯一面板（分支 / 待办 / 计划 / 轨迹 / 后台任务） */
 const primaryKinds = computed(() => availableKinds.value.filter(k => k === 'files' || k === 'terminal' || k === 'browser'))
-const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua' || k === 'schedules'))
+const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua' || k === 'schedules' || k === 'tools'))
 /** 空面板（没有标签时）直接建标签；空白新标签页则把当前页转成目标类型 */
 function chooseKind(kind: ChatDockTabKind) {
   const active = props.tabs.find((t) => t.id === props.activeTabId)
@@ -877,9 +885,12 @@ defineExpose({ confirmLeaveActive })
 .dock-empty-btn > i { font-size: 13px; }
 .dock-empty-hint { font-size: 11px; opacity: 0.5; line-height: 1.5; max-width: 260px; }
 
-/* 窄屏：整个右侧栏变成整屏二级界面（盖住聊天列表与对话区） */
+/* 窄屏 / 宽度不足以并排三栏：右侧栏变成占满 home 内容区的二级界面
+   （盖住聊天列表与对话区）。⚠️ 用 absolute 相对 home 根容器定位，而不是 fixed：
+   home 位于 App 顶栏 mainPanel 下方，absolute 只会覆盖 home，不会连应用顶栏 /
+   左侧导航一起盖住。 */
 .chat-dock.narrow {
-  position: fixed;
+  position: absolute;
   inset: 0;
   width: 100% !important;
   height: 100%;

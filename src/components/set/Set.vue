@@ -4,7 +4,7 @@ import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { usestore, THEMES } from '@/store'
 import { deepSeekApiStyle } from '@/shared/llmSources'
-import { CHAT_MODE_DEFS, readChatModeSettings, chatModeToStored } from '@/shared/chatModes'
+import { CHAT_MODE_DEFS, readChatModeSettings } from '@/shared/chatModes'
 import Help from '@/components/set/Help.vue'
 import McpSettings from '@/components/set/McpSettings.vue'
 import SkillManagement from '@/components/set/SkillManagement.vue'
@@ -67,16 +67,14 @@ const store = usestore()
 const chatModeSettings = computed(() => readChatModeSettings(store.AIconfig))
 const chatDefaultUi = computed({
   get: () => {
-    const d = chatModeSettings.value.default
-    return d === 'agent2' ? 'agent' : d
+    return chatModeSettings.value.default
   },
   set: (value: string) => {
     const settings = chatModeSettings.value
-    const stored = chatModeToStored(value)
-    const enabled = settings.enabled.includes((value === 'agent2' ? 'agent' : value) as any)
+    const enabled = settings.enabled.includes(value as any)
       ? settings.enabled
-      : [...settings.enabled, (value === 'agent2' ? 'agent' : value) as any]
-    ;(store.AIconfig as any).chatModes = { enabled, default: stored }
+      : [...settings.enabled, value as any]
+    ;(store.AIconfig as any).chatModes = { enabled, default: value }
     store.saveConfig()
   },
 })
@@ -99,9 +97,9 @@ function toggleChatMode(value: string): void {
     enabled.push(value as any)
   }
   const currentDefault = settings.default
-  const defaultMode = enabled.includes((currentDefault === 'agent2' ? 'agent' : currentDefault) as any)
+  const defaultMode = enabled.includes(currentDefault as any)
     ? currentDefault
-    : (enabled.includes('agent') ? 'agent2' : enabled[0])
+    : (enabled.includes('agent') ? 'agent' : enabled[0])
   ;(store.AIconfig as any).chatModes = { enabled, default: defaultMode }
   store.saveConfig()
 }
@@ -904,7 +902,7 @@ const fmtDateTime = (ts?: number) => {
 
 /** 会话模式显示名 */
 const CHAT_MODE_LABEL: Record<string, string> = {
-  normal: '对话', retrieval: '知识库', workflow: '工作流', skill: '技能', agent: '智能体', agent2: '智能体', swarm: '集群',
+  normal: '对话', retrieval: '知识库', workflow: '工作流', agent: '智能体', swarm: '集群',
 }
 
 /** 单个会话 → Markdown 片段（图片附件与工具入参不写入，避免体积失控；完整备份请用「导出聊天」） */

@@ -18,7 +18,7 @@
  *  - file：**具体文件**（点文件树里的文件后生成，标签标题 = 文件名，内容自带多视图切换）。
  * new / file 不能从类型选择器直接创建（file 由打开文件产生，new 由「+」产生）。
  */
-export type ChatDockTabKind = 'files' | 'terminal' | 'browser' | 'branch' | 'todos' | 'plan' | 'trajectory' | 'jobs' | 'recall' | 'subagents' | 'cua' | 'schedules' | 'new' | 'file'
+export type ChatDockTabKind = 'files' | 'terminal' | 'browser' | 'branch' | 'todos' | 'plan' | 'trajectory' | 'jobs' | 'recall' | 'subagents' | 'cua' | 'schedules' | 'tools' | 'new' | 'file'
 
 export interface ChatDockTab {
   /** 标签唯一 id（同类型可以开多个，如两个终端） */
@@ -63,11 +63,10 @@ export interface ChatDockState {
   tabs: ChatDockTab[]
 }
 
-/** 默认宽度（DSH 的右侧栏也在 320~380 一带） */
-/** 右侧栏默认宽度 */
-export const DOCK_DEFAULT_WIDTH = 360
 /** 右侧栏最小宽度 */
 export const DOCK_MIN_WIDTH = 260
+/** 右侧栏首次展开的默认宽度：采用最小宽度；用户手动拖宽后的宽度按聊天继续保存 */
+export const DOCK_DEFAULT_WIDTH = DOCK_MIN_WIDTH
 /**
  * 「普通窗口」的推荐上限：房间再大也不超过它 —— 只用于 `clampDockWidth()`（拿不到房间宽时，
  * 例如读存档）。实际拖动时的上限由 `clampDockWidthInRoom()` 按窗口宽放行到 DOCK_MAX_WIDTH_ABS。
@@ -87,7 +86,7 @@ export const DOCK_MAX_ROOM_RATIO = 0.72
 export const DOCK_MIN_CHAT_WIDTH = 320
 
 /** 新标签页里可选的类型（顺序 = 选项顺序；new / file 不在此列） */
-export const DOCK_TAB_KINDS: readonly ChatDockTabKind[] = ['files', 'terminal', 'browser', 'branch', 'todos', 'plan', 'trajectory', 'jobs', 'recall', 'subagents', 'cua', 'schedules']
+export const DOCK_TAB_KINDS: readonly ChatDockTabKind[] = ['files', 'terminal', 'browser', 'branch', 'todos', 'plan', 'trajectory', 'jobs', 'recall', 'subagents', 'cua', 'schedules', 'tools']
 
 /** 旧版本自动预置的三标签（用于识别并清掉旧存档，与当前可选项无关） */
 const LEGACY_SEEDED_KINDS: readonly ChatDockTabKind[] = ['files', 'terminal', 'browser']
@@ -105,12 +104,13 @@ const KIND_LABELS: Record<ChatDockTabKind, { zh: string; en: string }> = {
   subagents: { zh: '子智能体', en: 'Subagents' },
   cua: { zh: '电脑操作', en: 'Computer Use' },
   schedules: { zh: '定时任务', en: 'Scheduled tasks' },
+  tools: { zh: '工具', en: 'Tools' },
   new: { zh: '新标签页', en: 'New tab' },
   file: { zh: '文件', en: 'File' },
 }
 
 /** 同一类型只能有一个标签页（分支 / 待办清单 / 计划 / 会话轨迹） */
-export const SINGLETON_DOCK_KINDS: readonly ChatDockTabKind[] = ['branch', 'todos', 'plan', 'trajectory', 'jobs', 'recall', 'subagents', 'cua', 'schedules']
+export const SINGLETON_DOCK_KINDS: readonly ChatDockTabKind[] = ['branch', 'todos', 'plan', 'trajectory', 'jobs', 'recall', 'subagents', 'cua', 'schedules', 'tools']
 export function isSingletonDockKind(kind: ChatDockTabKind): boolean {
   return SINGLETON_DOCK_KINDS.includes(kind)
 }
@@ -119,7 +119,7 @@ export function isSingletonDockKind(kind: ChatDockTabKind): boolean {
 export function isDockTabKind(value: unknown): value is ChatDockTabKind {
   return value === 'files' || value === 'terminal' || value === 'browser'
     || value === 'branch' || value === 'todos' || value === 'plan' || value === 'trajectory'
-    || value === 'jobs' || value === 'recall' || value === 'subagents' || value === 'cua' || value === 'schedules' || value === 'new' || value === 'file'
+    || value === 'jobs' || value === 'recall' || value === 'subagents' || value === 'cua' || value === 'schedules' || value === 'tools' || value === 'new' || value === 'file'
 }
 
 /** 路径最后一段（file 标签的默认标题） */
@@ -144,8 +144,9 @@ export function clampDockWidth(width: unknown): number {
  *    以前写死 900，2K/4K 屏拖到 900 就到头了；现在 1920 宽能给到约 1224，2560 宽约 1685；
  * 3. `DOCK_MAX_WIDTH_ABS`：硬上限，避免脏存档把 dock 撑到荒唐的宽度。
  *
- * 窗口太窄时「留 320」可能与「右侧栏最小 260」冲突：此时以右侧栏最小宽度为准，
- * 至少保证它自身是完整可用的（再窄就由窄屏整屏模式接管）。
+ * 窗口太窄时「留 320」可能与「右侧栏最小 260」冲突：此时以右侧栏最小宽度为准；
+ * 连「左侧聊天列表 + 最小对话区 + 最小右侧栏」都放不下时，由 shouldDockOverlay
+ * 切换成覆盖层，确保右侧栏完整可见。
  *
  * @param width 目标宽度
  * @param roomWidth 聊天区 + 右侧栏可用总宽（不含左侧聊天列表）；非正数时只做固定夹取
@@ -158,6 +159,24 @@ export function clampDockWidthInRoom(width: unknown, roomWidth: unknown): number
   const byRatio = Math.max(DOCK_MAX_WIDTH, Math.floor(room * DOCK_MAX_ROOM_RATIO))
   const max = Math.max(DOCK_MIN_WIDTH, Math.min(DOCK_MAX_WIDTH_ABS, byChat, byRatio))
   return Math.max(DOCK_MIN_WIDTH, Math.min(max, base))
+}
+
+/** 左侧聊天列表展开宽度（与 home.vue 的 --chat-sidebar-w 一致） */
+export const CHAT_SIDEBAR_WIDTH = 220
+
+/**
+ * 右侧栏是否必须改为覆盖层显示。
+ *
+ * `homeWidth` 是主页根容器的实际宽度（已经扣除应用左侧导航）。左侧聊天列表
+ * 展开时还要占用固定宽度；剩下的「对话区 + 右侧栏」若连最小对话区和最小侧栏
+ * 都放不下，继续按列布局就会把右侧栏挤出可视区，因此改为覆盖当前内容区。
+ * 宽度未知（尚未测量）时保持列布局，由原有宽度夹取逐帧收敛。
+ */
+export function shouldDockOverlay(homeWidth: unknown, chatListOpen: boolean): boolean {
+  const total = Number(homeWidth)
+  if (!Number.isFinite(total) || total <= 0) return false
+  const sidebar = chatListOpen ? CHAT_SIDEBAR_WIDTH : 0
+  return total - sidebar < DOCK_MIN_CHAT_WIDTH + DOCK_MIN_WIDTH
 }
 
 /** 新建一个标签（同类型可多个，id 保证不与已有标签冲突） */

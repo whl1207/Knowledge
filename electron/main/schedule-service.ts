@@ -22,6 +22,7 @@ import { promises as fsp } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWrite } from './atomic-write'
 import { loadChat } from './chat-store'
+import { normalizeChatMode } from '@/shared/chatModes'
 import {
   describeTiming,
   nextOccurrence,
@@ -44,7 +45,7 @@ export interface ScheduleChatTemplate {
   /** 新建/复用目标时使用的智能体预设；__normal__ = 普通对话 */
   agentPresetId?: string
   agentPresetName?: string
-  agentMode?: 'agent' | 'normal' | 'agent2' | 'skill'
+  agentMode?: 'agent' | 'normal'
   /** 新建聊天时的权限快照（仅参考；实际权限仍由全局安全策略决定） */
   sandboxMode?: 'safe' | 'workspace' | 'trusted'
 }
@@ -170,7 +171,8 @@ function sanitizeTarget(input: any): ScheduleTarget | null {
     if (rawTpl.config && typeof rawTpl.config === 'object') tpl.config = rawTpl.config
     if (typeof rawTpl.agentPresetId === 'string' && rawTpl.agentPresetId.trim()) tpl.agentPresetId = rawTpl.agentPresetId.trim()
     if (typeof rawTpl.agentPresetName === 'string' && rawTpl.agentPresetName.trim()) tpl.agentPresetName = rawTpl.agentPresetName.trim()
-    if (rawTpl.agentMode === 'agent' || rawTpl.agentMode === 'normal' || rawTpl.agentMode === 'agent2' || rawTpl.agentMode === 'skill') tpl.agentMode = rawTpl.agentMode
+    const agentMode = normalizeChatMode(rawTpl.agentMode)
+    if (agentMode === 'agent' || agentMode === 'normal') tpl.agentMode = agentMode
     if (rawTpl.sandboxMode === 'safe' || rawTpl.sandboxMode === 'workspace' || rawTpl.sandboxMode === 'trusted') tpl.sandboxMode = rawTpl.sandboxMode
     if (Object.keys(tpl).length) template = tpl
   }
