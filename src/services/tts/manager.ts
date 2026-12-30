@@ -3,38 +3,7 @@
 import { ElMessage } from 'element-plus'
 import { getPlatform, hasCapability } from '@/platform'
 import { qwen3Synthesize, qwen3ListVoices, resolveQwen3Transport, QWEN3_REFERENCE_VOICE, gpustackListModels, gpustackListVoices, type Qwen3RequestConfig } from '@/services/tts/qwen3'
-
-// TTS 配置（store 的 tts 对象）→ Qwen3 客户端参数
-function qwen3ConfigFrom(ttsConfig: any, timeoutMs: number): Qwen3RequestConfig {
-    const q = ttsConfig?.qwen3 || {};
-    const gs = q.gpustack || {};
-    // GPUStack：地址 / 密钥 / 模型 / 音色都取 gpustack 子配置，不覆盖本地的 Qwen3-TTS 设置
-    if (q.deploy === 'gpustack') {
-        return {
-            deploy: 'gpustack',
-            base: gs.url || '',
-            apiKey: gs.apiKey,
-            model: gs.model,
-            voice: gs.voice,
-            lang: gs.lang || 'Auto',
-            responseFormat: gs.responseFormat,
-            speed: gs.speed ?? q.speed ?? ttsConfig?.rate,
-            timeoutMs,
-        };
-    }
-    return {
-        deploy: 'local',
-        base: ttsConfig?.url || '',
-        protocol: q.protocol,
-        voice: ttsConfig?.voice,
-        lang: q.lang ?? ttsConfig?.language,
-        modelType: q.modelType,
-        speed: q.speed ?? ttsConfig?.rate,
-        chunkSize: q.chunkSize,
-        batch: q.batch,
-        timeoutMs,
-    };
-}
+import { qwen3ConfigFrom } from '@/services/tts/synthesize'
 
 // 音频队列管理类
 class AudioQueue {

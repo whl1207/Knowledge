@@ -65,6 +65,13 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     tools: ['run_code', 'shell'],
   },
   {
+    id: 'media',
+    labelZh: '语音与媒体',
+    labelEn: 'Voice & Media',
+    icon: 'fa-volume-up',
+    tools: ['tts_speak', 'tts_save', 'image_generate'],
+  },
+  {
     id: 'computer',
     labelZh: '电脑操作',
     labelEn: 'Computer Use',

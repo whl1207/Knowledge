@@ -195,7 +195,11 @@ export interface ChatMessage {
    * 智能体会话启动时注入的固定上下文（system prompt + 工具 schema + 种子历史）的估算 token 数。
    * 这些内容不落在消息正文上（主进程持有），后端未回传 usage 时上下文圆环靠它估算（见 lib/contextUsage）。
    */
-  ctxSeedTokens?: number
+ctxSeedTokens?: number
+/** 智能体会话启动时的系统提示词估算 token 数（上下文占用 tooltip 分项） */
+ctxSystemTokens?: number
+/** 智能体会话启动时下发的工具 schema 估算 token 数（上下文占用 tooltip 分项） */
+ctxToolsTokens?: number
   /**
    * 本会话的「估算校准系数」键（`来源::模型`）：主进程实测到真实/估算比值后，渲染层据此
    * 记忆系数供后续会话与聊天模式复用（见 lib/contextUsage 的 getTokenScale / rememberTokenScale）。

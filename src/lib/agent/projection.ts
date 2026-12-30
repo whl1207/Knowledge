@@ -22,6 +22,33 @@ export interface StepProjectionResult {
   lastTool: any | null
 }
 
+/**
+ * 收口消息中仍标记为 running 的执行单元。
+ *
+ * 取消 / 中断的轮次可能没有对应的 step/end（例如只剩最后一个思考段时），
+ * 若不收口，历史消息会一直被步骤耗时逻辑当成运行中。这里只处理仍为 running
+ * 的单元，保留已有的状态与结束时间。
+ */
+export function settleRunningExecutionUnits(
+  msg: any,
+  status: 'success' | 'error' | 'cancelled' = 'success',
+  endTime = Date.now(),
+): boolean {
+  const units = msg?.executionUnits
+  if (!Array.isArray(units)) return false
+  let changed = false
+  const next = units.map((u: any) => {
+    if (!u || u.status !== 'running') return u
+    changed = true
+    const recorded = Number(u.endTime) > 0 ? Number(u.endTime) : endTime
+    return { ...u, status, endTime: recorded }
+  })
+  if (!changed) return false
+  msg.executionUnits = next
+  msg.executionUnitsVersion = (Number(msg.executionUnitsVersion) || 0) + 1
+  return true
+}
+
 /** 时间线投影选项 */
 export interface StepProjectionOptions {
   /**

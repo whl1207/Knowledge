@@ -237,9 +237,12 @@ const dsh = {
     toolStatus(payload: any): Promise<import('@/types/agent').AgentToolStatus> {
       return invokeIpc('agent:tool-status', payload || {})
     },
-    setToolPolicy(id: string, policy: any): Promise<{ applied: boolean; policy: any }> {
-      return invokeIpc('agent:set-tool-policy', { id, policy })
-    },
+  setToolPolicy(id: string, policy: any): Promise<{ applied: boolean; policy: any }> {
+    return invokeIpc('agent:set-tool-policy', { id, policy })
+  },
+  setPermission(id: string, permission: any): Promise<{ applied: boolean; permission: any }> {
+    return invokeIpc('agent:set-permission', { id, permission })
+  },
     state(id: string): Promise<import('@/types/agent').AgentStateView> {
       return invokeIpc('agent:state', { id })
     },

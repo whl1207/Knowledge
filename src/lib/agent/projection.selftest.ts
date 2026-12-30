@@ -8,7 +8,7 @@
  * 用法：`node scripts/run-selftests.mjs projection`
  */
 
-import { projectKbInfo, projectStepsToUnits, projectUsage, projectVisualizations } from './projection'
+import { projectKbInfo, projectStepsToUnits, projectUsage, projectVisualizations, settleRunningExecutionUnits } from './projection'
 
 export interface ProjectionCase { name: string; ok: boolean; detail?: string }
 
@@ -251,6 +251,42 @@ export function runProjectionSelfTest(): ProjectionCase[] {
         && liveUnit2?.args?.__streaming === true
         && liveUnit2.args.htmlChars > before1
         && liveUnit2.args.title === '直播')
+  }
+
+  // 10) 轮次结束收口：遗留 running 单元不能继续被当成运行中
+  {
+    const msg: any = {
+      executionUnits: [
+        { id: 'r1', status: 'running', stepType: 'reasoning', startTime: 1000 },
+        { id: 't1', status: 'success', stepType: 'tool', startTime: 1100, endTime: 1200 },
+      ],
+    }
+    const changed = settleRunningExecutionUnits(msg, 'cancelled', 5000)
+    const r1 = msg.executionUnits.find((u: any) => u.id === 'r1')
+    const t1 = msg.executionUnits.find((u: any) => u.id === 't1')
+    add('收口运行中单元：写入终态与结束时间',
+      changed && r1?.status === 'cancelled' && r1?.endTime === 5000,
+      JSON.stringify(r1))
+    add('收口时保留已完成单元', t1?.status === 'success' && t1?.endTime === 1200, JSON.stringify(t1))
+    add('已收口的消息再次调用不重复改动', settleRunningExecutionUnits(msg, 'success', 9000) === false)
+  }
+
+  // 11) 思考单元在数量不变时更新，必须推进版本（界面排序缓存依赖它失效）
+  {
+    const msg: any = { executionUnits: [] }
+    const view: any = {
+      turn: 1,
+      searchEvents: [],
+      steps: [{ turn: 1, step: 1, stream: '', content: '', reasoning: ' Both voices', toolCalls: [], startTime: 1000 }],
+    }
+    projectStepsToUnits(msg, view)
+    const v0 = Number(msg.executionUnitsVersion) || 0
+    view.steps[0].reasoning = ' Both voices generated files of nearly identical size'
+    projectStepsToUnits(msg, view)
+    const unit = msg.executionUnits.find((u: any) => u.id === 'reasoning-1-1')
+    add('同长度思考文本更新会推进 executionUnitsVersion',
+      v0 > 0 && Number(msg.executionUnitsVersion) > v0 && String(unit?.result).includes('generated files'),
+      `v=${v0}->${msg.executionUnitsVersion} result=${String(unit?.result).slice(0, 40)}`)
   }
 
   return cases

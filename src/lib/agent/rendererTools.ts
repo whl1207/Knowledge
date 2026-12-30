@@ -101,6 +101,9 @@ const HOST_ONLY_HINTS: Record<string, string> = {
   cua_run_code: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
   cua_get_api_reference: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
   cua_reset: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
+  tts_speak: '语音播报工具需要桌面端（手机 / 网页端请使用各自的朗读能力）',
+  tts_save: '语音保存工具需要桌面端（手机 / 网页端无法把合成音频写入工作区）',
+  image_generate: '生图工具需要桌面端（手机 / 网页端请使用本机或主机提供的生图服务）',
 }
 
 /** 未支持工具的说明（供循环回给模型，指导它换写法） */

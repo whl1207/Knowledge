@@ -12,6 +12,8 @@
  * 「技能」模式——技能能力由**工具白名单里的 `skill` 工具**单独控制（默认关闭）。
  */
 
+import { expandLegacyToolNames } from './toolNames'
+
 /** 访客可选的对话模式（与桌面端模式下拉一致：技能归入智能体） */
 export type LanGuestMode = 'normal' | 'retrieval' | 'agent'
 
@@ -215,7 +217,7 @@ export const LAN_LLM_SOURCES_API = '/api/llm/sources'
  */
 export function effectiveGuestTools(policy: LanGuestPolicy | undefined | null): string[] {
   const list = policy?.tools
-  if (Array.isArray(list)) return list.filter((t) => typeof t === 'string')
+  if (Array.isArray(list)) return expandLegacyToolNames(list.filter((t): t is string => typeof t === 'string'))
   return [...LAN_GUEST_READONLY_TOOLS]
 }
 

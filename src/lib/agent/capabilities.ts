@@ -22,6 +22,7 @@ import {
   setToolOverride,
   type ToolGateEnv,
 } from './toolBundles'
+import { expandLegacyToolNames } from '@/shared/toolNames'
 
 /** 能力槽 → 工具（顺序即 toolsFromCapabilities 的 push 顺序，须与历史各调用点一致） */
 export interface CapabilityToolSlot {
@@ -190,7 +191,7 @@ export function toolsFromCapabilities(
     return out
   }
   if (autoMode && Array.isArray(caps.toolBundles)) return finalize(autoToolsOf(caps))
-  if (Array.isArray(caps.enabledTools)) return finalize(caps.enabledTools as string[])
+  if (Array.isArray(caps.enabledTools)) return finalize(expandLegacyToolNames(caps.enabledTools))
   // —— 旧模式：由能力槽布尔推导 ——
   const out: string[] = []
   for (const slot of CAPABILITY_TOOL_SLOTS) {
@@ -234,7 +235,7 @@ export function selectedToolOn(caps: any, tool: string): boolean {
   if (!caps) return false
   if (isPluginTool(tool)) return toolOn(caps, tool)
   if (caps.toolMode === 'auto') return selectedToolsOf(caps).includes(String(tool))
-  if (Array.isArray(caps.enabledTools)) return caps.enabledTools.includes(String(tool))
+  if (Array.isArray(caps.enabledTools)) return selectedToolsOf(caps).includes(String(tool))
   return toolsFromCapabilities(caps).includes(String(tool))
 }
 
@@ -277,7 +278,7 @@ export function syncCapabilityBooleans(caps: any): void {
   if (!caps) return
   const base = caps.toolMode === 'auto'
     ? selectedToolsOf(caps)
-    : (Array.isArray(caps.enabledTools) ? caps.enabledTools : null)
+    : (Array.isArray(caps.enabledTools) ? expandLegacyToolNames(caps.enabledTools) : null)
   if (!base) return
   for (const slot of CAPABILITY_TOOL_SLOTS) {
     caps[slot.key] = slot.tools.some((t) => base.includes(t))

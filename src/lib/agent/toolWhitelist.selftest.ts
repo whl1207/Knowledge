@@ -43,6 +43,8 @@ const BUILTIN_ROWS: WhitelistToolRow[] = [
   row('run_code', { alwaysOn: true, defaultEnabled: false }),
   row('export_word', { defaultEnabled: false }),
   row('mcp_call', { defaultEnabled: false }),
+  row('tts_speak', { defaultEnabled: false }),
+  row('tts_save', { defaultEnabled: false }),
 ]
 
 const PLUGIN_ROWS: WhitelistToolRow[] = pluginToolRows(
@@ -91,6 +93,11 @@ export function runToolWhitelistSelfTest(): ToolWhitelistCase[] {
     !explicit.has('write_file') && !explicit.has('web_search'),
     [...explicit].join(','))
   push('显式白名单模式下 alwaysOn 仍被合并进来', explicit.has('run_code'), [...explicit].join(','))
+  push('旧 tts 白名单兼容为播报与保存两个新工具',
+    computeEnabledTools(['tts'], ALL_ROWS).has('tts_speak')
+      && computeEnabledTools(['tts'], ALL_ROWS).has('tts_save')
+      && !computeEnabledTools(['tts'], ALL_ROWS).has('tts'),
+    [...computeEnabledTools(['tts'], ALL_ROWS)].join(','))
 
   // ---- 4) 失效/脏数据：不在列表里的名字被剔除，且不抛错 ----
   const dirty = computeEnabledTools(['read_file', 'a_tool_from_uninstalled_plugin', 42, null, ''], ALL_ROWS)

@@ -91,6 +91,16 @@ async function executeTask(kind: string, payload: any): Promise<RendererTaskResu
     const { handleAgentSkillTask } = await import('@/composables/useAgentSkillTask')
     return await handleAgentSkillTask(payload)
   }
+  // 语音合成：设置与 TTS 引擎都在渲染层，主进程 tts_speak / tts_save 经此拿结果或开始播报。
+  if (kind === 'tts') {
+    const { handleTtsTask } = await import('@/composables/useTtsTask')
+    return await handleTtsTask(payload)
+  }
+  // 生图：设置与 Gradio 客户端在渲染层，主进程只负责参考图读取与结果落盘。
+  if (kind === 'image_generate') {
+    const { handleImageTask } = await import('@/composables/useImageTask')
+    return await handleImageTask(payload)
+  }
   return { ok: false, error: `未知的渲染层任务类型: ${kind}` }
 }
 

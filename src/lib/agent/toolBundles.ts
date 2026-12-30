@@ -11,6 +11,7 @@
  */
 
 import { INTEGRATION_GROUP_ID, OTHER_GROUP_ID, TOOL_GROUPS } from './toolGroups'
+import { expandLegacyToolNames } from '@/shared/toolNames'
 
 /** 自动模式 = 由 toolBundles + toolOverrides 解析；custom / 缺省 = 旧 enabledTools 模式 */
 export type ToolMode = 'auto' | 'custom'
@@ -58,7 +59,7 @@ export function bundleHasTool(caps: any, tool: string): boolean {
  * - 不属于任何组的工具（插件工具 / 未知工具）进入 include。
  */
 export function bundlesOfTools(tools: readonly string[] | undefined | null): { bundles: string[]; overrides: ToolOverrides } {
-  const enabled = new Set((tools || []).map(String))
+  const enabled = new Set(expandLegacyToolNames(tools || []))
   const bundles: string[] = []
   const exclude: string[] = []
   const known = new Set<string>()
@@ -76,8 +77,40 @@ export function bundlesOfTools(tools: readonly string[] | undefined | null): { b
 /** 旧预设升级：把 enabledTools 一次性折算成 toolBundles + toolOverrides（幂等） */
 export function migrateCapsToToolBundles(caps: any): boolean {
   if (!caps || typeof caps !== 'object') return false
-  if (caps.toolMode === 'auto' || caps.toolMode === 'custom') return false
-  if (!Array.isArray(caps.enabledTools) || caps.enabledTools.length === 0) return false
+  let changed = false
+  const migrateList = (value: any): any => {
+    if (!Array.isArray(value)) return value
+    const next = expandLegacyToolNames(value)
+    if (next.length !== value.length || next.some((name, i) => name !== String(value[i]))) changed = true
+    return next
+  }
+  if (Array.isArray(caps.enabledTools)) caps.enabledTools = migrateList(caps.enabledTools)
+  if (caps.toolOverrides && typeof caps.toolOverrides === 'object') {
+    if (Array.isArray(caps.toolOverrides.include)) caps.toolOverrides.include = migrateList(caps.toolOverrides.include)
+    if (Array.isArray(caps.toolOverrides.exclude)) caps.toolOverrides.exclude = migrateList(caps.toolOverrides.exclude)
+  }
+
+  // 旧的“图像生成”组并入“语音与媒体”。只选旧 image 组的预设保留原来的精确集合，
+  // 不因组合并而额外获得两个 TTS 工具。
+  if (Array.isArray(caps.toolBundles) && caps.toolBundles.includes('image')) {
+    const hadMedia = caps.toolBundles.includes('media')
+    const explicitInclude = new Set<string>(Array.isArray(caps.toolOverrides?.include) ? caps.toolOverrides.include.map(String) : [])
+    caps.toolBundles = Array.from(new Set(caps.toolBundles.map((id: any) => id === 'image' ? 'media' : String(id))))
+    if (!hadMedia) {
+      const exclude = new Set<string>(Array.isArray(caps.toolOverrides?.exclude) ? caps.toolOverrides.exclude.map(String) : [])
+      for (const tool of ['tts_speak', 'tts_save']) {
+        if (!explicitInclude.has(tool)) exclude.add(tool)
+      }
+      caps.toolOverrides = {
+        ...(caps.toolOverrides && typeof caps.toolOverrides === 'object' ? caps.toolOverrides : {}),
+        ...(exclude.size ? { exclude: Array.from(exclude) } : {}),
+      }
+    }
+    changed = true
+  }
+
+  if (caps.toolMode === 'auto' || caps.toolMode === 'custom') return changed
+  if (!Array.isArray(caps.enabledTools) || caps.enabledTools.length === 0) return changed
   const { bundles, overrides } = bundlesOfTools(caps.enabledTools)
   caps.toolMode = 'auto'
   caps.toolBundles = bundles
@@ -93,15 +126,15 @@ export function autoToolsOf(caps: any): string[] {
     if (!selected.has(group.id)) continue
     for (const t of group.tools) out.add(t)
   }
-  for (const t of caps?.toolOverrides?.include || []) out.add(String(t))
-  for (const t of caps?.toolOverrides?.exclude || []) out.delete(String(t))
+  for (const t of expandLegacyToolNames(caps?.toolOverrides?.include || [])) out.add(t)
+  for (const t of expandLegacyToolNames(caps?.toolOverrides?.exclude || [])) out.delete(t)
   return Array.from(out)
 }
 
 /** 用户当前的选择集（自动模式按包解析；旧模式读 enabledTools） */
 export function selectedToolsOf(caps: any): string[] {
   if (caps?.toolMode === 'auto') return autoToolsOf(caps)
-  return Array.isArray(caps?.enabledTools) ? caps.enabledTools.slice() : []
+  return Array.isArray(caps?.enabledTools) ? expandLegacyToolNames(caps.enabledTools) : []
 }
 
 /** 包级开关（组头「全开 / 全关」用）：自动模式改 toolBundles，并清掉该组的单工具覆盖 */

@@ -22,6 +22,10 @@ export interface StepDisplayPolicy {
   mode: StepDetailMode
   /** 已完成的轮次是否把整段过程折成一行 */
   foldCompletedTurns: boolean
+  /** 步骤分组方式：collapsed=所有轮次分组，history=仅历史轮次分组，none=不分组 */
+  stepGrouping: 'collapsed' | 'history' | 'none'
+  /** 运行中的步骤组标题是否附带当前命令 / 路径 / 思考摘要 */
+  liveProcessDetail: boolean
   /** 折叠行是否显示「单行摘要」（简洁档只留图标 + 名称） */
   showSummaryLine: boolean
   /** 思考结束后是否保留预览 */
@@ -38,6 +42,8 @@ export interface StepDisplayPolicy {
 const POLICIES: Record<StepDetailMode, Omit<StepDisplayPolicy, 'mode'>> = {
   compact: {
     foldCompletedTurns: true,
+    stepGrouping: 'collapsed',
+    liveProcessDetail: false,
     showSummaryLine: false,
     settledReasoningPreview: false,
     defaultExpanded: false,
@@ -46,6 +52,8 @@ const POLICIES: Record<StepDetailMode, Omit<StepDisplayPolicy, 'mode'>> = {
   },
   standard: {
     foldCompletedTurns: true,
+    stepGrouping: 'collapsed',
+    liveProcessDetail: true,
     showSummaryLine: true,
     settledReasoningPreview: true,
     defaultExpanded: false,
@@ -54,6 +62,8 @@ const POLICIES: Record<StepDetailMode, Omit<StepDisplayPolicy, 'mode'>> = {
   },
   detailed: {
     foldCompletedTurns: true,
+    stepGrouping: 'history',
+    liveProcessDetail: true,
     showSummaryLine: true,
     settledReasoningPreview: true,
     defaultExpanded: true,
@@ -62,6 +72,8 @@ const POLICIES: Record<StepDetailMode, Omit<StepDisplayPolicy, 'mode'>> = {
   },
   verbose: {
     foldCompletedTurns: false,
+    stepGrouping: 'none',
+    liveProcessDetail: false,
     showSummaryLine: true,
     settledReasoningPreview: true,
     defaultExpanded: true,
@@ -97,13 +109,15 @@ export function normalizeLiveStepMode(value: unknown): LiveStepMode {
 
 /**
  * 运行中实际生效的显示方式。
- * auto：简洁/标准只显示当前活动；详细/完全展开显示完整运行窗口。
+ * auto：简洁只显示当前活动；标准/详细/完全展开显示完整运行窗口。
+ * 这样标准档在流式期间也不会把已完成的步骤藏起来——用户能看到完整的执行过程，
+ * 整轮结束后再由收起时机决定是否折叠。
  */
 export function resolveLiveStepMode(setting: unknown, mode: unknown): 'all' | 'current' {
   const value = normalizeLiveStepMode(setting)
   if (value === 'all' || value === 'current') return value
   const detail = normalizeStepDetailMode(mode)
-  return detail === 'compact' || detail === 'standard' ? 'current' : 'all'
+  return detail === 'compact' ? 'current' : 'all'
 }
 
 export function stepDisplayPolicy(mode: unknown): StepDisplayPolicy {

@@ -72,6 +72,7 @@ import { normalizeAgentRunResult, type AgentRunResult } from '@/lib/plugin/agent
 import { decideTruncationContinue } from '@/shared/truncation'
 import { estimateRequestInputTokens, fitOutputCap } from '@/shared/outputTokens'
 import { agentSessionSignature, canResumeSessionStart } from '@/shared/agentSession'
+import { normalizeSandboxMode, type ApprovalPolicy, type SandboxMode } from '@/shared/permissionPolicy'
 import { classifyLlmFailure, effectiveRetryDelayMs, parseHttpStatus } from '@/shared/llmRetry'
 import { isImageUnsupportedError, modelSupportsVision } from '@/shared/visionSupport'
 // 上下文预算与压缩（P0）：与渲染层共用同一口径（详见 src/shared/contextBudget.ts）
@@ -984,11 +985,30 @@ class AgentImpl implements AgentControl {
   }
 
   /** 更新聊天级临时工具掩码（下一模型 step 生效；不修改基础白名单与权限）。 */
-  setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
-    this.toolPolicy = normalizeToolPolicy(policy)
-    this.options.toolPolicy = this.toolPolicy ?? null
-    return this.toolPolicy
-  }
+setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
+  this.toolPolicy = normalizeToolPolicy(policy)
+  this.options.toolPolicy = this.toolPolicy ?? null
+  return this.toolPolicy
+}
+
+/**
+ * 运行中原地更新会话权限（沙箱 + 审批策略）。
+ * 不重建会话、不丢上下文；下一次工具调用 / 审批读取 this.options 时立即生效。
+ * 与 setToolPolicy 不同，权限属于安全策略，必须允许运行中收紧或放宽。
+ */
+setPermission(update: { sandboxMode?: string; approvalPolicy?: string } | null | undefined): { sandboxMode: SandboxMode; approvalPolicy: ApprovalPolicy } {
+  const curSandbox = normalizeSandboxMode(this.options.sandboxMode, 'read-only')
+  const curApproval: ApprovalPolicy = this.options.approvalPolicy === 'never' ? 'never' : 'ask'
+  const sandboxMode = update && update.sandboxMode !== undefined
+    ? normalizeSandboxMode(update.sandboxMode, curSandbox)
+    : curSandbox
+  const approvalPolicy: ApprovalPolicy = update && update.approvalPolicy !== undefined
+    ? (update.approvalPolicy === 'never' ? 'never' : 'ask')
+    : curApproval
+  this.options.sandboxMode = sandboxMode
+  this.options.approvalPolicy = approvalPolicy
+  return { sandboxMode, approvalPolicy }
+}
 
   /** DSH `restrict()` 风格：追加一层可撤销的运行时工具掩码；返回 disposer。 */
   restrictTools(policy: ToolPolicy): () => void {
@@ -1360,8 +1380,8 @@ class AgentImpl implements AgentControl {
         // 这样模型看到的是「用户说了什么 → 现在几点」的正确顺序。
         // item 为 null 时（工具调用后续轮）消息仅由日志历史 + 注入上下文组成
         const messages = await this.buildMessages(item, injected, { turn, step })
-        // 本 step 的工具参数流式累积清零（最终 payload 丢参时按 callId 兜底用）
-        this.streamedArgs.clear()
+    // 本 step 的工具参数流式累积清零（最终 payload 丢参时按 callId 兜底用）
+    this.streamedArgs.clear()
         this.currentCallSeq.clear()
         // 本 step 的结果集合清零（崩溃恢复只补写当前 step 的结果）
         this.stepResults = new Map()
@@ -1440,7 +1460,7 @@ class AgentImpl implements AgentControl {
           reasoning: result.reasoning,
         })
         this.lastAssistantContent = result.content
-        this.emit('assistant/message', { content: result.content, toolCalls: cleanCalls })
+    this.emit('assistant/message', { content: result.content, toolCalls: cleanCalls, reasoning: result.reasoning })
 
         let toolCallsCount = 0
         let truncatedGiveUp = false
@@ -2564,13 +2584,16 @@ class AgentImpl implements AgentControl {
     const MAX_LLM_RETRY = 5
 
     for (let attempt = 0; attempt < MAX_LLM_RETRY; attempt++) {
-      // 每次尝试重置累积器（重试时不并入上一次残留内容）
-      let content = ''
+    // 每次尝试重置累积器（重试时不并入上一次残留内容）
+    let content = ''
       // 上一次尝试的流式日志缓冲不能带进重试（否则日志里会出现"旧半截+新正文"的合并块）
       this.chunkBuffer = ''
       this.chunkBufferStartedAt = 0
       let toolCalls: any[] = []
       let reasoning: string | undefined
+      // 只广播新增的思考片段（DSH reasoning-delta 风格），由渲染层累加；最终完整文本随 assistant/message 兜底。
+      let reasoningEmittedLen = 0
+      this.emit('assistant/reasoning', { text: '', reset: true })
       // 结束原因（finish_reason）：length = 被 max_tokens / 模型上下文截断（“没推理完就结束”的典型原因）
       let finishReason = ''
       // 首 token 延迟：预填充/解码速度拆分的分母。必须是第一个 reasoning/tool/正文增量，
@@ -2594,12 +2617,21 @@ class AgentImpl implements AgentControl {
           }
         },
         onReasoning: (text: string) => {
-          markFirstToken()
-          reasoning = text
-          logInfo('agent-reasoning', `id=${this.id} chars=${text.length}`)
-          // 思维链流式：把全量累积文本广播给渲染进程（前端按 step 时间线插入思考单元）
-          this.emit('assistant/reasoning', { text })
-        },
+    markFirstToken()
+    reasoning = text
+    logInfo('agent-reasoning', `id=${this.id} chars=${text.length}`)
+    // 与 DSH reasoning-delta 对齐：只广播新增片段，由渲染层累加。
+    // 不再每个 token 发送整段累积文本（O(n²) 事件体积会让长思考卡在开头几字）。
+    if (text.length < reasoningEmittedLen) {
+      reasoningEmittedLen = 0
+      this.emit('assistant/reasoning', { text: '', reset: true })
+    }
+    if (text.length > reasoningEmittedLen) {
+      const delta = text.slice(reasoningEmittedLen)
+      reasoningEmittedLen = text.length
+      this.emit('assistant/reasoning', { text: delta, delta: true })
+    }
+  },
         onToolCalls: (calls: any[]) => {
           markFirstToken()
           toolCalls = calls || []
@@ -2610,14 +2642,18 @@ class AgentImpl implements AgentControl {
         onToolCallArgs: (callId: string, name: string, argsFragment: string) => {
           markFirstToken()
           const id = String(callId || '')
+          const frag = String(argsFragment || '')
+          let delta = frag
           if (id) {
             const prev = this.streamedArgs.get(id) || ''
-            const frag = String(argsFragment || '')
-            // 与渲染层同一语义：新串是旧串的前缀扩展 → 覆盖（全量快照），否则拼接（增量片段）
-            this.streamedArgs.set(id, frag.length > prev.length && frag.startsWith(prev) ? frag : prev + frag)
+            // 兼容两种上游形态：全量快照（前缀扩展）与增量片段。
+            const snapshot = frag.length > prev.length && frag.startsWith(prev)
+            this.streamedArgs.set(id, snapshot ? frag : prev + frag)
+            delta = snapshot ? frag.slice(prev.length) : frag
           }
-          // argsRaw 是**主进程累积后的完整原文**：渲染层据此对齐参数（丢一两个增量也不会卡住）
-          this.emit('agent/tool-args', { callId, name, argsFragment, argsRaw: id ? (this.streamedArgs.get(id) || '') : String(argsFragment || '') })
+          // 与 DSH tool-call-delta 对齐：只广播新增参数片段，渲染层累加。
+          // 最终 tool/call 仍带完整参数；主进程的 streamedArgs 继续做最终丢参兜底。
+          if (delta) this.emit('agent/tool-args', { callId, name, argsFragment: delta })
         },
         // 服务端联网搜索状态（deepseek-responses web_search_call）：透传给渲染进程展示
         // 「正在联网搜索…/搜到 N 条结果 + 来源链接」，与普通聊天的 message.webSearch 一致
@@ -2841,7 +2877,7 @@ class AgentImpl implements AgentControl {
           this.flushUiChunks()
           sessionLog.append(this.id, 'assistant/message', { content, reasoning })
           this.lastAssistantContent = content
-          this.emit('assistant/message', { content, toolCalls: [] })
+    this.emit('assistant/message', { content, toolCalls: [], reasoning })
         }
         throw err
       }
@@ -3727,6 +3763,36 @@ export function setAgentToolPolicy(
   if (!agent) return { applied: false, policy: normalizeToolPolicy(policy) ?? null }
   const stored = agent.setToolPolicy?.(policy)
   return { applied: true, policy: stored ?? null }
+}
+
+/**
+ * 更新活跃 Agent 的会话权限（`agent:set-permission`）。
+ * 用户中途切换输入区权限时立即生效，不需要等下一轮 create/resume。
+ * Agent 不在内存时返回 applied=false；调用方已把选择写入聊天存档，下一轮会带上最新值。
+ */
+export function setAgentPermission(
+  agentId: string,
+  update: { sandboxMode?: string; approvalPolicy?: string } | null | undefined,
+): { applied: boolean; permission: { sandboxMode: SandboxMode; approvalPolicy: ApprovalPolicy } | null } {
+  const id = String(agentId || '').trim()
+  const agent = agents.get(id)
+  if (!agent) return { applied: false, permission: null }
+  const permission = agent.setPermission(update)
+  // 子代理跟随用户的会话权限：只同步沙箱（审批仍是 never，子代理不能自行提权）。
+  const queue = [id]
+  const seen = new Set<string>([id])
+  while (queue.length) {
+    const parentId = queue.shift()!
+    for (const childId of childAgents.get(parentId) || []) {
+      if (seen.has(childId)) continue
+      seen.add(childId)
+      const child = agents.get(childId)
+      if (!child) continue
+      child.setPermission({ sandboxMode: permission.sandboxMode })
+      queue.push(childId)
+    }
+  }
+  return { applied: true, permission }
 }
 
 /**

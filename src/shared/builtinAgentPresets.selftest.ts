@@ -37,6 +37,7 @@ export function runBuiltinPresetsSelfTest(): BuiltinPresetsCase[] {
     BUILTIN_AGENT_PRESET_IDS.pi,
     BUILTIN_AGENT_PRESET_IDS.dsh,
     BUILTIN_AGENT_PRESET_IDS.codex,
+    BUILTIN_AGENT_PRESET_IDS.video,
     BUILTIN_AGENT_PRESET_IDS.skillDesigner,
     BUILTIN_AGENT_PRESET_IDS.designer,
     BUILTIN_AGENT_PRESET_IDS.plugin,
@@ -58,6 +59,12 @@ export function runBuiltinPresetsSelfTest(): BuiltinPresetsCase[] {
   add('插件设计师名称已更新', fresh.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.plugin)?.name === '插件设计师')
   add('智能体设计师名称已更新', fresh.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.designer)?.name === '智能体设计师')
   add('技能设计师已注册', fresh.some((p) => p.id === BUILTIN_AGENT_PRESET_IDS.skillDesigner && p.name === '技能设计师'))
+  add('视频制作智能体已注册，并具备渲染、检查与交付工具', (() => {
+    const video = fresh.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.video)
+    const tools = new Set(Array.isArray(video?.capabilities?.enabledTools) ? video.capabilities.enabledTools : [])
+    return video?.name === '视频制作智能体' && video?.builtin === true
+      && tools.has('shell') && tools.has('run_code') && tools.has('read_image') && tools.has('tts_save') && !tools.has('tts_speak') && tools.has('image_generate') && tools.has('present')
+  })())
   add('技能设计师绑定内置技能服务',
     JSON.stringify(fresh.find((p) => p.id === BUILTIN_AGENT_PRESET_IDS.skillDesigner)?.capabilities?.mcpServerIds) === '["builtin-skill-dev"]')
 

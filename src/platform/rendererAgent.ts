@@ -33,6 +33,7 @@ import { boundToolResult } from '@/shared/toolResultBudget'
 import { askQuestionsDigest, coerceAskAnswers } from '@/shared/agentAsk'
 import { PLAN_REVIEW_ID_PREFIX, isPlanReviewId, parsePlanReviewReply, type PlanReviewOutcome } from '@/shared/agentPlanReview'
 import { applyToolPolicy, normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
+import { normalizeSandboxMode } from '@/shared/permissionPolicy'
 import {
   RENDERER_TOOL_NAMES, executeRendererTool, hostOnlyToolError, isRendererTool,
   rendererToolSchemas, type RendererToolContext,
@@ -219,11 +220,26 @@ class RendererAgent {
   }
 
   /** 更新聊天级临时掩码；不进入会话签名，下一模型 step 生效。 */
-  setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
-    this.toolPolicy = normalizeToolPolicy(policy)
-    this.options.toolPolicy = this.toolPolicy ?? null
-    return this.toolPolicy
-  }
+setToolPolicy(policy: ToolPolicy | null | undefined): ToolPolicy | undefined {
+  this.toolPolicy = normalizeToolPolicy(policy)
+  this.options.toolPolicy = this.toolPolicy ?? null
+  return this.toolPolicy
+}
+
+/** 运行中原地更新权限：渲染层工具同样在调用时读取 this.options；保持与宿主会话一致的快照。 */
+setPermission(update: { sandboxMode?: string; approvalPolicy?: string } | null | undefined): { sandboxMode: string; approvalPolicy: string } {
+  const currentSandbox = normalizeSandboxMode(this.options.sandboxMode, 'read-only')
+  const currentApproval = this.options.approvalPolicy === 'never' ? 'never' : 'ask'
+  const sandboxMode = update && update.sandboxMode !== undefined
+    ? normalizeSandboxMode(update.sandboxMode, currentSandbox)
+    : currentSandbox
+  const approvalPolicy = update && update.approvalPolicy !== undefined
+    ? (update.approvalPolicy === 'never' ? 'never' : 'ask')
+    : currentApproval
+  this.options.sandboxMode = sandboxMode
+  this.options.approvalPolicy = approvalPolicy
+  return { sandboxMode, approvalPolicy }
+}
 
   inspectToolStatus(): AgentToolStatus {
     const base = this.baseToolNames()
@@ -447,6 +463,7 @@ class RendererAgent {
         this.fire('assistant/message', {
           content: result.content,
           toolCalls: calls.map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })),
+          reasoning: result.reasoning,
         })
 
         let toolCallsCount = 0
@@ -525,9 +542,11 @@ class RendererAgent {
     const signal = this.turnController?.signal
 
     for (let attempt = 0; attempt < MAX_LLM_RETRY; attempt++) {
-      let content = ''
-      let toolCalls: ToolCall[] = []
-      let reasoning: string | undefined
+    let content = ''
+    let toolCalls: ToolCall[] = []
+    let reasoning: string | undefined
+    let reasoningEmittedLen = 0
+    this.fire('assistant/reasoning', { text: '', reset: true })
       let finishReason = ''
       let usage: StepResult['usage']
       const attemptStartedAt = Date.now()
@@ -543,10 +562,19 @@ class RendererAgent {
           content += chunk
           this.fire('assistant/chunk', { content: chunk })
         },
-        onReasoning: (text: string) => {
-          markFirstToken()
-          reasoning = text
-          this.fire('assistant/reasoning', { text })
+    onReasoning: (text: string) => {
+      markFirstToken()
+      reasoning = text
+      // 与 DSH reasoning-delta 对齐：只发送新增片段，渲染层累加。
+      if (text.length < reasoningEmittedLen) {
+        reasoningEmittedLen = 0
+        this.fire('assistant/reasoning', { text: '', reset: true })
+      }
+      if (text.length > reasoningEmittedLen) {
+        const delta = text.slice(reasoningEmittedLen)
+        reasoningEmittedLen = text.length
+        this.fire('assistant/reasoning', { text: delta, delta: true })
+      }
         },
         onToolCalls: (calls: any[]) => {
           markFirstToken()
@@ -556,15 +584,18 @@ class RendererAgent {
             arguments: parseToolArgs(c?.arguments ?? c?.function?.arguments),
           })).filter((c) => c.name)
         },
-        onToolCallArgs: (callId: string, name: string, argsFragment: string) => {
-          markFirstToken()
-          const id = String(callId || '')
-          if (id) {
-            const prev = this.streamedArgs.get(id) || ''
-            const frag = String(argsFragment || '')
-            this.streamedArgs.set(id, frag.length > prev.length && frag.startsWith(prev) ? frag : prev + frag)
-          }
-          this.fire('agent/tool-args', { callId, name, argsFragment })
+    onToolCallArgs: (callId: string, name: string, argsFragment: string) => {
+      markFirstToken()
+      const id = String(callId || '')
+      const frag = String(argsFragment || '')
+      let delta = frag
+      if (id) {
+        const prev = this.streamedArgs.get(id) || ''
+        const snapshot = frag.length > prev.length && frag.startsWith(prev)
+        this.streamedArgs.set(id, snapshot ? frag : prev + frag)
+        delta = snapshot ? frag.slice(prev.length) : frag
+      }
+      if (delta) this.fire('agent/tool-args', { callId, name, argsFragment: delta })
         },
         onComplete: (c: string, metadata?: any) => {
           if (c !== undefined && c !== null) content = c
@@ -845,12 +876,18 @@ class RendererAgentTransport {
     return agent.toStateView()
   }
 
-  async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
-    const agent = this.sessions.get(id)
-    if (!agent) return { applied: false, policy: normalizeToolPolicy(policy) ?? null }
-    const stored = agent.setToolPolicy(policy)
-    return { applied: true, policy: stored ?? null }
-  }
+async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
+  const agent = this.sessions.get(id)
+  if (!agent) return { applied: false, policy: normalizeToolPolicy(policy) ?? null }
+  const stored = agent.setToolPolicy(policy)
+  return { applied: true, policy: stored ?? null }
+}
+
+async setPermission(id: string, permission: { sandboxMode?: string; approvalPolicy?: string }): Promise<{ applied: boolean; permission: { sandboxMode: string; approvalPolicy: string } | null }> {
+  const agent = this.sessions.get(id)
+  if (!agent) return { applied: false, permission: null }
+  return { applied: true, permission: agent.setPermission(permission) }
+}
 
   async toolStatus(request: AgentToolStatusRequest): Promise<AgentToolStatus> {
     const live = request.agentId ? this.sessions.get(request.agentId) : undefined

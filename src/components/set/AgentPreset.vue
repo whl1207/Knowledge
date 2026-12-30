@@ -756,9 +756,10 @@ const presetIcon = (p: any): string =>
       : p?.id === BUILTIN_AGENT_PRESET_IDS.ptc ? 'fa-file-code-o'
         : p?.id === BUILTIN_AGENT_PRESET_IDS.plugin ? 'fa-puzzle-piece'
           : p?.id === BUILTIN_AGENT_PRESET_IDS.pi ? 'fa-terminal'
-            : p?.id === BUILTIN_AGENT_PRESET_IDS.dsh ? 'fa-cubes'
-              : p?.id === BUILTIN_AGENT_PRESET_IDS.codex ? 'fa-window-maximize'
-                : p?.id === BUILTIN_AGENT_PRESET_IDS.skillDesigner ? 'fa-book'
+: p?.id === BUILTIN_AGENT_PRESET_IDS.dsh ? 'fa-cubes'
+: p?.id === BUILTIN_AGENT_PRESET_IDS.codex ? 'fa-window-maximize'
+: p?.id === BUILTIN_AGENT_PRESET_IDS.video ? 'fa-video-camera'
+: p?.id === BUILTIN_AGENT_PRESET_IDS.skillDesigner ? 'fa-book'
                   : p?.id === BUILTIN_AGENT_PRESET_IDS.designer ? 'fa-magic'
                     : 'fa-user'
 

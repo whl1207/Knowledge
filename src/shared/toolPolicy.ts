@@ -8,6 +8,7 @@
  *
  * 纯函数集中在这里，主进程 Agent 循环、渲染层 Agent 循环、聊天存档与右侧栏共用同一套语义。
  */
+import { expandLegacyToolNames } from './toolNames'
 
 export interface ToolPolicy {
   /** 只允许这些工具；缺省 = 不按白名单收窄。空数组表示本层不允许任何工具。 */
@@ -18,15 +19,7 @@ export interface ToolPolicy {
 
 function normalizeNames(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const raw of value) {
-    const name = String(raw ?? '').trim()
-    if (!name || seen.has(name)) continue
-    seen.add(name)
-    out.push(name)
-  }
-  return out
+  return expandLegacyToolNames(value)
 }
 
 /** 归一化存档 / IPC 传入的掩码；空对象与空 deny 归一为 undefined（= 无临时限制）。 */

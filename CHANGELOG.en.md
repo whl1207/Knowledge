@@ -7,11 +7,22 @@
 
 ---
 
+## 2026-12-31
+
+### Changed
+
+- **Voice & media tools**: the `tts` tool is split into `tts_speak` (direct playback without writing a file) and `tts_save` (saves an audio file), and `image_generate` now lives in the Voice & Media tool group.
+- **Step timing**: fixed cancelled or interrupted steps leaving stale running units that made multiple timers grow together; historical and completed steps now stay frozen while only the active step counts.
+- **Live thinking steps**: fixed thought units staying on an early snapshot after their content was updated (for example showing only “12 chars Both voices”); the summary and character count now keep advancing.
+- **Process fold rows**: titles in process fold rows stay on one line during live thinking, with overflow truncated by an ellipsis.
+
 ## 2026-12-30
 
 ### Added
 
 - **Temporary tool switches**: a new Tools tab in the right sidebar lets you temporarily disable or restore tools within the current base set per chat, with one-click reset; changes apply at the next model step and do not start a new session.
+- **Video Production Agent and TTS tool**: a new built-in Video Production Agent preset makes videos with local rendering tools, checks previews and delivers the final file; agents can use the `tts` tool to generate audio files or play previews with the current speech settings, and local browser/system speech reports that it cannot export files and asks for another engine.
+- **Image generation tool**: agents can call the existing image service through `image_generate` for text-to-image or editing with up to three reference images; results are saved to the workspace for use as video assets or covers.
 - **Inline HTML visualizations**: agents can write charts or dashboards directly into the current session log and place them inline in the reply with a marker, with chunked generation progress, sandboxed rendering, on-demand loading and theme adaptation, without using workspace files; a complete visualization is no longer followed by a redundant text recap, the old duplicate generating placeholder is removed, and the live HTML character count now updates correctly instead of staying at 0 while arguments stream.
 - **Legacy dashboard migration**: inline HTML charts previously generated as workspace files are imported into the session log when an old chat is opened, while the original files are left in place.
 - **Visualization card export**: use "Export Visualization" in the shared message context menu to choose "Export as Image" or "Export as HTML"; images keep the current theme and the page's rendered content (including Canvas charts), standalone HTML opens directly in a browser, and the card height now shrinks to its content instead of leaving trailing whitespace.
@@ -26,7 +37,7 @@
 - **Visualize enabled by default in Normal mode**: Normal mode's default tools already include visualize; existing profiles with a saved tool whitelist missing it get a one-time migration on startup (it can still be turned off in Tool Management afterwards).
 - **Export message as Markdown**: the desktop app now uses a Save As dialog and reports the saved location, removes export metadata from the Markdown, and saves interactive charts as standalone HTML files linked at their positions in the reply.
 - **Table column widths**: the Markdown reader and Word export now keep a readable width for short label columns and distribute the remaining width to long text columns.
-- **Context window detection**: custom sources now read the real model window (for example 262144) from the active source, and agents probe before their first run instead of falling back to 128K.
+- **Context window detection**: custom sources now read the real model window (for example 262144) from the active source, and agents probe before their first run instead of falling back to 128K; the context ring tooltip now breaks down system prompt, tool definitions and messages, and a Continue turn keeps the last real usage until new usage arrives instead of dropping sharply.
 - **Automatic output cap fitting**: manual max-token configuration has been removed from model settings; each request now fits its output cap to the remaining model context (built-in ceiling 256000), and truncated replies keep generated reasoning and offer to continue.
 - **Continuation cap after truncation**: fixed the next request's output cap being accidentally lowered to 32768 after a truncated step; the continuation boost now only raises smaller caps and never reduces the unified 256000 default.
 - **Markdown reading position**: refreshing or reloading the same file now keeps the current scroll position; switching files still starts from the top.
@@ -34,7 +45,8 @@
 - **Bundled emoji font**: packaged Noto Color Emoji for Linux (including UOS) and enabled font fallbacks in chat messages, the Markdown reader, Mermaid charts and HTML visualizations so emoji icons render instead of appearing blank.
 - **Thinking fold scrolling**: expanding or collapsing live thinking or tool steps now preserves the chat scroll position—staying pinned to the bottom when following, and not jumping back when reading older messages; assistant narration stays visible while the steps between narration fold by the current policy with DSH-style activity titles and duration, and whole-turn folds are gone for both running and completed turns.
 - **Narrow layout**: the width breakpoint drops from 640px to 480px so the chat list and conversation sit side by side again when there is enough room; when the chat list and right sidebar are both open but space is insufficient, the right sidebar automatically becomes a full-content overlay instead of being clipped, while the app top bar and side navigation stay visible; the right sidebar now opens at its minimum width by default, while widths dragged by the user are still saved per chat.
-- **Live thinking step updates**: a running collapsed thinking step now shows the latest complete paragraph and a live character count, while expanding it shows the full streaming reasoning; the whole long thought is no longer stuffed into the collapsed summary, so the UI no longer looks frozen.
+- **Step display policies**: compact, standard, detailed and verbose again control the running window, step grouping, default expansion and reasoning previews; standard/detailed show the current command, path or thinking summary in running group titles, compact hides settled reasoning previews, and manual toggles still take priority.
+- **Permission changes while running**: permissions can be switched during an agent run; the active session uses the latest sandbox and approval policy from its next tool call onward, and propagates them to subagents without rebuilding the session.
 - **Long-task reliability**: when a lowered context-fitted output cap truncates a reply it is discarded, history is compacted and the step retried; goals pause automatic rounds on output-cap endings, and compatible sources replay prior reasoning to avoid rethinking from scratch.
 - **Agent progress updates**: agents now give a 1–2 sentence update before starting and at natural checkpoints.
 - **Run Agent button**: the composer's agent-mode execute button now uses a send icon instead of a play icon.

@@ -175,6 +175,8 @@ interface McpAgentRun {
   task: string
   status: RunStatus
   output: string
+  /** 当前 step 的思考全文；主进程事件是增量片段（delta），这里累加后给 MCP 插件。 */
+  reasoningText: string
   error?: string
   startedAt: number
   endedAt?: number
@@ -309,23 +311,33 @@ function trackAgentRun(run: McpAgentRun): void {
     const p: any = ev.payload || {}
     if (ev.type === 'agent/turn-start') {
       run.turn = Number(p.turn) || run.turn
+      run.reasoningText = ''
       pushRunEvent(run, 'turn_start', { turn: run.turn })
     }
     if (ev.type === 'agent/step-start') {
       run.turn = Number(p.turn) || run.turn
       run.step = Number(p.step) || run.step
+      run.reasoningText = ''
       pushRunEvent(run, 'step_start', { turn: run.turn, step: run.step })
     }
-    if (ev.type === 'assistant/reasoning' && p.text) {
-      pushRunEvent(run, 'reasoning', { text: String(p.text).slice(0, 1500) })
-      upsert({
-        id: `reasoning-${run.turn}-${run.step}`,
-        status: 'running',
-        stepType: 'reasoning',
-        description: 'reasoning',
-        result: String(p.text).slice(0, 8000),
-        startTime: Date.now(),
-      })
+    if (ev.type === 'assistant/reasoning') {
+      const text = String(p.text || '')
+      if (p.reset === true) run.reasoningText = ''
+      else if (p.delta === true) run.reasoningText += text
+      else run.reasoningText = text
+      if (run.reasoningText) {
+        pushRunEvent(run, 'reasoning', { text: run.reasoningText.slice(0, 1500) })
+        const id = `reasoning-${run.turn}-${run.step}`
+        const prev = run.units[run.unitById.get(id) ?? -1]
+        upsert({
+          id,
+          status: 'running',
+          stepType: 'reasoning',
+          description: 'reasoning',
+          result: run.reasoningText.slice(0, 8000),
+          startTime: prev?.startTime || Date.now(),
+        })
+      }
     }
     if (ev.type === 'assistant/chunk') {
       const id = `content-${run.turn}-${run.step}`
@@ -340,6 +352,20 @@ function trackAgentRun(run: McpAgentRun): void {
       })
     }
     if (ev.type === 'assistant/message') {
+      if (typeof p.reasoning === 'string' && p.reasoning) {
+        run.reasoningText = p.reasoning
+        const id = `reasoning-${run.turn}-${run.step}`
+        const prev = run.units[run.unitById.get(id) ?? -1]
+        upsert({
+          id,
+          status: 'success',
+          stepType: 'reasoning',
+          description: 'reasoning',
+          result: p.reasoning.slice(0, 8000),
+          startTime: prev?.startTime || Date.now(),
+          endTime: Date.now(),
+        })
+      }
       if (p.content) {
         upsert({
           id: `content-${run.turn}-${run.step}`,
@@ -625,6 +651,7 @@ async function startRun(args: any): Promise<any> {
     task,
     status: 'queued',
     output: '',
+    reasoningText: '',
     startedAt: Date.now(),
     promise: Promise.resolve(),
     units: [],

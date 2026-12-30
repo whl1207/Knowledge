@@ -12,6 +12,7 @@
 import { AGENT_TOOL_REGISTRY, type AgentToolInfo } from '@/services/agentSkills'
 import { getPluginToolNames, pluginToolsRevision } from '@/lib/agent/capabilities'
 import { pluginDisplayName, pluginToolScopes } from '@/lib/plugin/runtime'
+import { expandLegacyToolNames } from '@/shared/toolNames'
 
 /** 工具行：静态注册表项，或插件提供的工具（后者带来源标签） */
 export type WhitelistToolRow = AgentToolInfo & { srcKind?: 'plugin'; srcLabel?: string }
@@ -72,7 +73,7 @@ export function computeEnabledTools(
   if (!Array.isArray(stored)) {
     return new Set(rows.filter((t) => !t.srcKind && (t.defaultEnabled || t.alwaysOn)).map((t) => t.name))
   }
-  const valid = (stored as unknown[]).filter((n): n is string => typeof n === 'string').filter((n) => rows.some((t) => t.name === n))
+  const valid = expandLegacyToolNames(stored as unknown[]).filter((n) => rows.some((t) => t.name === n))
   const alwaysOn = rows.filter((t) => t.alwaysOn).map((t) => t.name)
   return new Set([...valid, ...alwaysOn])
 }

@@ -17,6 +17,7 @@ import type { FileSortKey } from '@/lib/knowFile/fileSort'
 import { DEFAULT_AGENT_MAX_STEPS, normalizeAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { ensureBuiltinAgentPresets, refreshBuiltinAgentPresets, builtinPresetDefaultsFromStore, BUILTIN_PRESET_CAPABILITY_MIGRATION_VERSION } from '@/shared/builtinAgentPresets'
 import { migratePresetToolBundles, syncCapabilityBooleans } from '@/lib/agent/capabilities'
+import { expandLegacyToolNames } from '@/shared/toolNames'
 import { normalizeWebSearchConfig, newWebSearchCustomSource, toCustomProviderId, type WebSearchConfig, type WebSearchCustomSource } from '@/shared/webSearch'
 import { normalizeWebFetchConfig, type WebFetchConfig, type WebFetchChannelId } from '@/shared/webFetch'
 import { BROWSER_SEARCH_ENGINES, DEFAULT_BROWSER_SEARCH_ENGINE } from '@/shared/browserSearch'
@@ -2720,6 +2721,12 @@ compactRoute: null as { provider: string; customSourceId?: number; model: string
                     needPersist = true
                 }
                 try { localStorage.setItem('aikm-agent-tools-visualize-v1', '1') } catch { /* 忽略 */ }
+            }
+
+            // 旧 `tts` 工具拆成直接播报与保存文件后，旧全局白名单一次展开成两个新工具。
+            if (Array.isArray(this.agentTools) && this.agentTools.includes('tts')) {
+                this.agentTools = expandLegacyToolNames(this.agentTools)
+                needPersist = true
             }
 
             // 迁移结果统一落盘（此时 llmSourceStatus / llmDisabledSources 已读入内存，不会被覆盖）

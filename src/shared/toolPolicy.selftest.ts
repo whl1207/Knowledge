@@ -35,6 +35,9 @@ export function runToolPolicySelfTest(): ToolPolicyCase[] {
     deny: ['write_file', 'write_file'],
   })) === JSON.stringify({ allow: ['read_file', 'shell'], deny: ['write_file'] }))
   add('归一化：空 allow 有明确语义（全部不允许）', JSON.stringify(normalizeToolPolicy({ allow: [] })) === JSON.stringify({ allow: [] }))
+  add('归一化：旧 tts 掩码展开为播报与保存两个新工具',
+    JSON.stringify(normalizeToolPolicy({ allow: ['tts'] })) === JSON.stringify({ allow: ['tts_speak', 'tts_save'] })
+      && JSON.stringify(applyToolPolicy(['read_file', 'tts_speak', 'tts_save'], { deny: ['tts'] })) === JSON.stringify(['read_file']))
   add('相等：顺序 / 空白归一后相等', toolPoliciesEqual(
     { allow: ['read_file', 'read_file'], deny: [' shell '] },
     { allow: ['read_file'], deny: ['shell'] },

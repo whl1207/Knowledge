@@ -46,6 +46,29 @@ export function runToolBundlesSelfTest(): ToolBundlesCase[] {
   add('迁移幂等（再次调用不改动）', migrateCapsToToolBundles(caps) === false)
   add('custom 模式不迁移', migrateCapsToToolBundles({ toolMode: 'custom', enabledTools: ['read_file'] }) === false)
 
+  // ---- 1b) 旧 tts 拆分与旧 image 能力域合并的兼容 ----
+  const legacyTts: any = { enabledTools: ['tts'] }
+  add('旧 tts 预设迁移后保留语音能力',
+    migrateCapsToToolBundles(legacyTts) === true
+      && autoToolsOf(legacyTts).includes('tts_speak')
+      && autoToolsOf(legacyTts).includes('tts_save')
+      && !autoToolsOf(legacyTts).includes('image_generate'),
+    autoToolsOf(legacyTts).join(','))
+  const legacyImage: any = { toolMode: 'auto', toolBundles: ['image'], toolOverrides: {} }
+  add('只选旧 image 组的预设迁移后仍只保留 image_generate',
+    migrateCapsToToolBundles(legacyImage) === true
+      && legacyImage.toolBundles.includes('media')
+      && autoToolsOf(legacyImage).join(',') === 'image_generate',
+    autoToolsOf(legacyImage).join(','))
+  const legacyMedia: any = { toolMode: 'auto', toolBundles: ['media'], toolOverrides: { exclude: ['tts'] } }
+  add('旧 tts 的单工具关闭迁移为同时关闭播报与保存',
+    migrateCapsToToolBundles(legacyMedia) === true
+      && !autoToolsOf(legacyMedia).includes('tts_speak')
+      && !autoToolsOf(legacyMedia).includes('tts_save')
+      && (legacyMedia.toolOverrides?.exclude || []).includes('tts_speak')
+      && (legacyMedia.toolOverrides?.exclude || []).includes('tts_save'),
+    JSON.stringify(legacyMedia.toolOverrides))
+
   // ---- 2) 单工具覆盖：关掉包内工具、打开包外工具 ----
   const solo: any = { toolMode: 'auto', toolBundles: ['files'], toolOverrides: {} }
   add('files 包默认包含 read_file / write_file',

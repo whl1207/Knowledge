@@ -39,6 +39,8 @@ interface AgentTransport {
   setPlanMode?(id: string, enabled: boolean): Promise<{ enabled: boolean }>
   /** 更新聊天级临时工具掩码（返回是否应用到活跃会话） */
   setToolPolicy?(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy?: ToolPolicy | null }>
+  /** 运行中原地更新会话权限（沙箱 + 审批策略） */
+  setPermission?(id: string, permission: { sandboxMode?: string; approvalPolicy?: string }): Promise<{ applied: boolean; permission?: { sandboxMode?: string; approvalPolicy?: string } | null }>
   /** 当前基础工具集的条件可用性 */
   toolStatus?(request: AgentToolStatusRequest): Promise<AgentToolStatus>
   subagents?(id: string): Promise<import('@/shared/subagentCatalog').SubagentCatalogSnapshot>
@@ -324,8 +326,8 @@ class AgentBridge {
   /** 后台 MCP 会话：不把流式事件投影进渲染层，切到该会话时再恢复。 */
   private mutedSessions = new Set<string>()
   private unsub: (() => void) | null = null
-  /** 工具参数流式节流（长内容写入时合并通知，避免每 chunk 全量重渲染卡顿） */
-  private toolArgsTimer: ReturnType<typeof setTimeout> | null = null
+  /** 工具参数流式节流：每个会话独立合并通知（50ms），避免多会话互相顶替，也避免每 chunk 全量重渲染卡顿 */
+  private toolArgsTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** 正文/思考流式通知合并：每帧最多一次，避免 100 tok/s 时每条 chunk 都投影整轮步骤。 */
   private streamNotifyTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** 传输层解析结果（避免每事件都探测 window） */
@@ -540,13 +542,27 @@ class AgentBridge {
    * 更新聊天级临时工具掩码。Agent 不在内存 / 当前传输层不支持时返回 applied=false，
    * 不抛错：调用方已经把它保存到聊天存档，下一次创建 / 恢复会话会携带。
    */
-  async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
-    const transport = this.transportOrNull()
-    const normalized = normalizeToolPolicy(policy) ?? null
-    if (!transport?.setToolPolicy) return { applied: false, policy: normalized }
-    const res = await transport.setToolPolicy(id, normalized)
-    return { applied: res?.applied === true, policy: normalizeToolPolicy(res?.policy) ?? null }
-  }
+async setToolPolicy(id: string, policy: ToolPolicy | null): Promise<{ applied: boolean; policy: ToolPolicy | null }> {
+  const transport = this.transportOrNull()
+  const normalized = normalizeToolPolicy(policy) ?? null
+  if (!transport?.setToolPolicy) return { applied: false, policy: normalized }
+  const res = await transport.setToolPolicy(id, normalized)
+  return { applied: res?.applied === true, policy: normalizeToolPolicy(res?.policy) ?? null }
+}
+
+/**
+ * 运行中更新会话权限。调用方已经把选择写入聊天存档；这里只负责让活跃会话立刻用新值。
+ * Agent 不在内存 / 当前传输层不支持时返回 applied=false，不抛错。
+ */
+async setPermission(
+  id: string,
+  permission: { sandboxMode?: string; approvalPolicy?: string },
+): Promise<{ applied: boolean; permission: { sandboxMode?: string; approvalPolicy?: string } | null }> {
+  const transport = this.transportOrNull()
+  if (!transport?.setPermission) return { applied: false, permission: null }
+  const res = await transport.setPermission(id, permission)
+  return { applied: res?.applied === true, permission: res?.permission ?? null }
+}
 
   /** 查询工具状态；传输层不支持时返回 null（调用方展示降级 / 不支持说明）。 */
   async toolStatus(request: AgentToolStatusRequest): Promise<AgentToolStatus | null> {
@@ -629,11 +645,17 @@ class AgentBridge {
   private notify(id: string): void {
     // 立即通知（assistant/message、step 边界、idle 等）要取消尚未执行的流式合并通知，
     // 否则同一帧内会先收到最终状态、再收到旧帧，造成“后台已进入下一步，前台还在流式”的错觉。
-    const pending = this.streamNotifyTimers.get(id)
-    if (pending) {
-      clearTimeout(pending)
-      this.streamNotifyTimers.delete(id)
-    }
+  const pending = this.streamNotifyTimers.get(id)
+  if (pending) {
+    clearTimeout(pending)
+    this.streamNotifyTimers.delete(id)
+  }
+  // 同样的节流合并：立即通知时取消工具参数的延迟通知，避免旧帧稍后再触发一次。
+  const pendingArgs = this.toolArgsTimers.get(id)
+  if (pendingArgs) {
+    clearTimeout(pendingArgs)
+    this.toolArgsTimers.delete(id)
+  }
     const view = this.sessions.get(id)
     if (!view) return
     for (const listener of Array.from(this.listeners)) {
@@ -657,17 +679,33 @@ class AgentBridge {
 
   /** 工具参数流式节流通知：合并连续的 agent/tool-args 事件，避免长内容每 chunk 全量重渲染卡顿 */
   private scheduleToolArgsNotify(id: string): void {
-    if (this.toolArgsTimer) return
-    this.toolArgsTimer = setTimeout(() => {
-      this.toolArgsTimer = null
+    if (this.toolArgsTimers.has(id)) return
+    const timer = setTimeout(() => {
+      this.toolArgsTimers.delete(id)
       this.notify(id)
     }, 50)
+    this.toolArgsTimers.set(id, timer)
   }
 
   // ---------------- 事件投影 ----------------
 
   private lastStep(view: AgentSessionView): StepView | undefined {
     return view.steps[view.steps.length - 1]
+  }
+
+  /** 轮次结束时收口缺失 step/end 的步骤与工具，避免遗留 running 让计时器继续增长。 */
+  private settleOpenSteps(view: AgentSessionView, reason = ''): void {
+    const at = Date.now()
+    for (const step of view.steps || []) {
+      if (!step.endTime) step.endTime = at
+      for (const call of step.toolCalls || []) {
+        if (call.status !== 'running') continue
+        call.status = 'error'
+        if (!call.endTime) call.endTime = at
+        if (!call.error) call.error = reason === 'cancelled' ? '已取消' : '未返回结果'
+      }
+    }
+    view.awaitingTools = false
   }
 
   /**
@@ -704,6 +742,7 @@ class AgentBridge {
         view.status = ev.payload.status
         // turn 结束（idle）时清理挂起的提问 / 计划评审状态（取消、异常路径的兜底）
         if (ev.payload.status === 'idle') {
+          this.settleOpenSteps(view)
           view.pendingQuestion = null
           view.pendingPlanReview = null
         }
@@ -736,6 +775,9 @@ class AgentBridge {
         view.noticeKind = undefined
         view.turnTruncated = false
         view.lastError = undefined
+        break
+      case 'agent/turn-end':
+        this.settleOpenSteps(view, String(ev.payload.reason || ''))
         break
       case 'agent/step-start':
         view.step = ev.payload.step
@@ -797,23 +839,37 @@ class AgentBridge {
         deferNotify = true
         break
       }
-      case 'assistant/reasoning': {
-        const s = this.lastStep(view)
-        if (s) s.reasoning = ev.payload.text
-        deferNotify = true
+  case 'assistant/reasoning': {
+    const s = this.lastStep(view)
+    if (s) {
+      if (ev.payload.reset === true) s.reasoning = ''
+      else if (ev.payload.delta === true) s.reasoning = (s.reasoning || '') + String(ev.payload.text || '')
+      else s.reasoning = ev.payload.text
+    }
+    deferNotify = true
         // 事件队列：推理全量文本快照（切分思考段用）。仅服务端搜索会话入队——
         // 普通智能体推理由 useAgentRun 的 projectSteps 聚合思考单元按 step 顺序展示；
         // 入队会触发搜索专用的思考段切分，导致思考框错序/重复/封口覆盖。
-        if (view.serverSearch) {
-          view.searchEvents.push({ kind: 'reasoning', at: Date.now(), text: String(ev.payload.text || ''), len: String(ev.payload.text || '').length })
-        }
+    if (view.serverSearch) {
+      // 事件本身是增量片段；服务端搜索的思考段消费方按「全量快照 + 长度游标」切分，
+      // 这里用 bridge 已累加的完整文本入队，避免把每次 delta 当成独立段落。
+      const full = s?.reasoning || ''
+      if (full) {
+        view.searchEvents.push({ kind: 'reasoning', at: Date.now(), text: full, len: full.length })
+      }
+    }
         break
       }
       case 'assistant/message': {
         const s = this.lastStep(view)
-        if (s) {
-          s.content = ev.payload.content
-          s.stream = ''
+    if (s) {
+      s.content = ev.payload.content
+      s.stream = ''
+      // 思考事件是节流广播的；每步结束用 assistant/message 里的完整文本兜底同步一次，
+      // 防止渲染层在长思考期间只显示到前面几个字。
+      if (typeof (ev.payload as any).reasoning === 'string') {
+        s.reasoning = (ev.payload as any).reasoning
+      }
           // 助手消息携带的工具调用先登记进步骤（tool/call 事件到达时按 callId 更新状态），
           // 保证工具名即使工具事件延迟/缺失也能显示
           const calls: any[] = Array.isArray((ev.payload as any).toolCalls) ? (ev.payload as any).toolCalls : []

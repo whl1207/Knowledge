@@ -263,6 +263,8 @@ export interface AgentControl {
   dispose(): Promise<void>
   /** 更新聊天级临时工具掩码；下一模型 step 生效，不改变会话签名。 */
   setToolPolicy?(policy: ToolPolicy | null): ToolPolicy | undefined
+  /** 运行中原地更新会话权限（沙箱 + 审批策略；下一次工具调用生效） */
+  setPermission?(update: { sandboxMode?: string; approvalPolicy?: string } | null): { sandboxMode: string; approvalPolicy: string }
   /** 追加一层可撤销的运行时工具掩码（供子代理 / 插件 / 编排临时限制使用）。 */
   restrictTools?(policy: ToolPolicy): () => void
 }
@@ -308,7 +310,7 @@ export type AgentEventType =
   | 'agent/step-end'
   | 'agent/inbox'
   | 'assistant/chunk'
-  | 'assistant/reasoning' // 思维链流式增量（reasoning_text.delta，全量累积文本）
+  | 'assistant/reasoning' // 思维链流式增量（DSH 风格 reasoning-delta；delta=true 时 text 为新增片段）
   | 'assistant/message'
   | 'tool/call'
   | 'tool/result'
@@ -399,8 +401,13 @@ export interface AgentEventMap {
   }
   'agent/inbox': { pending: number }
   'assistant/chunk': { content: string }
-  'assistant/reasoning': { text: string }
-  'assistant/message': { content: string; toolCalls?: Array<{ id: string; name: string; arguments: any }> }
+  /**
+   * 思维链流式事件。`delta: true` 时 text 是新增片段，渲染层累加；
+   * `reset: true` 表示清空当前 step 已显示的思考（模型重试 / 新尝试）；
+   * 兼容旧事件：既没有 delta 也没有 reset 时，text 视为完整累积文本。
+   */
+  'assistant/reasoning': { text: string; delta?: boolean; reset?: boolean }
+  'assistant/message': { content: string; toolCalls?: Array<{ id: string; name: string; arguments: any }>; reasoning?: string }
   'tool/call': { callId: string; name: string; args: any; /** 参数解析失败（畸形/被截断）：已回退到错误提示，不再执行工具 */ argsParseFailed?: boolean; startedAt?: number }
   /** preview：UI 专用差异预览（不进模型上下文，见 ToolResult.preview） */
   'tool/result': { callId: string; name: string; ok: boolean; value?: any; error?: string; preview?: any; startedAt?: number; endedAt?: number; durationMs?: number }

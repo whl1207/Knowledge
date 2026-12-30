@@ -14,6 +14,7 @@ import {
   isResultFirstTool,
   normalizeStepCollapseTiming,
   normalizeStepDetailMode,
+  resolveLiveStepMode,
   shouldFoldTurn,
   stepDisplayPolicy,
 } from './stepDisplay'
@@ -48,6 +49,19 @@ export function runStepDisplaySelfTest(): StepDisplayCase[] {
   add('标准档：卡片默认折叠', standard.defaultExpanded === false)
   add('详细档：卡片默认展开', detailed.defaultExpanded === true && detailed.foldCompletedTurns === true)
   add('完全展开：不折叠、默认展开', !verbose.foldCompletedTurns && verbose.defaultExpanded === true)
+  add('分组策略：简洁/标准全部分组，详细仅历史分组，完全展开不分组',
+    compact.stepGrouping === 'collapsed'
+      && standard.stepGrouping === 'collapsed'
+      && detailed.stepGrouping === 'history'
+      && verbose.stepGrouping === 'none')
+  add('运行中组标题细节：标准/详细显示，简洁/完全展开隐藏',
+    !compact.liveProcessDetail && standard.liveProcessDetail
+      && detailed.liveProcessDetail && !verbose.liveProcessDetail)
+  add('运行中默认：简洁只显示当前步骤，标准/详细/完全展开显示完整窗口',
+    resolveLiveStepMode('auto', 'compact') === 'current'
+      && resolveLiveStepMode('auto', 'standard') === 'all'
+      && resolveLiveStepMode('auto', 'detailed') === 'all'
+      && resolveLiveStepMode('auto', 'verbose') === 'all')
   add('差异优先：简洁/标准/详细开，完全展开关', compact.diffFirst && standard.diffFirst && detailed.diffFirst && !verbose.diffFirst)
   add('结果优先：标准/详细开，完全展开关（参数与结果都显示）', standard.resultFirst && detailed.resultFirst && !verbose.resultFirst)
 

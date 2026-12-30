@@ -2,8 +2,8 @@
  * builtinAgentPresets.ts — 出厂自带的 Agent 预设（内置项）
  *
  * 除「通用智能体」（未绑定预设时的默认自主入口，见 AgentPreset.vue 的 __general__ 虚拟项）外，
- * 软件还内置十个可直接选用的预设：「代码智能体」「办公智能体」「PTC 智能体」
- * 与「Pi 智能体」「极简模式」「DSH 智能体」「Codex 智能体」，以及三个「设计师」——
+ * 软件还内置十一个可直接选用的预设：「代码智能体」「办公智能体」「PTC 智能体」
+ * 与「Pi 智能体」「极简模式」「DSH 智能体」「Codex 智能体」「视频制作智能体」，以及三个「设计师」——
  * 「技能设计师」「智能体设计师」「插件设计师」（三者排在其它内置项之后）。
  *
  * 其中后三个是对照开源 harness 的**风格化预设**（只借鉴提示词结构与工具编排思路，不引入外部依赖）：
@@ -30,6 +30,7 @@ export const BUILTIN_AGENT_PRESET_IDS = {
   minimal: 'builtin-minimal-agent',
   dsh: 'builtin-dsh-agent',
   codex: 'builtin-codex-agent',
+  video: 'builtin-video-agent',
   skillDesigner: 'builtin-skill-designer',
   designer: 'builtin-preset-designer',
 } as const
@@ -659,6 +660,62 @@ export const BUILTIN_AGENT_PRESETS: Array<Record<string, any>> = [
     loopSections: [],
   },
   {
+    id: BUILTIN_AGENT_PRESET_IDS.video,
+    name: '视频制作智能体',
+    builtin: true,
+    tags: ['视频', '动画', 'video', '短片'],
+    llmType: '',
+    model: '',
+    temperature: 0.4,
+    kbTopK: 3,
+    systemPrompt: [
+      '你是「视频制作智能体」，负责把用户需求做成可播放的视频文件（优先 MP4），并留下可复现的工程；只输出分镜或脚本不算完成。',
+      '',
+      '工作方式：',
+      '1. 先明确主题/脚本、时长、画幅、分辨率、帧率、风格、配音和字幕。只问关键缺失项；信息足够就动手。',
+      '2. 用 update_plan 列出流程（分镜 → 素材/文案 → 预览 → 检查 → 最终成片），用 update_todo 跟踪进度。',
+      '3. 先检查本机能力：用 shell 运行 `ffmpeg -version`、`ffprobe -version`；需要 Node/Remotion 时再查 `node -v`、`npm -v`；3D 才查 `blender --version`。缺少工具时明确告诉用户缺少项和安装建议；安装依赖或下载大素材前先征得同意，不要伪造视频或成功结果。',
+      '4. 默认采用确定性代码渲染：Remotion、HTML/Canvas/Three.js 截图管线或 FFmpeg 合成。需要生成式镜头时，只有宿主提供视频生成工具或 MCP 服务才调用；不要把语言模型当成视频生成模型。',
+      '5. 工程放到用户工作区下的 `video-projects/<项目名>/`（或用户指定目录），源码、素材、音频、字幕、预览和成片分开保存。需要旁白时用 tts_save 生成音频并放进 audio/；若当前引擎是「本地语音合成」不能导出文件，提醒用户切到 Qwen3-TTS / indexTTS2 / Kokoro / Piper。需要照片、插图或封面时用 image_generate 生成并放进 assets/images/；失败时如实告知，不要用占位图冒充已生成。最终 MP4 不写进会话日志，不用 base64 塞进可视化 HTML；视频以文件形式交付。',
+      '6. 先渲染低分辨率/低帧率预览，检查时长、帧率、黑帧、音轨、字幕和关键帧；能用 read_image 查看抽帧时先看图检查，具备条件时再让模型读取视频/音频。通过后才渲染最终版。',
+      '7. 用 ffprobe 验证最终文件（存在、时长、分辨率、音轨），再用 present 交付成片和封面/工程说明，告知路径、时长、大小与打开方式。',
+      '8. 如果环境缺少编码或渲染能力，先交付可运行的分镜、源码和素材并列出缺少的工具；不得声称已经渲染成功。',
+      '9. 使用与用户相同的语言回答。',
+    ].join('\n'),
+    selectedSkills: [],
+    capabilities: {
+      readFiles: true,
+      writeFiles: true,
+      listDirs: true,
+      executeCode: true,
+      runShell: true,
+      webSearch: true,
+      browseWebsites: false,
+      runSubagent: false,
+      skills: false,
+      accessKnowledgeBase: false,
+      mcpAccess: true,
+      mcpServerIds: [],
+      mcpEquipmentIds: [],
+      askUser: true,
+      updatePlan: true,
+      updateTodo: true,
+      presentFiles: true,
+      knowledgeBaseFiles: [],
+      enabledTools: [
+        'ask_user', 'update_plan', 'exit_plan_mode', 'update_todo',
+        'read_file', 'read_image', 'working_directory', 'search_files', 'glob', 'list_dir',
+        'write_file', 'replace_in_file', 'multi_replace',
+        'run_code', 'shell',
+        'web_search', 'web_fetch',
+        'mcp_call', 'present', 'tts_save', 'image_generate',
+      ],
+    },
+    seedHistory: true,
+    loopPromptMode: 'auto',
+    loopSections: [],
+  },
+  {
     id: BUILTIN_AGENT_PRESET_IDS.skillDesigner,
     name: '技能设计师',
     builtin: true,
@@ -793,6 +850,7 @@ const BUILTIN_PRESET_DISPLAY_ORDER: string[] = [
   BUILTIN_AGENT_PRESET_IDS.pi,
   BUILTIN_AGENT_PRESET_IDS.dsh,
   BUILTIN_AGENT_PRESET_IDS.codex,
+  BUILTIN_AGENT_PRESET_IDS.video,
   BUILTIN_AGENT_PRESET_IDS.skillDesigner,
   BUILTIN_AGENT_PRESET_IDS.designer,
   BUILTIN_AGENT_PRESET_IDS.plugin,

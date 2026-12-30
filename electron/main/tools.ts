@@ -56,6 +56,9 @@ import { computeEditDiff, makeEditDiffPreview, countTextLines, EDIT_DIFF_MAX_CHA
 import { toolResultBudgetForWindow } from '@/shared/toolResultBudget'
 import { applyToolPolicies } from '@/shared/toolPolicy'
 import { normalizeChatMode } from '@/shared/chatModes'
+import { TTS_AUDIO_EXTENSIONS, TTS_TOOL_MAX_TEXT_CHARS, ttsExtensionFor } from '@/shared/ttsOutput'
+import { IMAGE_TOOL_MAX_IMAGE_BYTES, IMAGE_TOOL_MAX_REF_BYTES, imageExtensionForMime } from '@/shared/imageTool'
+import { IMAGE_LIMITS } from '@/shared/imageContract'
 import { maxMcpGuardTimeoutMs, mcpToolAwareTimeoutMs } from '@/shared/mcpTimeout'
 import { isLanProtectedKbPath, normalizeLanKbPath } from '@/shared/lanSharing'
 import {
@@ -4984,6 +4987,8 @@ async function readImage(input: any, ctx: ToolExecutionContext): Promise<ToolRes
     ok: true,
     value: {
       path: rawPath,
+      // 供聊天步骤卡片的「打开」按钮定位（相对路径按执行时 cwd 解析后的绝对路径）
+      absPath: abs,
       mime,
       bytes: st.size,
       modelText: `图片：${rawPath}（${mime}，${Math.round(st.size / 1024)} KB）`,
@@ -5065,6 +5070,275 @@ async function exportWord(input: any, ctx: ToolExecutionContext): Promise<ToolRe
     return { ok: true, value: res && typeof res === 'object' ? res : { path: targetPath } }
   } catch (e: any) {
     return { ok: false, error: `Word 导出失败: ${e?.message || String(e)}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 语音合成（tts）
+//
+// 设置与引擎都在渲染层，所以主进程只负责：路径围栏、把结果写盘、返回文件信息。
+// 音频字节由渲染层一次合成后经 requestRendererTask 回传；不进入模型上下文。
+// ---------------------------------------------------------------------------
+
+/** 单次合成输出上限：防止异常长的音频撑爆 IPC 与内存（超出请拆段）。 */
+const TTS_TOOL_MAX_AUDIO_BYTES = 64 * 1024 * 1024
+
+/** 把用户/模型给的路径整理成带正确音频扩展名的绝对路径。 */
+function ttsOutputPath(rawPath: string, ext: string, ctx: ToolExecutionContext): string | null {
+  const extName = `.${ext}`
+  let raw = rawPath.trim()
+  if (!raw) raw = path.join('tts-audio', `tts-${Date.now()}${extName}`)
+  let abs = resolveWithinCwd(raw, ctx)
+  if (!abs) return null
+  try {
+    if (/[\\/]$/.test(raw) || (fs.existsSync(abs) && fs.statSync(abs).isDirectory())) {
+      return resolveWithinCwd(path.join(abs, `tts-${Date.now()}${extName}`), ctx)
+    }
+  } catch { /* 路径尚不可判定时按普通文件继续 */ }
+  const currentExt = path.extname(abs).toLowerCase()
+  if (!currentExt) return `${abs}${extName}`
+  const current = currentExt.slice(1)
+  // 引擎实际返回的格式才是事实：调用方写了错误的音频后缀时改成真实后缀，
+  // 避免把 WAV 字节写进 .mp3 文件；未知后缀则追加真实后缀。
+  if ((TTS_AUDIO_EXTENSIONS as readonly string[]).includes(current)) {
+    const same = current === ext || (ext === 'ogg' && current === 'opus')
+    return same ? abs : `${abs.slice(0, -currentExt.length)}${extName}`
+  }
+  return `${abs}${extName}`
+}
+
+function ttsReadInput(input: any): { text: string } | { error: string } {
+  const text = String(input?.text ?? '').trim()
+  if (!text) return { error: 'text（要合成的文本）不能为空' }
+  if (text.length > TTS_TOOL_MAX_TEXT_CHARS) {
+    return { error: `文本过长（${text.length} 字），单次上限 ${TTS_TOOL_MAX_TEXT_CHARS} 字；请按镜头/段落分批合成，再用 FFmpeg 拼接。` }
+  }
+  return { text }
+}
+
+async function requestTtsTask(agentId: string, payload: Record<string, any>): Promise<{ res: any } | { error: string }> {
+  try {
+    const res = await requestRendererTask(agentId, 'tts', payload, 540_000)
+    if (!res || typeof res !== 'object') return { error: '语音合成没有返回结果' }
+    return { res }
+  } catch (e: any) {
+    return { error: `语音合成失败：${e?.message || String(e)}` }
+  }
+}
+
+async function ttsSpeakTool(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const agentId = ctx.agentId
+  if (!agentId) return { ok: false, error: 'tts_speak 只能在智能体会话内使用' }
+  const checked = ttsReadInput(input)
+  if ('error' in checked) return { ok: false, error: checked.error }
+  const requested = await requestTtsTask(agentId, { action: 'speak', text: checked.text })
+  if ('error' in requested) return { ok: false, error: requested.error }
+  return {
+    ok: true,
+    value: {
+      action: 'speak',
+      spoken: true,
+      queued: requested.res.queued === true,
+      engine: String(requested.res.engine || ''),
+    },
+  }
+}
+
+async function ttsSaveTool(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const agentId = ctx.agentId
+  if (!agentId) return { ok: false, error: 'tts_save 只能在智能体会话内使用' }
+  const checked = ttsReadInput(input)
+  if ('error' in checked) return { ok: false, error: checked.error }
+  const text = checked.text
+  const voice = String(input?.voice ?? '').trim()
+  const lang = String(input?.lang ?? '').trim()
+  const speed = Number(input?.speed)
+  const sid = Number(input?.sid)
+  const payload: Record<string, any> = {
+    action: 'save',
+    text,
+    ...(voice ? { voice } : {}),
+    ...(lang ? { lang } : {}),
+    ...(Number.isFinite(speed) && speed > 0 ? { speed } : {}),
+    ...(Number.isFinite(sid) ? { sid } : {}),
+  }
+
+  const requested = await requestTtsTask(agentId, payload)
+  if ('error' in requested) return { ok: false, error: requested.error }
+  const res = requested.res
+
+  const mime = String(res.mime || 'audio/wav')
+  const format = String(res.format || '')
+  const ext = String(res.extension || ttsExtensionFor(mime, format)).toLowerCase()
+  const base64 = String(res.audioBase64 || '')
+  if (!base64) return { ok: false, error: '语音合成成功但音频内容为空' }
+  let bytes: Buffer
+  try { bytes = Buffer.from(base64, 'base64') } catch (e: any) {
+    return { ok: false, error: `音频编码无效：${e?.message || String(e)}` }
+  }
+  if (!bytes.length) return { ok: false, error: '语音合成结果为空音频' }
+  if (bytes.length > TTS_TOOL_MAX_AUDIO_BYTES) {
+    return { ok: false, error: `音频过大（${Math.round(bytes.length / 1024 / 1024)}MB，上限 ${TTS_TOOL_MAX_AUDIO_BYTES / 1024 / 1024}MB）；请把文本按段落拆成多次合成。` }
+  }
+
+  const abs = ttsOutputPath(String(input?.path ?? input?.output_path ?? ''), ext, ctx)
+  if (!abs) return { ok: false, error: '输出路径越界或非法；请使用工作区内的相对路径或用户明确指定的绝对路径' }
+  const policy = fileWritePolicyError(ctx, abs)
+  if ('error' in policy) return policy.error
+  const existed = fs.existsSync(abs)
+  if (existed && input?.overwrite !== true) {
+    return { ok: false, error: `音频文件已存在：${abs}。如需覆盖请传 overwrite=true，或换一个文件名/路径。` }
+  }
+  try {
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, bytes)
+    broadcastFileChanged(abs)
+  } catch (e: any) {
+    return { ok: false, error: `写入音频文件失败：${e?.message || String(e)}` }
+  }
+  return {
+    ok: true,
+    value: {
+      action: 'save',
+      path: abs,
+      bytes: bytes.length,
+      format: format || ext,
+      mime,
+      extension: ext,
+      engine: String(res.engine || ''),
+      chars: text.length,
+      ...(existed ? { overwritten: true } : {}),
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 生图（image_generate）
+//
+// 生图配置（服务地址 / 模型类型 / token）与 Gradio 队列客户端都在渲染层。
+// 主进程只做参考图读取、路径围栏与结果落盘；生成图片字节经渲染层任务回传。
+// ---------------------------------------------------------------------------
+
+const IMAGE_GENERATE_MAX_WAIT_MS = 900_000
+
+function imageToolSafeName(raw: unknown, fallback: string): string {
+  const base = path.basename(String(raw ?? '').trim()).replace(/[\\/:*?"<>|]/g, '_').replace(/\.(?:png|jpe?g|webp|gif|bmp)$/i, '').trim()
+  return base || fallback
+}
+
+function uniqueImagePath(dir: string, baseName: string, ext: string): string {
+  let target = path.join(dir, `${baseName}.${ext}`)
+  let n = 1
+  while (fs.existsSync(target)) {
+    target = path.join(dir, `${baseName}-${n}.${ext}`)
+    n += 1
+  }
+  return target
+}
+
+async function imageGenerateTool(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const agentId = ctx.agentId
+  if (!agentId) return { ok: false, error: 'image_generate 只能在智能体会话内使用' }
+  const prompt = String(input?.prompt ?? '').trim()
+  if (!prompt) return { ok: false, error: 'prompt（画面描述）不能为空' }
+
+  const rawRefs = Array.isArray(input?.reference_images) ? input.reference_images.map((v: any) => String(v || '').trim()).filter(Boolean) : []
+  if (rawRefs.length > IMAGE_LIMITS.maxRefs) {
+    return { ok: false, error: `参考图最多 ${IMAGE_LIMITS.maxRefs} 张（收到 ${rawRefs.length} 张）` }
+  }
+  const refs: Array<{ base64: string; mimeType: string; fileName: string }> = []
+  for (const raw of rawRefs) {
+    const abs = resolveWithinCwd(raw, ctx)
+    if (!abs) return { ok: false, error: `参考图路径越界或非法：${raw}` }
+    let buf: Buffer
+    try {
+      const st = fs.statSync(abs)
+      if (!st.isFile()) return { ok: false, error: `参考图不是普通文件：${raw}` }
+      if (st.size > IMAGE_TOOL_MAX_REF_BYTES) {
+        return { ok: false, error: `参考图过大（${Math.round(st.size / 1024 / 1024)}MB）：${raw}；单张上限 ${IMAGE_TOOL_MAX_REF_BYTES / 1024 / 1024}MB` }
+      }
+      buf = fs.readFileSync(abs)
+    } catch (e: any) {
+      return { ok: false, error: `读取参考图失败：${raw}（${e?.message || String(e)}）` }
+    }
+    const mime = sniffImageMime(buf)
+    if (!mime) return { ok: false, error: `参考图格式不支持（仅 PNG / JPEG / WebP / GIF）：${raw}` }
+    refs.push({ base64: buf.toString('base64'), mimeType: mime, fileName: path.basename(abs) })
+  }
+
+  const payload: Record<string, any> = {
+    prompt,
+    ...(String(input?.negative ?? '').trim() ? { negative: String(input.negative).trim() } : {}),
+    ...(Number.isFinite(Number(input?.width)) ? { width: Number(input.width) } : {}),
+    ...(Number.isFinite(Number(input?.height)) ? { height: Number(input.height) } : {}),
+    ...(Number.isFinite(Number(input?.steps)) ? { steps: Number(input.steps) } : {}),
+    ...(refs.length ? { reference: refs } : {}),
+    ...(Number.isFinite(Number(input?.timeout_ms)) ? { timeoutMs: Math.max(5000, Math.min(IMAGE_GENERATE_MAX_WAIT_MS, Number(input.timeout_ms))) } : {}),
+  }
+
+  let res: any
+  try {
+    res = await requestRendererTask(agentId, 'image_generate', payload, IMAGE_GENERATE_MAX_WAIT_MS + 10_000)
+  } catch (e: any) {
+    return { ok: false, error: `图片生成失败：${e?.message || String(e)}` }
+  }
+  if (!res || typeof res !== 'object') return { ok: false, error: '生图服务没有返回结果' }
+  const list: any[] = Array.isArray(res.images) ? res.images : []
+  if (!list.length) return { ok: false, error: '生图服务没有返回图片' }
+
+  const rawOutDir = String(input?.output_dir ?? input?.outputDir ?? '').trim() || 'generated-images'
+  const outDir = resolveWithinCwd(rawOutDir, ctx)
+  if (!outDir) return { ok: false, error: '输出目录越界或非法' }
+  try {
+    if (fs.existsSync(outDir) && !fs.statSync(outDir).isDirectory()) {
+      return { ok: false, error: `输出目录指向了已存在的文件：${outDir}` }
+    }
+  } catch { /* 稍后 mkdir 时报告 */ }
+  const baseName = imageToolSafeName(input?.file_name ?? input?.fileName, `image-${Date.now()}`)
+  const overwrite = input?.overwrite === true
+  const multiple = list.length > 1
+  const saved: Array<Record<string, any>> = []
+  const newlyCreated: string[] = []
+
+  try {
+    fs.mkdirSync(outDir, { recursive: true })
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i] || {}
+      const bytes = Buffer.from(String(item.base64 || ''), 'base64')
+      if (!bytes.length) throw new Error(`第 ${i + 1} 张图片为空`)
+      if (bytes.length > IMAGE_TOOL_MAX_IMAGE_BYTES) {
+        throw new Error(`第 ${i + 1} 张图片过大（${Math.round(bytes.length / 1024 / 1024)}MB，上限 ${IMAGE_TOOL_MAX_IMAGE_BYTES / 1024 / 1024}MB）`)
+      }
+      const mime = String(item.mime || 'image/png')
+      const ext = imageExtensionForMime(mime)
+      const stem = multiple ? `${baseName}-${i + 1}` : baseName
+      let target = path.join(outDir, `${stem}.${ext}`)
+      const existed = fs.existsSync(target)
+      if (existed && !overwrite) target = uniqueImagePath(outDir, stem, ext)
+      const policy = fileWritePolicyError(ctx, target)
+      if ('error' in policy) return policy.error
+      const willOverwrite = fs.existsSync(target)
+      fs.writeFileSync(target, bytes)
+      if (!willOverwrite) newlyCreated.push(target)
+      broadcastFileChanged(target)
+      saved.push({ path: target, bytes: bytes.length, mime, extension: ext })
+    }
+  } catch (e: any) {
+    // 只清理本次新建的文件；覆盖已有文件失败时不要误删用户原文件。
+    for (const p of newlyCreated) { try { fs.rmSync(p, { force: true }) } catch { /* 忽略 */ } }
+    return { ok: false, error: `保存生成图片失败：${e?.message || String(e)}` }
+  }
+
+  return {
+    ok: true,
+    value: {
+      images: saved,
+      count: saved.length,
+      prompt,
+      modelType: String(res.modelType || ''),
+      directory: outDir,
+      ...(res.truncated ? { truncated: true } : {}),
+    },
   }
 }
 
@@ -5672,12 +5946,60 @@ export function registerCoreTools(): void {
             },
           },
         },
-        required: ['files'],
+required: ['files'],
+},
+}),
+)
+toolRegistry.register(
+  defineTool('tts_speak', '直接播报文本（不生成文件）。当用户说「播放 / 播报 / 朗读 / 听一下 / 念出来」时使用本工具，用「设置 → 语音 → 合成」里的当前引擎与音色立即播放。需要保存音频文件或视频配音时改用 tts_save。单次文本上限 ' + TTS_TOOL_MAX_TEXT_CHARS + ' 字。', ttsSpeakTool, {
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: `要播报的文本（单次 ≤ ${TTS_TOOL_MAX_TEXT_CHARS} 字）` },
       },
-    }),
-  )
-  toolRegistry.register(
-    defineTool('working_directory', '切换本会话的工作目录（之后 read_file / write_file / search_files / shell 等的相对路径都相对它解析）。只能切到工作区内；传 path:"" 重置回工作区根。命令内部的 cd 不会保留，需要换目录就用它或 workdir 参数。', workingDirectory, {
+      required: ['text'],
+    },
+  }),
+)
+toolRegistry.register(
+  defineTool('tts_save', '把文本合成为音频文件并保存到工作区，返回真实文件路径与格式，用于视频配音、导出或用户明确要求保存。使用「设置 → 语音 → 合成」里的当前引擎与音色；需要直接播放给用户听时改用 tts_speak。单次文本上限 ' + TTS_TOOL_MAX_TEXT_CHARS + ' 字，长配音请按镜头/段落分批生成后再用 FFmpeg 拼接。当前引擎为「本地语音合成」（浏览器/系统朗读）时不能导出文件，需改用 Qwen3-TTS、indexTTS2、Kokoro 或 Piper。', ttsSaveTool, {
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: `要合成的文本（单次 ≤ ${TTS_TOOL_MAX_TEXT_CHARS} 字；长配音请分段）` },
+        path: { type: 'string', description: '可选：输出文件路径或目录（相对当前工作目录或绝对路径）。省略保存在 tts-audio/ 下；音频后缀会按引擎实际格式自动修正，使用返回的 path 为准' },
+        voice: { type: 'string', description: '可选：临时覆盖当前音色（Qwen3-TTS 音色名 / indexTTS2 speaker 等）' },
+        speed: { type: 'number', description: '可选：临时覆盖语速（例如 0.8 ~ 1.5）' },
+        lang: { type: 'string', description: '可选：临时覆盖语言（如 zh / en / Auto）' },
+        sid: { type: 'integer', description: '可选：ONNX Kokoro / Piper 的说话人 ID' },
+        overwrite: { type: 'boolean', description: '是否允许覆盖已存在的音频文件（默认 false）' },
+      },
+      required: ['text'],
+    },
+  }),
+)
+toolRegistry.register(
+defineTool('image_generate', '使用「设置 → 模型 → 生图」中的当前服务生成或编辑图片，并把结果保存到工作区（返回真实文件路径）。prompt 是画面描述；reference_images 可传最多 3 张本地图片做图生图 / 编辑；不传参考图即文生图。生成图片可直接作为视频素材或封面。未配置服务、服务未启动或超时会返回明确错误。', imageGenerateTool, {
+inputSchema: {
+type: 'object',
+properties: {
+prompt: { type: 'string', description: '画面描述（提示词，必填）' },
+negative: { type: 'string', description: '可选：负面提示词（不想要的内容）' },
+width: { type: 'integer', description: `可选：宽（${IMAGE_LIMITS.minSide}~${IMAGE_LIMITS.maxSide}，缺省用设置页的值）` },
+height: { type: 'integer', description: `可选：高（${IMAGE_LIMITS.minSide}~${IMAGE_LIMITS.maxSide}，缺省用设置页的值）` },
+steps: { type: 'integer', description: `可选：迭代步数（${IMAGE_LIMITS.minSteps}~${IMAGE_LIMITS.maxSteps}，缺省用设置页的值）` },
+reference_images: { type: 'array', items: { type: 'string' }, description: '可选：参考图路径列表（最多 3 张；用于图生图 / 编辑）' },
+output_dir: { type: 'string', description: '可选：输出目录（相对当前工作目录或绝对路径；默认 generated-images/）' },
+file_name: { type: 'string', description: '可选：文件名基名（不含扩展名；默认 image-时间戳；多图时自动追加序号）' },
+overwrite: { type: 'boolean', description: '可选：同名文件是否覆盖（默认 false，自动追加序号）' },
+timeout_ms: { type: 'integer', description: '可选：等待生成上限（毫秒；默认 5 分钟，最大 15 分钟）' },
+},
+required: ['prompt'],
+},
+}),
+)
+toolRegistry.register(
+defineTool('working_directory', '切换本会话的工作目录（之后 read_file / write_file / search_files / shell 等的相对路径都相对它解析）。只能切到工作区内；传 path:"" 重置回工作区根。命令内部的 cd 不会保留，需要换目录就用它或 workdir 参数。', workingDirectory, {
       inputSchema: {
         type: 'object',
         properties: {
@@ -6161,8 +6483,11 @@ export function registerCoreTools(): void {
     cua_run_code: 620_000,
     cua_reset: 30_000,
     skill: 30_000,
-    export_word: 120_000,
-    update_plan: 15_000,
+  export_word: 120_000,
+  tts_speak: 600_000,
+  tts_save: 600_000,
+  image_generate: 930_000,
+  update_plan: 15_000,
     create_goal: 15_000,
     update_goal: 15_000,
     update_todo: 15_000,

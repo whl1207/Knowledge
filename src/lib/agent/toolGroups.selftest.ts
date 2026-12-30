@@ -92,6 +92,11 @@ export function runToolGroupsSelfTest(): ToolGroupsCase[] {
     sections.find((s) => s.id === 'browser-extra')!.rows.every((r) => r.name.startsWith('browser_')),
     [sections.find((s) => s.id === 'browser')!, sections.find((s) => s.id === 'browser-extra')!].map((s) => s.rows.map((r) => r.name).join(',')).join(' | '))
   push('web_fetch 属于「联网搜索」而不是浏览器组', sectionOf('web_fetch') === 'web', sectionOf('web_fetch'))
+  push('tts_speak / tts_save / image_generate 同属「语音与媒体」',
+    sectionOf('tts_speak') === 'media' && sectionOf('tts_save') === 'media' && sectionOf('image_generate') === 'media',
+    `${sectionOf('tts_speak')} / ${sectionOf('tts_save')} / ${sectionOf('image_generate')}`)
+  push('旧 tts 工具与独立图像生成组已移除',
+    !registryNames.includes('tts') && !TOOL_GROUPS.some((g) => g.id === 'image'))
 
   // ---- 4) 插件工具：名字随便起，都归「MCP 与插件」 ----
   const pluginRow = rowOf('hello_echo', { srcKind: 'plugin' })

@@ -28,9 +28,11 @@ import { requestUserAnswers, questionsOf, dismissAsk } from '@/store/askUser'
 // exit_plan_mode 计划评审：弹窗排队在 store/planReview（渲染由全局 PlanReviewHost 承担）
 import { dismissPlanReview } from '@/store/planReview'
 // 会话视图 → 消息投影（与集群模式共用同一实现，保证工具调用/思考/来源样式一致）
-import { projectStepsToUnits, projectVisualizations, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview } from '@/lib/agent/projection'
+import { projectStepsToUnits, projectVisualizations, projectKbInfo, projectUsage, projectTodos, projectPlan, projectPlanMode, projectGoal, projectPlanReview, settleRunningExecutionUnits } from '@/lib/agent/projection'
 import {
   estimateAgentSeedTokens,
+  estimateTokens,
+  TOOL_SCHEMA_TOKEN_ESTIMATE,
   resolveLimitFor,
   getTokenScale,
   rememberTokenScale,
@@ -54,6 +56,7 @@ import { readChatWorkspace } from '@/shared/chatWorkspace'
 import { applyToolPresentation } from '@/lib/agent/presentation'
 import { presetPresentation, presentationToEngine, withPresentationTools } from '@/lib/agent/ptc'
 import { normalizeToolPolicy } from '@/shared/toolPolicy'
+import { expandLegacyToolNames } from '@/shared/toolNames'
 import type { Chat, ChatMessage, ChatDeliverable, UploadItem } from '@/types/chat'
 import type { AgentOptions } from '@/types/agent'
 import { normalizeAgentMaxSteps, resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
@@ -153,7 +156,8 @@ export function useAgentRun(deps: AgentRunDeps) {
    */
   const toolsForThisRuntime = (list: readonly string[]): string[] => {
     const hostLog = aikmIpcAvailable() && !isHostGuestRuntime()
-    return hostLog ? list.slice() : list.filter((name) => name !== 'visualize')
+    const expanded = expandLegacyToolNames(list)
+    return hostLog ? expanded : expanded.filter((name) => name !== 'visualize')
   }
   /** 技能模式 tools 参数：未配置时保留 undefined（使用默认集），不支持的平台回退为过滤后的默认集。 */
   const skillToolsForThisRuntime = (): string[] | undefined => {
@@ -560,7 +564,9 @@ export function useAgentRun(deps: AgentRunDeps) {
       // 不再要求“至少一条真实输出/工具时间线”——若智能体启动即报错/超时且无任何产出，
       // 也必须立即清理转圈并解锁聊天，否则该聊天会因 isExecuting/isGenerating 残留而永久卡死。
       const finalReplyDone = v.status === 'idle' && sawRunning && !v.pendingQuestion && !v.pendingPlanReview && assistantMsg.isExecuting
-  if (finalReplyDone) {
+    if (finalReplyDone) {
+    const wasStopping = assistantMsg.stopping === true
+    settleRunningExecutionUnits(assistantMsg, wasStopping ? 'cancelled' : (v.lastError ? 'error' : 'success'))
     assistantMsg.isExecuting = false
     assistantMsg.streaming = false
     assistantMsg.stopping = false
@@ -721,6 +727,7 @@ export function useAgentRun(deps: AgentRunDeps) {
         msg.isExecuting = false
         msg.streaming = false
         msg.stopping = false
+        settleRunningExecutionUnits(msg, force ? 'cancelled' : (view?.lastError ? 'error' : 'success'))
         // 非用户手动停止：说明是应用重启 / 主进程丢失后残留的执行态，标记可恢复
         if (!force && viewId && chat.agentSessionId) msg.interrupted = true
         if (view?.turnTruncated) {
@@ -1112,11 +1119,13 @@ export function useAgentRun(deps: AgentRunDeps) {
         agentViewId: view.id,
         // 上下文圆环的回退估算：system prompt / 工具 schema / 种子历史都不落在消息正文上，
         // 若后端不回传 usage，圆环只能靠这个估算值（见 @/lib/contextUsage）。
-        ctxSeedTokens: estimateAgentSeedTokens({
-          systemPrompt: options.systemPrompt,
-          tools: options.tools,
-          seedHistory: canResume ? undefined : options.seedHistory,
-        }),
+    ctxSeedTokens: estimateAgentSeedTokens({
+      systemPrompt: options.systemPrompt,
+      tools: options.tools,
+      seedHistory: canResume ? undefined : options.seedHistory,
+    }),
+    ctxSystemTokens: estimateTokens(String(options.systemPrompt || '')),
+    ctxToolsTokens: (options.tools?.length || 0) * TOOL_SCHEMA_TOKEN_ESTIMATE,
         // 校准系数的记忆键：主进程实测的「真实/估算」比值会回传（agent/step-end.tokenScale），
         // 这里按「来源 + 模型」记住，供后续会话与普通聊天复用（见 lib/contextUsage）
         ctxScaleKey: tokenScaleKey(providerKey, modelKey),

@@ -599,7 +599,7 @@
               @click="toggleProcessGroup(message, unit)"
             >
               <i class="fa" :class="unit.__processOpen ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-              <span>{{ processGroupLabel(unit) }}</span>
+              <span>{{ processGroupLabel(unit, message) }}</span>
             </div>
             <div
               v-else-if="unit.stepType === 'content'"
@@ -611,22 +611,22 @@
                  title，既只显示开头看不出思路在推进，又会在每次推理增量时重排超大 DOM。
                  这里复用专门为思考准备的折叠状态：默认收起，摘要显示最近一个完整段落，
                  运行中额外显示实时字数；点开后显示完整思考正文。 -->
-            <div
-              v-else-if="unit.stepType === 'reasoning'"
-              class="tool-box reasoning-box"
-              :class="{ 'tool-box-collapsed': !isReasoningExpanded(message.timestamp, unit.id || ui) }"
-            >
-              <div
-                class="tool-box-header"
-                :class="{ running: unit.status === 'running' }"
-                @click="toggleReasoningExpanded(message.timestamp, unit.id || ui)"
-              >
-                <i class="fa" :class="unitToolIcon(unit)"></i>
-                <span class="tool-box-name" :title="unitLabel(unit)">{{ unitLabel(unit) }}</span>
-                <template v-if="!isReasoningExpanded(message.timestamp, unit.id || ui) && reasoningSummary(unit)">
-                  <span class="tool-box-sep">·</span>
-                  <span class="tool-box-summary" :title="reasoningSummary(unit)">{{ reasoningSummary(unit) }}</span>
-                </template>
+<div
+v-else-if="unit.stepType === 'reasoning'"
+class="tool-box reasoning-box"
+:class="{ 'tool-box-collapsed': !isReasoningExpanded(message.timestamp, unit.id || ui) }"
+>
+<div
+class="tool-box-header"
+:class="{ running: unit.status === 'running' }"
+@click="toggleReasoningExpanded(message.timestamp, unit.id || ui)"
+>
+<i class="fa" :class="unitToolIcon(unit)"></i>
+<span class="tool-box-name" :title="unitLabel(unit)">{{ unitLabel(unit) }}</span>
+<template v-if="!isReasoningExpanded(message.timestamp, unit.id || ui) && (unit.status === 'running' || stepPolicy.settledReasoningPreview) && reasoningSummary(unit)">
+<span class="tool-box-sep">·</span>
+<span class="tool-box-summary" :title="reasoningSummary(unit)">{{ reasoningSummary(unit) }}</span>
+</template>
                 <span v-if="reasoningCharCountLabel(unit)" class="tool-box-suffix">{{ reasoningCharCountLabel(unit) }}</span>
                 <span class="tool-box-status" :class="unit.status">
                   <i v-if="unit.status === 'running'" class="fa fa-circle-o-notch fa-spin"></i>
@@ -635,28 +635,28 @@
                   <i v-else class="fa fa-clock-o"></i>
                 </span>
               </div>
-              <div
-                v-if="isReasoningExpanded(message.timestamp, unit.id || ui)"
-                class="tool-result-box tool-result-prose scoll"
-                v-html="renderMarkdown(unitResultText(unit))"
-              ></div>
+<div
+v-if="isReasoningExpanded(message.timestamp, unit.id || ui)"
+class="tool-result-box tool-result-prose scoll"
+v-html="renderMarkdown(unitResultText(unit))"
+></div>
             </div>
             <!-- 运行中引导单元：和工具同一套行样式（图标 + 标题 · 摘要 + 展开），只是图标与标题不同 -->
-            <div
-              v-else-if="!isToolUnitClosed(message.timestamp, unit.id || ui)"
-              class="tool-box"
-              :class="{ 'tool-box-collapsed': !isToolUnitExpanded(message.timestamp, unit.id || ui) }"
-            >
-              <div
-                class="tool-box-header"
-                :class="{ running: unit.status === 'running' }"
-                @click="toggleToolUnitExpanded(message.timestamp, unit.id || ui)"
-              >
+<div
+v-else-if="!isToolUnitClosed(message.timestamp, unit.id || ui)"
+class="tool-box"
+:class="{ 'tool-box-collapsed': !isToolUnitExpanded(message.timestamp, unit.id || ui) }"
+>
+<div
+class="tool-box-header"
+:class="{ running: unit.status === 'running' }"
+@click="toggleToolUnitExpanded(message.timestamp, unit.id || ui)"
+>
                 <i class="fa" :class="unitToolIcon(unit)"></i>
                 <span class="tool-box-name" :title="unitLabel(unit)">{{ unitLabel(unit) }}</span>
                 <!-- 折叠态单行：标题 · 摘要 · 后缀（大小/差异）· 状态胶囊，一行读完；
                      引导即使选了「简洁」也显示摘要——那是用户自己说的话，不能只剩一个标题 -->
-                <template v-if="!isToolUnitExpanded(message.timestamp, unit.id || ui) && (stepPolicy.showSummaryLine || unit.stepType === 'guidance') && getToolCollapsedText(unit)">
+<template v-if="!isToolUnitExpanded(message.timestamp, unit.id || ui) && (stepPolicy.showSummaryLine || unit.stepType === 'guidance') && getToolCollapsedText(unit)">
                   <span class="tool-box-sep">·</span>
                   <span class="tool-box-summary" :title="getToolCollapsedText(unit)">{{ getToolCollapsedText(unit) }}</span>
                 </template>
@@ -704,7 +704,7 @@
                 <!-- 展开/折叠：整行标题都可点（原先右侧还有一个箭头按钮，重复了，已移除） -->
               </div>
               <!-- 展开态：完整输入（参数/代码）与输出（结果/思考/计划）详情 -->
-              <template v-if="isToolUnitExpanded(message.timestamp, unit.id || ui)">
+<template v-if="isToolUnitExpanded(message.timestamp, unit.id || ui)">
                 <div v-if="shouldShowUnitArgs(unit)" class="tool-code-box scoll">
                   <span v-if="unit.description === 'run_code' && getRunCodeProgram(unit)" v-html="highlightCodeHtml(getRunCodeProgram(unit), 'typescript')"></span>
                   <template v-else-if="unit.description === 'write_file'">
@@ -1441,9 +1441,9 @@
             </div>
             <!-- 权限：对齐 DSH 的 permission-presets，一个选择器同时绑定沙箱模式与审批策略 -->
             <div v-if="showsPermissionChip" class="permission-select-wrap">
-              <div
-                class="mode-linked-chip composer-chip permission-chip"
-                :class="{ active: showPermissionPicker, disabled: isAnyExecuting, 'permission-danger': currentPermission.sandboxMode === 'danger-full-access' }"
+<div
+class="mode-linked-chip composer-chip permission-chip"
+:class="{ active: showPermissionPicker, 'permission-danger': currentPermission.sandboxMode === 'danger-full-access' }"
                 :title="permissionChipTitle"
                 @click.stop="togglePermissionPicker"
               >
@@ -1679,10 +1679,19 @@
               <!-- 知识库模式：检索策略选择（样式与 mode-select 统一） -->
               <!-- 网页端（LAN 共享）智能体模式：复用客户端胶囊 + 预设浮层，选项数据直接来自主机 -->
               <!-- Agent 预设选择浮层（含「普通模式」） -->
-              <div v-if="showAgentPresetPicker" class="agent-preset-picker composer-panel scoll" @click.stop>
-                <!-- 与模型选择面板一致的搜索行：按名称 / 描述过滤智能体 -->
-                <div class="composer-panel-search">
-                  <i class="fa fa-search composer-panel-search-icon"></i>
+<div v-if="showAgentPresetPicker" class="agent-preset-picker composer-panel scoll" @click.stop>
+<!-- 与模型选择面板一致的搜索行：按名称 / 描述过滤智能体 -->
+<div class="composer-panel-search">
+<select
+v-model="agentPickerSource"
+class="agent-picker-source-select"
+:class="{ 'is-en': store.locales !== 'zh' }"
+:title="store.locales=='zh' ? '筛选智能体来源' : 'Filter agents by source'"
+>
+<option value="builtin">{{ store.locales=='zh' ? '内置' : 'Built-in' }}</option>
+<option value="custom">{{ store.locales=='zh' ? '自定义' : 'Custom' }}</option>
+</select>
+<i class="fa fa-search composer-panel-search-icon"></i>
                   <input
                     v-model="agentPickerQuery"
                     type="text"
@@ -1708,9 +1717,13 @@
                 <div v-if="isBrowser && !agentPickerItems.length" class="preset-picker-empty">
                   {{ store.locales=='zh' ? '主机未开放任何智能体' : 'The host has not opened any agent' }}
                 </div>
-                <div v-else-if="!agentPickerFiltered.length" class="preset-picker-empty">
-                  {{ store.locales=='zh' ? '没有匹配的智能体' : 'No matching agents' }}
-                </div>
+<div v-else-if="!agentPickerFiltered.length" class="preset-picker-empty">
+{{ agentPickerQuery.trim()
+? (store.locales=='zh' ? '没有匹配的智能体' : 'No matching agents')
+: agentPickerSource === 'custom'
+? (store.locales=='zh' ? '还没有自定义智能体' : 'No custom agents yet')
+: (store.locales=='zh' ? '没有内置智能体' : 'No built-in agents') }}
+</div>
               </div>
 
 <!-- 浏览器模式：共享给我的知识库 / 上传自己的文件 选择浮层 -->
@@ -2218,15 +2231,17 @@ import { buildStandaloneVisualizationDocument, type VisualizationTheme } from '@
 import type { VisualizationExportFormat } from '@/shared/visualizationExport'
 import { groupExecutionStepParts } from '@/shared/executionStepGroups'
 import { stepProcessLiveTitle, stepProcessTitle } from '@/shared/stepProcessTitle'
+import { processGroupDurationMs } from '@/shared/stepProcessTiming'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
 import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
 import { getKbProcessingStatus } from '@/services/kbProcessing'
 import { KB_STAGE_DEFS, effectiveKbJobState } from '@/shared/kbProcessing'
 import { chatFollowsGlobalLlm, deepSeekStyleOf, normalizeLlmType, presetFollowsDefaultLlm, resolveLlmSource } from '@/shared/llmSources'
-import { BUILTIN_AGENT_PRESET_IDS, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets } from '@/shared/builtinAgentPresets'
+import { BUILTIN_AGENT_PRESET_IDS, builtinPresetDefaultsFromStore, ensureBuiltinAgentPresets, isBuiltinAgentPreset } from '@/shared/builtinAgentPresets'
 import {
   estimateChatContextTokens,
+  estimateTokens,
   resolveContextLimit,
   manualContextWindow,
   probedContextWindow,
@@ -5295,11 +5310,23 @@ const hostGuestAgents = computed<Array<{ id: string; name: string; desc?: string
  * - 桌面端：普通模式 + 本机 Agent 预设；
  * - 网页端（LAN 共享）：**直接读主机返回的 agents**（主机只下发已开放的项）。
  */
-const agentPickerItems = computed<Array<{ id: string; name: string; desc?: string; preset?: any }>>(() => {
-  if (isBrowser) return hostGuestAgents.value.map((a) => ({ id: a.id, name: a.name, desc: a.desc }))
+const agentPickerItems = computed<Array<{ id: string; name: string; desc?: string; builtin: boolean; preset?: any }>>(() => {
+  if (isBrowser) {
+    return hostGuestAgents.value.map((a) => ({
+      id: a.id,
+      name: a.name,
+      desc: a.desc,
+      builtin: a.id === 'general' || isBuiltinAgentPreset({ id: a.id }),
+    }))
+  }
   return [
-    { id: 'general', name: store.locales == 'zh' ? '普通模式' : 'Normal mode' },
-    ...(store.agentPresets || []).map((p: any) => ({ id: String(p.id), name: p.name || (store.locales == 'zh' ? '未命名' : 'Unnamed'), preset: p })),
+    { id: 'general', name: store.locales == 'zh' ? '普通模式' : 'Normal mode', builtin: true },
+    ...(store.agentPresets || []).map((p: any) => ({
+      id: String(p.id),
+      name: p.name || (store.locales == 'zh' ? '未命名' : 'Unnamed'),
+      builtin: isBuiltinAgentPreset(p),
+      preset: p,
+    })),
   ]
 })
 
@@ -5321,12 +5348,16 @@ const isAgentItemActive = (item: { id: string }) => {
 
 /** 智能体选择面板的搜索词（与模型选择面板一致：按名称 / 描述过滤） */
 const agentPickerQuery = ref('')
+/** 智能体来源筛选：默认只看内置；可切到自定义预设。 */
+const agentPickerSource = ref<'builtin' | 'custom'>('builtin')
 
 /** 智能体列表（桌面端：普通模式 + 预设；网页端：主机开放的智能体） */
 const agentPickerFiltered = computed(() => {
+  const sourceItems = agentPickerItems.value.filter((a) =>
+    agentPickerSource.value === 'builtin' ? a.builtin : !a.builtin)
   const q = agentPickerQuery.value.trim().toLowerCase()
-  if (!q) return agentPickerItems.value
-  return agentPickerItems.value.filter((a) => (String(a.name || '') + ' ' + String(a.desc || '')).toLowerCase().includes(q))
+  if (!q) return sourceItems
+  return sourceItems.filter((a) => (String(a.name || '') + ' ' + String(a.desc || '')).toLowerCase().includes(q))
 })
 
 /** 集群成员面板（搜索结果；勾选状态与顺序逻辑不变） */
@@ -5342,6 +5373,8 @@ const toggleAgentPicker = () => {
   const next = !showAgentPresetPicker.value
   closeComposerPanels()
   agentPickerQuery.value = ''
+  // 每次打开默认回到内置；切到自定义需要用户主动选择。
+  agentPickerSource.value = 'builtin'
   showAgentPresetPicker.value = next
 }
 
@@ -6523,6 +6556,52 @@ const extractStreamedStringList = (raw: string, key: string): string[] => {
   return out
 }
 
+/** 递归统计已解析参数里的字符串内容字数（不含键名与 JSON 结构）。 */
+const countJsonStringChars = (value: unknown, depth = 0): number => {
+  if (typeof value === 'string') return value.length
+  if (!value || depth > 16) return 0
+  if (Array.isArray(value)) {
+    return value.reduce<number>((n, item) => n + countJsonStringChars(item, depth + 1), 0)
+  }
+  if (typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>)
+      .reduce<number>((n, item) => n + countJsonStringChars(item, depth + 1), 0)
+  }
+  return 0
+}
+
+/**
+ * 未闭合 JSON 里已生成字符串内容的字数：只统计 `"key":"value"` 的 value（含尾部未闭合值），
+ * 键名、括号、逗号与转义符不计入。用于长参数步骤的实时进度，避免把 JSON 原文长度冒充内容字数。
+ */
+const countStreamedJsonText = (raw: string): number => {
+  if (!raw) return 0
+  try {
+    const parsed = JSON.parse(raw)
+    // 完整 JSON：数组里的字符串元素也算内容（流式扫描只覆盖带 key 的值）。
+    return countJsonStringChars(parsed)
+  } catch { /* 未闭合，走下面的部分扫描 */ }
+  let total = 0
+  const re = /"(?:\\.|[^"\\])*"\s*:\s*"/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw))) {
+    const rest = raw.slice(re.lastIndex)
+    let end = -1
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] !== '"') continue
+      let bs = 0
+      let j = i - 1
+      while (j >= 0 && rest[j] === '\\') { bs++; j-- }
+      if (bs % 2 === 0) { end = i; break }
+    }
+    const content = end === -1 ? rest : rest.slice(0, end)
+    total += unescapePartialJsonString(content).length
+    if (end === -1) break
+    re.lastIndex = re.lastIndex + end + 1
+  }
+  return total
+}
+
 /**
  * 编辑类工具（replace_in_file / multi_replace）**已生成**的新内容字数与替换条数。
  *
@@ -6536,9 +6615,9 @@ const EDIT_NEW_KEYS = ['new_string', 'newText', 'new_text', 'replace', 'replaceT
 /** 批量替换的数组字段名（多文件形式还会再嵌套一层） */
 const EDIT_LIST_KEYS = ['replacements', 'edits', 'changes', 'patches', 'operations'] as const
 
-const getEditGenerated = (unit: any): { chars: number; count: number; raw: number } => {
+const getEditGenerated = (unit: any): { chars: number; count: number; received: number } => {
   const n = String(unit?.description || '')
-  const none = { chars: 0, count: 0, raw: 0 }
+  const none = { chars: 0, count: 0, received: 0 }
   if (n !== 'replace_in_file' && n !== 'multi_replace') return none
   const args = unit?.args
   if (typeof args === 'string') {
@@ -6553,7 +6632,7 @@ const getEditGenerated = (unit: any): { chars: number; count: number; raw: numbe
       count += list.length
       for (const s of list) newChars += s.length
     }
-    return { chars: chars + newChars, count, raw: args.length }
+  return { chars: chars + newChars, count, received: countStreamedJsonText(args) }
   }
   if (args && typeof args === 'object') {
     const pick = (o: any, keys: readonly string[]): string => {
@@ -6585,9 +6664,7 @@ const getEditGenerated = (unit: any): { chars: number; count: number; raw: numbe
       chars += pick(rep, EDIT_OLD_KEYS).length + pick(rep, EDIT_NEW_KEYS).length
       if (pick(rep, EDIT_NEW_KEYS)) count++
     }
-    let raw = 0
-    try { raw = JSON.stringify(args).length } catch { /* 循环引用等异常，忽略 */ }
-    return { chars, count, raw }
+  return { chars, count, received: countJsonStringChars(args) }
   }
   return none
 }
@@ -6598,7 +6675,7 @@ const unitEditProgress = (unit: any): string => {
   const n = String(unit.description || '')
   if (n !== 'replace_in_file' && n !== 'multi_replace') return ''
   const isZh = store.locales == 'zh'
-  const { chars, count, raw } = getEditGenerated(unit)
+  const { count, received } = getEditGenerated(unit)
   if (unit.status === 'running') {
     // 参数是对象 = 已经流完并解析成功，此刻是「工具在写盘」，不是「模型在生成参数」。
     // 旧实现两种阶段共用一句「参数生成中…（已接收 N 字）」，N 取的是整份 JSON 长度（常量），
@@ -6608,15 +6685,14 @@ const unitEditProgress = (unit: any): string => {
       if (count > 0) parts.push(isZh ? `${count} 处替换` : `${count} replacements`)
       return parts.join(' · ')
     }
-    if (!chars) {
-      // 还没解析出 old/new 字段（片段刚开头 / schema 变体）：至少把已接收的原始参数字数显示出来，
-      // 不能一直停在「等待内容…」——用户会以为卡死。
-      if (raw > 0) return isZh ? `参数生成中…（已接收 ${formatCharCount(raw)} 字）` : `Generating… (${formatCharCount(raw)} chars)`
-      return isZh ? '等待内容…' : 'Waiting…'
-    }
-    const parts = [isZh ? `已生成 ${formatCharCount(chars)} 字` : `${formatCharCount(chars)} chars`]
-    if (count > 0) parts.push(isZh ? `${count} 处替换` : `${count} replacements`)
-    return parts.join(' · ')
+  if (!received) return isZh ? '参数生成中…' : 'Generating arguments…'
+  // 计数取已解码的字符串内容（path / old_string / new_string 等），随流式参数持续增长；
+  // 仍额外显示已收到的替换处数，方便判断 multi_replace 的进度。
+  const parts = [isZh
+    ? `参数生成中…（已接收 ${formatCharCount(received)} 字）`
+    : `Generating… (${formatCharCount(received)} chars)`]
+  if (count > 0) parts.push(isZh ? `${count} 处替换` : `${count} replacements`)
+  return parts.join(' · ')
   }
   if (unit.status === 'error') return isZh ? '未写入' : 'Not written'
   return ''
@@ -6698,7 +6774,8 @@ const writeFileContentNote = (unit: any): string => {
 const openableToolPaths = (unit: any): string[] => {
   const n = String(unit?.description || '')
   // 读类也给一个「打开」：和 DSH 一样，路径可点开（读完想直接在编辑器里看）
-  if (n === 'read_file') {
+  // read_image 与 read_file 一样是可读文件：路径可点开（图片在右侧打开，而不是另开浏览器）。
+  if (n === 'read_file' || n === 'read_image') {
     if (unit?.status && unit.status !== 'success') return []
     // 技能资源（read_file 带 skill 参数）的 args.path 是相对技能目录的路径，
     // 必须优先用工具解析后的绝对路径；否则会按聊天工作区拼出一个不存在的路径（ENOENT）。
@@ -8162,12 +8239,13 @@ const permissionBackendSummary = computed(() => {
     : 'Files: app-path-policy (partial/this call) · shell: direct-shell (denied unless granted) · Python: python-interpreter-guard (partial)'
 })
 const togglePermissionPicker = () => {
-  if (isAnyExecuting.value || !showsPermissionChip.value) return
+  // 权限可在运行中切换：活跃会话会收到 agent:set-permission 并立即使用新值。
+  if (!showsPermissionChip.value) return
   const next = !showPermissionPicker.value
   closeComposerPanels()
   showPermissionPicker.value = next
 }
-const selectPermissionPreset = (id: PermissionPresetId) => {
+const selectPermissionPreset = async (id: PermissionPresetId) => {
   const sel = selectionOfPreset(id)
   if (!sel) return
   const chat: any = currentChat.value
@@ -8175,10 +8253,27 @@ const selectPermissionPreset = (id: PermissionPresetId) => {
   Object.assign(chat.config, applySelectionToConfig(chat.config, sel))
   showPermissionPicker.value = false
   saveChats()
+  // 运行中的会话立即使用最新权限，不重建会话、不丢上下文。
+  // 只更新本聊天记录过的 agent 会话；不在内存的 id 返回 applied=false，下一轮 create/resume 会带上新值。
+  const ids = new Set<string>()
+  if (chat.agentSessionId) ids.add(String(chat.agentSessionId))
+  for (const m of (chat.messages || []) as any[]) {
+    if (m?.agentViewId) ids.add(String(m.agentViewId))
+  }
+  let applied = false
+  if (ids.size) {
+    try {
+      const results = await Promise.all(Array.from(ids).map((agentId) => agentBridge.setPermission(agentId, {
+        sandboxMode: sel.sandboxMode,
+        approvalPolicy: sel.approvalPolicy,
+      })))
+      applied = results.some((r) => r.applied)
+    } catch { /* 会话已结束 / 传输层不支持：保存到聊天即可，下一轮生效 */ }
+  }
   const meta = presetMeta(id)
   ElMessage.success(store.locales == 'zh'
-    ? `已切换为「${meta.labelZh}」：${sel.sandboxMode} + approval ${sel.approvalPolicy}（仅当前聊天）`
-    : `Permissions set to ${meta.labelEn}: ${sel.sandboxMode} + approval ${sel.approvalPolicy} (this chat only)`)
+    ? `已切换为「${meta.labelZh}」：${sel.sandboxMode} + approval ${sel.approvalPolicy}（仅当前聊天${applied ? '；运行中的智能体立即生效' : ''}）`
+    : `Permissions set to ${meta.labelEn}: ${sel.sandboxMode} + approval ${sel.approvalPolicy} (this chat only${applied ? '; applies immediately to the running agent' : ''})`)
 }
 /** 旧聊天/旧存档首次启动时 pin 一份权限快照；此后改全局默认不再影响旧聊天（对齐 DSH）。 */
 const migrateChatPermissions = () => {
@@ -10689,6 +10784,8 @@ const attachOneMcpMirror = async (chat: any) => {
           if (index >= 0) assistant.executionUnits[index] = unit
           else assistant.executionUnits.push(unit)
         }
+        // 原地替换了元素（数组长度可能不变），主动推进版本让排序缓存失效。
+        assistant.executionUnitsVersion = (Number(assistant.executionUnitsVersion) || 0) + 1
       }
       if (Number(snap.revision) > 0) entry.revision = Number(snap.revision)
       if (snap.plan !== undefined && chat.agentPlan !== snap.plan) chat.agentPlan = snap.plan
@@ -12435,6 +12532,16 @@ const lastAssistantMessage = computed(() => {
   for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'assistant') return msgs[i]
   return undefined
 })
+/** 最近一条带真实 prompt usage 的助手消息：新一轮（尤其“继续”）首步 usage 回来前，用它托底。 */
+const lastAssistantUsage = computed(() => {
+  const msgs = currentChat.value?.messages || []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m: any = msgs[i]
+    const prompt = Number(m?.tokenStats?.promptTokens) || 0
+    if (m?.role === 'assistant' && prompt > 0) return { message: m, index: i, promptTokens: prompt }
+  }
+  return undefined
+})
 /** 压缩后、真实 usage 还没回来的这段时间：用主进程算好的「压缩后」用量顶上（否则圆环停在旧值） */
 const contextUsedFromCompaction = computed(() => {
   const cp: any = (currentChat.value as any)?.compaction
@@ -12449,9 +12556,41 @@ const contextUsedExact = computed(() =>
 const contextUsedTokens = computed(() => {
   // 压缩刚结束：用「压缩后基线 + 之后新增内容」估算（estimateChatContextTokens 里已内置该基线）
   if (contextUsedFromCompaction.value) return estimateChatContextTokens(currentChat.value)
-  return contextUsedExact.value
-    ? (lastAssistantMessage.value!.tokenStats!.promptTokens)
-    : estimateChatContextTokens(currentChat.value)
+  if (contextUsedExact.value) return lastAssistantMessage.value!.tokenStats!.promptTokens
+  const base = lastAssistantUsage.value
+  if (base) {
+    // 新消息还没回来 usage（例如点“继续”后的首步）：以上一次真实 prompt 为基线，叠加其后的内容。
+    // 不能直接走 estimateChatContextTokens：智能体的历史工具结果 / 思考在会话日志里而不在正文里，
+    // 只按聊天正文估算会让占用从数万 token 瞬间掉到几千，看起来像“每次继续都很空”。
+    const msgs = currentChat.value?.messages || []
+    let total = base.promptTokens
+    for (let i = base.index; i < msgs.length; i += 1) {
+      const content = (msgs[i] as any)?.content
+      if (typeof content === 'string' && content) total += estimateTokens(content)
+    }
+    return total
+  }
+  return estimateChatContextTokens(currentChat.value)
+})
+/** 上下文占用分项（对齐 DSH 的 contextBreakdown：系统提示词 / 工具定义 / 对话消息）。 */
+const contextBreakdown = computed(() => {
+  const msgs = (currentChat.value?.messages || []) as any[]
+  let source: any
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i]
+    if (m?.role === 'assistant'
+      && (m.ctxSystemTokens !== undefined || m.ctxToolsTokens !== undefined)) {
+      source = m
+      break
+    }
+  }
+  if (!source) source = lastAssistantUsage.value?.message
+  const systemTokens = Math.max(0, Number(source?.ctxSystemTokens) || 0)
+  const toolsTokens = Math.max(0, Number(source?.ctxToolsTokens) || 0)
+  // 剩余全部归入对话消息（含智能体会话历史、工具结果与种子历史）；
+  // 估算分项只用于解释构成，不反过来改变环的总占用。
+  const messageTokens = Math.max(0, contextUsedTokens.value - systemTokens - toolsTokens)
+  return { systemTokens, toolsTokens, messageTokens }
 })
 /** 无 assistant 消息时不显示圆环；集群模式不显示（每个成员各有独立上下文，该数值无意义） */
 const contextUsageVisible = computed(() =>
@@ -12670,9 +12809,13 @@ const contextUsageTooltip = computed(() => {
   const used = contextUsedTokens.value.toLocaleString()
   const limit = contextLimit.value.toLocaleString()
   const approx = contextUsedExact.value ? '' : (store.locales === 'zh' ? '（估算）' : ' (estimated)')
+  const b = contextBreakdown.value
+  const sys = b.systemTokens.toLocaleString()
+  const tools = b.toolsTokens.toLocaleString()
+  const messages = b.messageTokens.toLocaleString()
   return store.locales === 'zh'
-    ? `上下文占用：${contextUsagePct.value}%\n已用约 ${used}${approx} / 上限 ${limit} tokens（${contextLimitSourceLabel.value}）`
-    : `Context usage: ${contextUsagePct.value}%\n~${used}${approx} / ${limit} tokens (${contextLimitSourceLabel.value})`
+    ? `上下文占用：${contextUsagePct.value}%\n已用约 ${used}${approx} / 上限 ${limit} tokens（${contextLimitSourceLabel.value}）\n系统提示词：约 ${sys} tokens\n工具定义：约 ${tools} tokens\n对话消息：约 ${messages} tokens`
+    : `Context usage: ${contextUsagePct.value}%\n~${used}${approx} / ${limit} tokens (${contextLimitSourceLabel.value})\nSystem prompt: ~${sys} tokens\nTool definitions: ~${tools} tokens\nMessages: ~${messages} tokens`
 })
 
 /** 窄头部折叠成单个图标时，把所有运行信息合并到 title 里。 */
@@ -14174,10 +14317,14 @@ const unitArgsText = (unit: any): string => {
     // 目标字段还没流出来（例如模型先写 content 再写 path）：**不要**退回展示原始 JSON ——
     // 那时 args 可能已经是整份文件内容 / 整段代码，会把「参数框」变成第二个结果框、刷屏还看不出是参数。
     // 短片段（小工具的正常入参）仍然原样显示。
-    const raw = prettyJson(args)
-    if (raw.length > 200) {
-      return isZh ? `参数生成中…（已接收 ${raw.length} 字）` : `Generating arguments… (${raw.length} chars)`
-    }
+  const raw = prettyJson(args)
+  if (raw.length > 200) {
+    // 目标字段还没出现时显示已解码的字符串内容字数，而不是 JSON 原文长度。
+    const received = countStreamedJsonText(args)
+    return received > 0
+      ? (isZh ? `参数生成中…（已接收 ${formatCharCount(received)} 字）` : `Generating arguments… (${formatCharCount(received)} chars)`)
+      : (isZh ? '参数生成中…' : 'Generating arguments…')
+  }
     return raw
   }
   switch (n) {
@@ -14677,13 +14824,16 @@ const executionWindowSize = (message: any): number => {
 }
 
 /** 全量排序缓存：流式 step 只在尾部追加时不必每次都重排全部单元。 */
-const orderedUnitCache = new WeakMap<any[], { length: number; units: any[] }>()
+const orderedUnitCache = new WeakMap<any[], { length: number; version: number; units: any[] }>()
 const orderedExecutionUnits = (message: any): any[] => {
   const units = filteredDisplayUnits(message)
   const cached = orderedUnitCache.get(units)
-  if (cached && cached.length === units.length) return cached.units
+  // 注意：只比长度会漏掉“单元对象被替换但数量不变”的更新（思考增量最常见）。
+  // 排序结果持有的是旧对象引用，必须同时校验内容版本，否则界面会停在早期快照。
+  const version = Number(message?.executionUnitsVersion) || 0
+  if (cached && cached.length === units.length && cached.version === version) return cached.units
   const sorted = sortedExecutionUnits(units)
-  orderedUnitCache.set(units, { length: units.length, units: sorted })
+  orderedUnitCache.set(units, { length: units.length, version, units: sorted })
   return sorted
 }
 const isContentUnit = (unit: any): boolean => unit?.stepType === 'content'
@@ -14711,38 +14861,51 @@ const toggleProcessGroup = (message: any, group: any) => {
     }
   })
 }
-const processGroupDurationMs = (units: any[]): number => {
-  let start = Infinity
-  let end = 0
-  let running = false
-  for (const unit of units || []) {
-    const s = Number(unit?.startTime) || 0
-    const e = Number(unit?.endTime) || 0
-    if (s > 0 && s < start) start = s
-    if (e > end) end = e
-    if (unit?.status === 'running') running = true
-  }
-  // 运行中的组显示截至当前已运行的时间；下一次步骤事件 / 重绘时会刷新。
-  if (running) end = Math.max(end, Date.now())
-  return Number.isFinite(start) && end > start ? end - start : 0
+/** 运行中步骤组的实时细节：当前命令 / 路径 / 查询 / 思考摘要（DSH liveProcessDetail 口径）。 */
+const processGroupLiveDetail = (units: any[]): string => {
+  const running = (units || []).filter((u) => u?.status === 'running')
+  if (!running.length) return ''
+  const latest = running.reduce((a, b) => (Number(b.startTime) || 0) >= (Number(a.startTime) || 0) ? b : a)
+  let detail = ''
+  if (latest.stepType === 'reasoning') detail = reasoningSummary(latest)
+  else if (latest.stepType === 'tool') detail = unitArgsText(latest) || getToolCollapsedText(latest)
+  return String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 120)
 }
-const processGroupLabel = (group: any): string => {
+
+const processGroupLabel = (group: any, message: any): string => {
   const units = (group?.__processUnits || []) as any[]
   const zh = store.locales == 'zh'
+  // 只有“当前消息仍在执行，且这个段包含当前步骤”才计时；历史/已完成段不能因为
+  // 遗留 running 单元就用 Date.now() 继续增长。
+  const live = group?.__processLive === true && units.some((u) => u?.status === 'running')
   // DSH 式标题：按工具类别总结「已完成活动」，不做 step 计数；运行中的组用进行时标题。
-  const title = units.some((u) => u?.status === 'running')
+  const title = live
     ? stepProcessLiveTitle(units, zh)
     : stepProcessTitle(units, zh)
+  // DSH 的 standard/detailed 档会在运行中的组标题后附加实时细节；compact/verbose 不附加。
+  const detail = live && stepPolicy.value.liveProcessDetail
+    ? processGroupLiveDetail(units)
+    : ''
+  const heading = detail ? `${title} · ${detail}` : title
+  // 已结束消息遗留的未收口单元，以消息结束时间为兜底，避免历史计时器继续增长。
+  const msgTs = Number(message?.timestamp) || 0
+  const msgDur = Number(message?.executionTime) || 0
+  const fallbackEnd = message?.isExecuting !== true && msgTs > 0 && msgDur > 0 ? msgTs + msgDur : 0
   // 标题后只追加运行耗时，不再叠加快照式步骤数 / 操作次数。
-  const durationMs = processGroupDurationMs(units)
-  return durationMs > 0 ? `${title} · ${(durationMs / 1000).toFixed(1)}s` : title
+  const durationMs = processGroupDurationMs(units, { live, fallbackEnd })
+  return durationMs > 0 ? `${heading} · ${(durationMs / 1000).toFixed(1)}s` : heading
 }
 
 const displayUnits = (message: any): any[] => {
   const ordered = orderedExecutionUnits(message)
   const processUnits = ordered.filter((u) => !isContentUnit(u))
   const visibleProcess = new Set(processUnits.slice(-executionWindowSize(message)))
-  const headersVisible = stepPolicy.value.foldCompletedTurns
+  const folded = isTurnFolded(message)
+  const grouping = stepPolicy.value.stepGrouping
+  // DSH 的 stepGrouping：collapsed=所有轮次分组；history=仅历史轮次分组（运行中的轮次平铺）；
+  // none=不分组（verbose）。详细档收起后仍显示组头，但运行中不再用组头把步骤藏起来。
+  const headersVisible = grouping === 'collapsed'
+    || (grouping === 'history' && !message?.isExecuting && folded)
   const lastUnit = ordered.length ? ordered[ordered.length - 1] : null
   const liveCollapsed = isLiveStepCollapsed(message)
 
@@ -14754,7 +14917,6 @@ const displayUnits = (message: any): any[] => {
         : visibleProcess.has(u)))
   }
 
-  const folded = isTurnFolded(message)
   const rows: any[] = []
   for (const part of groupExecutionStepParts(ordered)) {
     if (part.kind === 'content') {
@@ -14773,6 +14935,7 @@ const displayUnits = (message: any): any[] => {
       __processGroupKey: part.key,
       __processUnits: units,
       __processOpen: open,
+      __processLive: message?.isExecuting === true && !message?.stopping && containsCurrent,
       id: `process-group:${part.key}`,
     })
     if (!open) continue
@@ -14812,6 +14975,7 @@ const toolExpandedKey = (msgTs: number, unitId: string | number) => `${msgTs}:${
 const isToolUnitExpanded = (msgTs: number, unitId: string | number): boolean => {
   const k = toolExpandedKey(msgTs, unitId)
   const override = expandedToolUnits.value[k]
+  // 展开与否只由展示档位和用户手动操作决定；流式/运行中不再绕过策略强制展开。
   return typeof override === 'boolean' ? override : stepPolicy.value.defaultExpanded
 }
 const toggleToolUnitExpanded = (msgTs: number, unitId: string | number) => {
@@ -14825,6 +14989,7 @@ const toggleToolUnitExpanded = (msgTs: number, unitId: string | number) => {
 const reasoningExpandedUnits = ref<Record<string, boolean>>({})
 const reasoningUnitKey = (msgTs: number, unitId: string | number) => `${msgTs}:reasoning:${unitId}`
 const isReasoningExpanded = (msgTs: number, unitId: string | number): boolean => {
+  // 与 DSH ReasoningRow 一致：默认收起，只有用户手动展开；折叠态显示正在生成的摘要预览。
   return reasoningExpandedUnits.value[reasoningUnitKey(msgTs, unitId)] === true
 }
 const toggleReasoningExpanded = (msgTs: number, unitId: string | number) => {
@@ -15443,6 +15608,32 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   border-radius: 6px;
   flex-shrink: 0;
 }
+.agent-picker-source-select {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 20px;
+  padding: 0 11px 0 0;
+  margin: 0;
+  border: 0;
+  border-right: 1px solid var(--borderColor);
+  border-radius: 0;
+  outline: none;
+  box-sizing: border-box;
+  background: transparent;
+  color: var(--fontColor);
+  font-size: 10px;
+  line-height: 20px;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 7px) 50%, calc(100% - 4px) 50%;
+  background-size: 3px 3px, 3px 3px;
+  background-repeat: no-repeat;
+}
+.agent-picker-source-select.is-en { width: 58px; }
 .composer-panel-search-icon {
   flex-shrink: 0;
   font-size: 10px;
@@ -16831,6 +17022,11 @@ select {
 .assistant-message {
   margin-right: auto;
   border: 1px solid var(--borderColor);
+  /* 助手消息始终占满可用宽度：流式过程中内容 / 步骤显隐变化不应带动对话框宽度变化。 */
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .execution-message {
@@ -17576,6 +17772,7 @@ select {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding: 4px 8px;
   border: 1px dashed color-mix(in srgb, var(--fontColor) 22%, transparent);
   border-radius: 6px;
@@ -17599,7 +17796,18 @@ select {
   border-color: color-mix(in srgb, var(--fontColor) 20%, transparent);
   color: var(--fontActiveColor);
 }
-.execution-fold-row .fa { font-size: 10px; }
+.execution-fold-row .fa {
+  flex: 0 0 auto;
+  font-size: 10px;
+}
+/* 过程标题始终单行：流式思考/命令摘要变长时只省略末尾，不允许折成两行。 */
+.execution-fold-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* 长步骤窗口：只渲染最近 N 步，向上滚/点击时加载更早步骤 */
 .execution-earlier {
