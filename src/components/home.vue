@@ -17,7 +17,9 @@
           ? (isBrowser
             ? (store.locales == 'zh' ? '网页端请使用主机共享的知识库' : 'Web guests use the knowledge bases shared by the host')
             : (store.locales == 'zh' ? '知识库模式：.kb 将作为知识库关联' : 'KB mode: .kb files become the knowledge base'))
-          : (store.locales == 'zh' ? '支持图片与 md / docx / pdf / txt / xlsx 等文档' : 'Images and md / docx / pdf / txt / xlsx documents') }}</span>
+          : (currentChat.mode === 'agent' || currentChat.mode === 'swarm') && !isBrowser
+            ? (store.locales == 'zh' ? '支持图片与任意文件' : 'Images and any file')
+            : (store.locales == 'zh' ? '支持图片与 md / docx / pdf / txt / xlsx 等文档' : 'Images and md / docx / pdf / txt / xlsx documents') }}</span>
       </div>
     </div>
     <!-- 聊天列表侧边栏（收起时用宽度动画滑出，不再 v-show 直接消失） -->
@@ -243,7 +245,7 @@
           @click="toggleDock"
           :title="dockState.open
             ? (store.locales=='zh' ? '收起右侧栏' : 'Hide side panel')
-            : (store.locales=='zh' ? '右侧栏：文件 / 终端 / 浏览器' : 'Side panel: Files / Terminal / Browser')"
+            : (store.locales=='zh' ? '右侧栏：文件 / 搜索 / 终端 / 浏览器' : 'Side panel: Files / Search / Terminal / Browser')"
         >
           <i class="fa fa-columns"></i>
         </div>
@@ -416,7 +418,7 @@
               class="dock-toggle-btn"
               :class="{ active: dockState.open }"
               @click="toggleDock"
-              :title="store.locales=='zh' ? '右侧栏：文件 / 终端 / 浏览器' : 'Side panel: Files / Terminal / Browser'"
+              :title="store.locales=='zh' ? '右侧栏：文件 / 搜索 / 终端 / 浏览器' : 'Side panel: Files / Search / Terminal / Browser'"
             >
               <i class="fa fa-columns"></i>
             </div>
@@ -464,10 +466,14 @@
           v-for="(message, index) in currentChat.messages.slice(historyStartIndex)" 
           :key="message.timestamp || index" 
           class="message-item"
+          :data-message-index="historyStartIndex + index"
+          :data-message-timestamp="message.timestamp || ''"
+          :data-message-role="message.role || ''"
           :class="{
             'user-message': message.role === 'user',
             'assistant-message': message.role === 'assistant',
-            'system-message': message.role === 'system'
+            'system-message': message.role === 'system',
+            'search-jump-highlight': highlightedMessageIndex === historyStartIndex + index
           }"
         >
           <div class="message-header">
@@ -933,11 +939,11 @@ class="tool-box-header"
               v-for="(file, fi) in message.fileAttachments" 
               :key="fi" 
               class="file-attachment-chip"
-              :title="`${file.name} · ${file.charCount}字`"
+              :title="(file.charCount || 0) > 0 ? `${file.name} · ${file.charCount}字` : file.name"
             >
               <i class="fa fa-file-text-o"></i>
               <span class="file-attachment-name">{{ file.name }}</span>
-              <span class="file-attachment-chars">{{ file.charCount }}字</span>
+              <span v-if="(file.charCount || 0) > 0" class="file-attachment-chars">{{ file.charCount }}字</span>
             </div>
           </div>
           
@@ -1904,6 +1910,7 @@ class="agent-picker-source-select"
       :no-workspace="noWorkspaceSelected"
       :branch-available="hasBranches"
       :schedules-available="currentChatHasSchedules"
+      :search-focus-nonce="chatSearchFocusNonce"
       :chat-id="String(currentChat.id || '')"
       :job-owner-ids="currentChatJobOwners"
       :zh="store.locales == 'zh'"
@@ -2088,6 +2095,20 @@ class="agent-picker-source-select"
           @change="onCurrentChatToolPolicyChange"
         />
       </template>
+      <!-- 当前会话搜索：Ctrl+F 打开或切到本标签；点击结果跳转到对应消息 -->
+      <template #search="{ focusNonce, active }">
+        <ChatDockSearch
+          :key="String(currentChat.id || '')"
+          :messages="currentChat.messages || []"
+          :query="chatSearchQuery"
+          :loading="chatSearchLoading"
+          :active="!!active"
+          :focus-nonce="focusNonce || 0"
+          :zh="store.locales == 'zh'"
+          @update:query="chatSearchQuery = $event"
+          @jump="jumpToSearchMessage"
+        />
+      </template>
     </ChatDock>
       </div>
     </Transition>
@@ -2231,7 +2252,7 @@ import { buildStandaloneVisualizationDocument, type VisualizationTheme } from '@
 import type { VisualizationExportFormat } from '@/shared/visualizationExport'
 import { groupExecutionStepParts } from '@/shared/executionStepGroups'
 import { stepProcessLiveTitle, stepProcessTitle } from '@/shared/stepProcessTitle'
-import { processGroupDurationMs } from '@/shared/stepProcessTiming'
+import { formatStepDuration, processGroupDurationMs } from '@/shared/stepProcessTiming'
 import WordExportDialog from '@/components/export/WordExportDialog.vue'
 import KbContributeDialog from '@/components/home/KbContributeDialog.vue'
 import { AIUtils } from '@/services/ai-utils'
@@ -2285,6 +2306,7 @@ import {
 } from '@/shared/chatDock'
 import { normalizeToolPolicy, type ToolPolicy } from '@/shared/toolPolicy'
 import ChatDock from '@/components/home/ChatDock.vue'
+import ChatDockSearch from '@/components/home/ChatDockSearch.vue'
 import ChatDockTools from '@/components/home/ChatDockTools.vue'
 import ChatDockTrajectory from '@/components/home/ChatDockTrajectory.vue'
 import ChatDockRecall from '@/components/home/ChatDockRecall.vue'
@@ -2316,6 +2338,7 @@ import { BACK_ORDER } from '@/platform/backLayers'
 import { agentBridge } from '@/platform/agentBridge'
 import { mcpManager } from '@/platform/mcpManager'
 import { buildAgentAttachmentContext } from '@/shared/fileAttachmentContext'
+import { readChatScrollPosition, saveChatScrollPosition, type ChatScrollPosition } from '@/shared/chatScrollMemory'
 // 集群模式（多 Agent 协作）：成员 = Agent 预设引用（改预设即改成员），执行复用集群运行时
 import { agents as swarmAgents, swarmMode, settings as swarmSettings, debateRounds as swarmDebateRounds, setSwarmRunChatId, running as swarmRunning, swarmRunChatId } from '@/store/swarmState'
 import { runSwarm, runNamedTask, stopSwarm } from '@/store/swarmRunner'
@@ -2911,7 +2934,8 @@ const onDockPickFile = async () => {
 
 /**
  * 任务清单 / 计划是智能体在运行中产出的：第一次出现（或内容更新）时在右侧栏建对应标签页，
- * 面板已收起时自动展开并切过去。用户手动关掉标签后，内容不变就不会再被强行打开。
+ * 面板已收起时自动展开并切过去。用户手动关掉标签后，内容不变就不会再被强行打开；
+ * 对应内容清空后自动关闭该标签，右侧栏没有其它标签时一并收起。
  */
 const ensureAgentDockTab = (kind: 'todos' | 'plan') => {
   const chat: any = currentChat.value
@@ -2919,8 +2943,17 @@ const ensureAgentDockTab = (kind: 'todos' | 'plan') => {
   const hasData = kind === 'todos'
     ? Array.isArray(chat.agentTodos) && chat.agentTodos.length > 0
     : (!!String(chat.agentPlan || '').trim() || !!chat.agentGoal || !!chat.pendingPlanReview)
-  if (!hasData) return
   const existing = dockState.value.tabs.find((t) => t.kind === kind)
+  if (!hasData) {
+    // 待办清空 / 计划、目标、待确认计划全部消失：移除对应标签。closeDockTab 会自动切到相邻标签；
+    // 如果这是最后一个标签，就把整个右侧栏收起（与手动关闭标签后的行为一致）。
+    if (existing) {
+      const next = closeDockTab(dockState.value, existing.id)
+      dockState.value = next.tabs.length ? next : setDockOpenState(next, false)
+      saveChats()
+    }
+    return
+  }
   if (!existing) {
     dockState.value = addDockTab(dockState.value, kind)
     saveChats()
@@ -3012,6 +3045,62 @@ const insertDockText = (text: string) => {
     el?.focus()
     el?.setSelectionRange(el.value.length, el.value.length)
   })
+}
+
+// ==================== 右侧栏「搜索」标签：Ctrl+F 打开并聚焦 ====================
+/** 当前聊天的搜索词：留在父级，窄屏跳转后收起面板再打开仍然保留 */
+const chatSearchQuery = ref('')
+/** Ctrl+F 每次递增；ChatDock 转发给搜索面板，让它重新聚焦并全选输入框 */
+const chatSearchFocusNonce = ref(0)
+/** 正在补齐完整会话的聊天 id（用于展示搜索加载态，避免点击窗口下标偏移的结果） */
+const searchHydratingId = ref('')
+let searchHydrateSeq = 0
+
+/**
+ * 打开右侧栏的搜索标签。
+ * 已有搜索标签就切过去（单例，不重复创建）；右侧栏收起时自动展开。
+ * 与其它标签一样，离开正在编辑的文件标签前先走未保存确认。
+ */
+const openSearchDock = async () => {
+  const before = dockState.value
+  const existing = before.tabs.find((t) => t.kind === 'search')
+  const alreadyShown = before.open && !!existing && before.activeTabId === existing.id
+  if (!alreadyShown && !(await dockConfirmLeave())) return
+  const state = dockState.value
+  const candidate = addDockTab(state, 'search')
+  const next = candidate.open ? candidate : setDockOpenState(candidate, true)
+  const changed = next.open !== state.open
+    || next.activeTabId !== state.activeTabId
+    || next.tabs !== state.tabs
+  if (changed) {
+    dockState.value = next
+    saveChats()
+  }
+  chatSearchFocusNonce.value++
+  if (String(chatSearchQuery.value || '').trim()) void ensureCurrentChatSearchable()
+}
+
+/**
+ * 会话页的 Ctrl+F / Cmd+F：打开或切到右侧栏「搜索」并聚焦输入框。
+ * 只在主页真正处于前台时生效；设置 / 文件浮层、其它窗口以及带自有查找的 Markdown
+ * 阅读器内部不抢快捷键（md_read 自己会处理，见它的 handleSearchKey）。
+ */
+const onHomeSearchShortcut = (event: KeyboardEvent) => {
+  if (event.defaultPrevented || event.isComposing) return
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+  if (String(event.key || '').toLowerCase() !== 'f') return
+  if (store.settingsOpen || store.fileWindowOverlay || store.pluginPanelOverlay) return
+  const target = event.target as Node | null
+  const root = homeRootRef.value
+  // 焦点在设置 / 对话框等 teleport 到 body 的界面里时，不把 Ctrl+F 抢到会话搜索。
+  // 没有焦点时 target 是 body / documentElement，这时仍按会话页处理。
+  if (target && target !== document.body && target !== document.documentElement
+    && root && !root.contains(target)) return
+  const targetEl = event.target as Element | null
+  const insideMarkdownReader = !!targetEl?.closest?.('.md')
+  if (insideMarkdownReader && activeDockTabView.value?.kind === 'file') return
+  event.preventDefault()
+  void openSearchDock()
 }
 
 // ==================== 工作区（输入框左下角）：**每个聊天各自一份** ====================
@@ -4216,6 +4305,56 @@ const onInputContextMenu = (e: MouseEvent) => {
 // ==================== 计算属性 ====================
 const currentChat = computed(() => chats.value[currentChatIndex.value])
 
+// ==================== 当前会话搜索：按需补齐完整历史 ====================
+/** 只在补齐「当前聊天」的完整历史时显示加载态 */
+const chatSearchLoading = computed(() =>
+  !!searchHydratingId.value
+  && searchHydratingId.value === String(currentChat.value?.id || ''),
+)
+
+/**
+ * 搜索必须覆盖整份会话：大对话只加载了尾部窗口（__windowed）时，一旦输入关键词就把完整历史换进来。
+ * 窗口对象里的消息下标只相对于尾部，补齐完成前不能拿它做跳转，所以面板在 loading 期间禁用结果。
+ */
+async function ensureCurrentChatSearchable(): Promise<void> {
+  const initial: any = currentChat.value
+  if (!initial) return
+  const id = String(initial.id || '')
+  if (!id || (initial._lazy !== true && initial.__windowed !== true)) return
+  if (searchHydratingId.value === id) return
+  const seq = ++searchHydrateSeq
+  searchHydratingId.value = id
+  try {
+    let chat: any = chats.value.find((c: any) => String(c?.id || '') === id) || initial
+    if (chat._lazy === true) chat = await hydrateChat(chat)
+    const loaded: any = chats.value.find((c: any) => String(c?.id || '') === id) || chat
+    if (loaded && loaded._lazy !== true && loaded.__windowed === true) {
+      await hydrateChatFull(loaded)
+    }
+  } catch (error: any) {
+    if (seq === searchHydrateSeq) {
+      ElMessage.error(error?.message || (store.locales === 'zh'
+        ? '加载完整会话失败，当前仅搜索已加载的消息'
+        : 'Failed to load the full conversation; only loaded messages are searched'))
+    }
+  } finally {
+    if (seq === searchHydrateSeq && searchHydratingId.value === id) searchHydratingId.value = ''
+  }
+}
+
+watch(chatSearchQuery, (value) => {
+  if (!String(value || '').trim()) return
+  const chat: any = currentChat.value
+  if (chat && (chat._lazy === true || chat.__windowed === true)) void ensureCurrentChatSearchable()
+})
+
+watch(() => currentChat.value?.id, () => {
+  // 搜索词只属于当前会话；切换会话时清空并作废旧会话的加载态。
+  if (chatSearchQuery.value) chatSearchQuery.value = ''
+  searchHydrateSeq++
+  searchHydratingId.value = ''
+})
+
 /** Home 问答页仅在当前知识库有未完成/异常加工状态时显示一条紧凑提示 */
 const currentKbProcessingNotice = computed<{
   tone: 'warn' | 'error' | 'busy'
@@ -4289,8 +4428,8 @@ const currentChatJobOwners = computed<string[]>(() => {
   if (chat.mode === 'swarm' && String(swarmRunChatId.value || '') === String(chat.id || '')) extra.push('swarm')
   return chatJobOwnerIds(chat, extra)
 })
-/** 大会话正文从主进程加载期间先显示骨架，避免整块白屏。 */
-const chatHydrating = ref(false)
+/** 大会话正文从主进程加载期间先显示骨架，避免整块白屏。首次挂载从读取索引起就显示。 */
+const chatHydrating = ref(isFirstInit)
 /** 正在加载更早的窗口。 */
 const historyLoading = ref(false)
 
@@ -4452,6 +4591,60 @@ const collapseHistory = () => {
     const el = messageContainer.value
     if (el) el.scrollTop = el.scrollHeight
   })
+}
+
+/** 当前被搜索跳转高亮的消息下标（null = 没有高亮） */
+const highlightedMessageIndex = ref<number | null>(null)
+let messageJumpHighlightTimer: ReturnType<typeof setTimeout> | null = null
+const clearMessageJumpHighlight = () => {
+  if (messageJumpHighlightTimer !== null) {
+    clearTimeout(messageJumpHighlightTimer)
+    messageJumpHighlightTimer = null
+  }
+  highlightedMessageIndex.value = null
+}
+
+/**
+ * 点击搜索结果：展开早期消息 → 等待列表渲染 → 滚动到目标消息并短暂高亮。
+ * 窄屏 / 覆盖层下跳转后同时收起右侧栏，否则搜索面板会把目标消息盖住。
+ */
+async function jumpToSearchMessage(payload: { messageIndex: number; timestamp?: number }): Promise<void> {
+  if (chatSearchLoading.value) return
+  const chat: any = currentChat.value
+  const index = Number(payload?.messageIndex)
+  const total = Array.isArray(chat?.messages) ? chat.messages.length : 0
+  if (!chat || !Number.isInteger(index) || index < 0 || index >= total) return
+  // 搜索期间补齐历史可能已经换了聊天对象，但 id 必须仍是当前会话
+  const chatId = String(chat.id || '')
+
+  // 早期消息默认折叠；先展开，保证目标消息在 DOM 中。
+  if (!expandedHistory.value[chatId]) {
+    expandedHistory.value = { ...expandedHistory.value, [chatId]: true }
+  }
+  clearMessageJumpHighlight()
+  // 用户主动跳转后暂时退出「跟随底部」，避免流式输出把视口立刻拉回最后一条。
+  autoScrollEnabled.value = false
+  isUserScrolling.value = true
+  if (scrollTimeout.value) {
+    clearTimeout(scrollTimeout.value)
+    scrollTimeout.value = null
+  }
+  await nextTick()
+  const container = messageContainer.value
+  const target = container?.querySelector<HTMLElement>(`.message-item[data-message-index="${index}"]`)
+  if (!target) {
+    ElMessage.warning(store.locales === 'zh'
+      ? '这条消息暂时无法定位，可能已被删除或会话仍在加载'
+      : 'That message cannot be located right now; it may have been deleted or the chat is still loading')
+    return
+  }
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  highlightedMessageIndex.value = index
+  messageJumpHighlightTimer = setTimeout(() => {
+    highlightedMessageIndex.value = null
+    messageJumpHighlightTimer = null
+  }, 2200)
+  if (isDockOverlay.value) void closeDock()
 }
 
 /** 空聊天的引导提示（按当前对话模式给一句更贴合的话） */
@@ -4803,7 +4996,12 @@ const buildPendingItem = (opts?: { raw?: string }): Omit<PendingQueueItem, 'id' 
     text,
     display: content.trim() || (fileAttachments?.length ? fileAttachments.map(f => f.name).join('、') : ''),
     mode: currentChat.value.mode,
-    fileAttachments: (fileAttachments || []).map(f => ({ name: f.name, content: f.content, charCount: f.charCount })),
+    fileAttachments: (fileAttachments || []).map(f => ({
+      name: f.name,
+      content: f.content,
+      charCount: f.charCount,
+      ...(f.path ? { path: f.path } : {}),
+    })),
     images: imageUrls.length ? imageUrls : undefined,
   }
 }
@@ -4864,7 +5062,11 @@ const appendGuidanceUnit = (chat: any, text: string): boolean => {
 const pushQueuedToRunningAgent = async (chatId: string, item: PendingQueueItem): Promise<number> => {
   const chat = (chats.value || []).find((c: any) => c?.id === chatId)
   if (!chat) return 0
-  const delivered = await steerRunningAgents(chat, item.text)
+  // 智能体 / 集群运行中插话：把附件路径也一并送上，任意文件（含无正文解析的路径附件）都能按需读取
+  const agentAttachmentContext = (chat.mode === 'agent' || chat.mode === 'swarm')
+    ? buildAgentAttachmentContext(item.fileAttachments)
+    : ''
+  const delivered = await steerRunningAgents(chat, [agentAttachmentContext, item.text].filter(Boolean).join('\n\n'))
   if (!delivered) return 0
   // 时间线留痕：插到正在执行的气泡里（它生效的位置），而不是对话最底部
   const inTimeline = chat.mode !== 'swarm' && appendGuidanceUnit(chat, item.display || item.text)
@@ -5999,12 +6201,212 @@ const handleScroll = () => {
  * 只做一次 nextTick 不够：Markdown / 字体 / 图片 / 折叠步骤会在随后几帧继续撑高内容，
  * 先设的 scrollTop 就会停在中途。这里跨几帧重复对齐，直到布局稳定。
  */
-const settleChatScrollToBottom = async () => {
+const settleChatScrollToBottom = async (stillValid?: () => boolean) => {
   for (let i = 0; i < 6; i++) {
     await nextTick()
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    if (stillValid && !stillValid()) return
     if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
     await new Promise<void>((resolve) => setTimeout(resolve, 35))
+  }
+}
+
+/** 与现有 handleWheel / handleScroll 一致的「贴底」判定 */
+const CHAT_SCROLL_FOLLOW_THRESHOLD = 10
+const isChatScrollAtBottom = (container: HTMLElement): boolean =>
+  container.scrollHeight - container.scrollTop - container.clientHeight < CHAT_SCROLL_FOLLOW_THRESHOLD
+
+/** 读取当前会话的可见消息锚点（对应 DSH 的 chatScroll 语义位置） */
+const captureChatScrollPosition = (chat: any, container: HTMLElement): ChatScrollPosition => {
+  const rows = container.querySelectorAll<HTMLElement>('.message-item')
+  const viewRect = container.getBoundingClientRect()
+  let anchor: HTMLElement | null = null
+  if (rows.length) {
+    // 第一条「底边进入视口」的消息，等价于 DSH 按序列找可见锚点（二分，避免逐条读取布局）。
+    let low = 0
+    let high = rows.length
+    while (low < high) {
+      const mid = (low + high) >> 1
+      if (rows[mid].getBoundingClientRect().bottom > viewRect.top + 1) high = mid
+      else low = mid + 1
+    }
+    anchor = rows[low] || null
+    if (anchor && anchor.getBoundingClientRect().top >= viewRect.bottom) anchor = rows[0]
+  }
+  let anchorIndex = -1
+  let anchorTimestamp: number | undefined
+  let anchorRole: string | undefined
+  let anchorTop = 0
+  if (anchor) {
+    const index = Number(anchor.getAttribute('data-message-index'))
+    if (Number.isInteger(index) && index >= 0) {
+      anchorIndex = index
+      const message = Array.isArray(chat?.messages) ? chat.messages[index] : null
+      const timestamp = Number(message?.timestamp)
+      if (Number.isFinite(timestamp) && timestamp > 0) anchorTimestamp = timestamp
+      if (typeof message?.role === 'string' && message.role) anchorRole = message.role
+    }
+    anchorTop = anchor.getBoundingClientRect().top - viewRect.top
+  }
+  return {
+    anchorIndex,
+    ...(anchorTimestamp ? { anchorTimestamp } : {}),
+    ...(anchorRole ? { anchorRole } : {}),
+    anchorTop,
+    scrollTop: container.scrollTop,
+  }
+}
+
+/** 记下当前聊天是「跟随尾部」（保存 null）还是「上滑阅读」（保存可见消息锚点）。 */
+const saveCurrentChatScrollMemory = () => {
+  const chat: any = currentChat.value
+  const container = messageContainer.value
+  if (!chat || !container || chatHydrating.value) return
+  const id = String(chat.id || '')
+  if (!id) return
+  if (isChatScrollAtBottom(container)) {
+    saveChatScrollPosition(id, null)
+    return
+  }
+  saveChatScrollPosition(id, captureChatScrollPosition(chat, container))
+}
+
+/** 按消息锚点（时间戳 / 角色 / 下标）在当前 DOM 中找到可见行。 */
+const findChatScrollAnchorRow = (
+  container: HTMLElement,
+  saved: ChatScrollPosition,
+  targetIndex: number,
+): HTMLElement | null => {
+  const direct = targetIndex >= 0
+    ? container.querySelector<HTMLElement>(`.message-item[data-message-index="${targetIndex}"]`)
+    : null
+  if (direct) {
+    const sameTimestamp = saved.anchorTimestamp === undefined
+      || Number(direct.getAttribute('data-message-timestamp')) === saved.anchorTimestamp
+    const sameRole = !saved.anchorRole || direct.getAttribute('data-message-role') === saved.anchorRole
+    if (sameTimestamp && sameRole) return direct
+  }
+  if (saved.anchorTimestamp !== undefined) {
+    const rows = container.querySelectorAll<HTMLElement>('.message-item')
+    let best: HTMLElement | null = null
+    let bestDistance = Infinity
+    for (const row of rows) {
+      if (Number(row.getAttribute('data-message-timestamp')) !== saved.anchorTimestamp) continue
+      if (saved.anchorRole && row.getAttribute('data-message-role') !== saved.anchorRole) continue
+      const index = Number(row.getAttribute('data-message-index'))
+      const distance = Math.abs((Number.isInteger(index) ? index : -1) - saved.anchorIndex)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        best = row
+      }
+    }
+    if (best) return best
+  }
+  return direct
+}
+
+let chatScrollRestoreSeq = 0
+
+/**
+ * 从其它模块返回 Home 时恢复阅读位置（对齐 DSH ChatReading.restore）：
+ * - 记忆为空（原先停在底部）→ 立即贴底，并跨几帧跟随后续排版；
+ * - 记忆为消息锚点（原先上滑阅读）→ 等 DOM 重建后把同一条消息放回相同视口位置；
+ * - 早期消息被默认折叠时，如果锚点更早则先展开历史，避免锚点找不到。
+ */
+const restoreChatScrollOnReenter = async () => {
+  const seq = ++chatScrollRestoreSeq
+  const chat: any = currentChat.value
+  const id = String(chat?.id || '')
+  if (!chat || !id) return
+  const stillValid = () => seq === chatScrollRestoreSeq
+    && String(currentChat.value?.id || '') === id
+
+  // 先暂停自动跟随，防止恢复过程中 immediate watcher / 后台输出把视口拉到底。
+  autoScrollEnabled.value = false
+  isUserScrolling.value = true
+  if (scrollTimeout.value) {
+    clearTimeout(scrollTimeout.value)
+    scrollTimeout.value = null
+  }
+
+  const saved = readChatScrollPosition(id)
+  if (!saved) {
+    autoScrollEnabled.value = true
+    isUserScrolling.value = false
+    await settleChatScrollToBottom(stillValid)
+    return
+  }
+
+  const messages: any[] = Array.isArray(chat.messages) ? chat.messages : []
+  const matchesAnchor = (message: any) => {
+    if (!message) return false
+    if (saved.anchorTimestamp !== undefined && Number(message.timestamp) !== saved.anchorTimestamp) return false
+    if (saved.anchorRole && message.role !== saved.anchorRole) return false
+    return true
+  }
+  let targetIndex = Number.isInteger(saved.anchorIndex) ? saved.anchorIndex : -1
+  if (targetIndex < 0 || !matchesAnchor(messages[targetIndex])) {
+    targetIndex = -1
+    if (saved.anchorTimestamp !== undefined) {
+      let bestDistance = Infinity
+      for (let i = 0; i < messages.length; i++) {
+        if (!matchesAnchor(messages[i])) continue
+        const distance = Math.abs(i - saved.anchorIndex)
+        if (distance < bestDistance) {
+          bestDistance = distance
+          targetIndex = i
+        }
+      }
+    }
+  }
+
+  // 早期消息默认折叠：锚点在折叠区时先展开，保证目标消息能重新挂回 DOM。
+  if (targetIndex >= 0 && targetIndex < historyStartIndex.value) {
+    expandedHistory.value = { ...expandedHistory.value, [id]: true }
+  }
+
+  await nextTick()
+  if (!stillValid()) return
+  const alignAnchor = (): boolean => {
+    const container = messageContainer.value
+    if (!container) return false
+    const row = findChatScrollAnchorRow(container, saved, targetIndex)
+    if (!row) return false
+    const rowTop = row.getBoundingClientRect().top - container.getBoundingClientRect().top
+    container.scrollTop += rowTop - saved.anchorTop
+    return true
+  }
+
+  const firstContainer = messageContainer.value
+  if (!firstContainer) {
+    autoScrollEnabled.value = true
+    return
+  }
+  if (!alignAnchor()) {
+    // 锚点消息已不在（删除 / 切换历史窗口）：退回原始 scrollTop，至少不跳回顶部。
+    firstContainer.scrollTop = Math.max(0, saved.scrollTop)
+  }
+  // 图片 / 折叠步骤 / 历史窗口会在随后几帧改变上方高度，连续把锚点校正回原视口位置。
+  for (let i = 0; i < 4; i++) {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+    if (!stillValid()) return
+    alignAnchor()
+  }
+  if (!stillValid()) return
+  const container = messageContainer.value
+  if (!container) return
+  const following = isChatScrollAtBottom(container)
+  autoScrollEnabled.value = following
+  isUserScrolling.value = !following
+  if (following) {
+    saveChatScrollPosition(id, null)
+  } else {
+    const current: any = currentChat.value
+    if (current && String(current.id || '') === id) {
+      saveChatScrollPosition(id, captureChatScrollPosition(current, container))
+    }
   }
 }
 
@@ -7086,10 +7488,15 @@ const handleFileUpload = async (event: Event) => {
 
 /**
  * 把文件加入待发送附件（上传按钮与「拖入窗口」共用同一套逻辑）。
- * 图片 → 多模态附图；可解析文档 → 读取文本作为附件；其余类型提示不支持。
+ * 图片 → 多模态附图；普通聊天 / 知识库 / 工作流 → 只接受可解析文档并读取正文；
+ * 智能体 / 集群 → 任意桌面文件只附磁盘路径，由智能体用文件工具按需读取。
  */
 const addFilesAsUploads = async (files: File[]) => {
   if (!files.length) return
+  // 智能体 / 集群有文件工具，普通文件只把磁盘路径交给它按需读取（与 DSH 一致）：
+  // 这两种模式不做扩展名白名单与文档大小限制；普通聊天 / 知识库 / 工作流保持原有解析限制。
+  const chatMode = String(currentChat.value?.mode || '')
+  const agentAttachmentMode = chatMode === 'agent' || chatMode === 'swarm'
   try {
     for (const file of files) {
       // 图片处理
@@ -7109,6 +7516,33 @@ const addFilesAsUploads = async (files: File[]) => {
         continue
       }
 
+      // 拖入/选择的文件先拿磁盘真实路径（仅桌面端能拿到；网页 / 安卓为空）
+      const filePath = droppedFilePath(file)
+
+      // 智能体 / 集群：任意普通文件按原样路径附上，不读正文、不校验扩展名 / 大小
+      if (agentAttachmentMode && filePath) {
+        try {
+          const info = await getPlatform().fs.getInfo(filePath)
+          if (info?.type === 'folder') {
+            ElMessage.warning(store.locales == 'zh'
+              ? `暂不支持拖入文件夹: ${file.name}`
+              : `Folders are not supported: ${file.name}`)
+            continue
+          }
+        } catch {
+          // 拿不到类型信息时不阻止附件：路径仍可交给智能体的文件工具尝试读取
+        }
+        currentUploads.value.push({
+          kind: 'file',
+          data: '',
+          name: file.name || filePath,
+          size: file.size,
+          path: filePath,
+          parsedContent: ''
+        })
+        continue
+      }
+
       // 文档文件处理（Markdown / Word / PDF 等）
       if (isParseableFile(file.name)) {
         if (file.size > 20 * 1024 * 1024) {
@@ -7116,9 +7550,6 @@ const addFilesAsUploads = async (files: File[]) => {
           continue
         }
 
-        // 拖入的文件必须先拿到磁盘真实路径：Electron 32 起 Chromium 移除了非标准的
-        // `File.path`，只剩文件名；按文件名去读必然 ENOENT（见 platform/droppedFile.ts）。
-        const filePath = droppedFilePath(file)
         // 桌面端：经平台层读取并解析（docx / pdf / xlsx 等需宿主解析）；
         // 无路径时（网页 / 安卓 / 虚拟文件来源）只能读文本：文本类直接 file.text()，
         // 二进制文档明确提示 —— File.text() 会把 zip / PDF 字节按 UTF-8 解成乱码，不能当正文。
@@ -7270,11 +7701,12 @@ const buildUserMessageFromUploads = (message: string): {
   const fileAttachments: Array<{ name: string; content: string; charCount: number; path?: string }> = []
 
   for (const item of currentUploads.value) {
-    if (item.kind === 'file' && item.parsedContent) {
+    if (item.kind === 'file' && (item.parsedContent || item.path)) {
+      const content = item.parsedContent || ''
       fileAttachments.push({
         name: item.name,
-        content: item.parsedContent,
-        charCount: item.charCount || item.parsedContent.length,
+        content,
+        charCount: item.charCount || content.length,
         path: item.path
       })
     } else if (item.kind === 'image') {
@@ -7673,6 +8105,10 @@ onMounted(async () => {
     if (inputEl) composerResizeObserver.observe(inputEl)
   }
   window.addEventListener('resize', updateComposerShift)
+  // 会话页 Ctrl+F：打开 / 切到右侧栏「搜索」标签
+  // 用捕获阶段：右侧栏里延迟挂载的 Markdown 阅读器可能有自己的 Ctrl+F 监听，
+  // 先让主页判断焦点是否在它里面，再决定打开会话搜索还是保留文档查找。
+  window.addEventListener('keydown', onHomeSearchShortcut, true)
   // 手机模式（细长窗口或窄窗口）：列表/对话整屏切换；高宽比判定与窗口监听见 useTallLayout
   if (isFirstInit || chats.value.length === 0) {
     await loadChatsFromStorage()
@@ -7793,6 +8229,7 @@ onBeforeUnmount(() => {
   composerResizeObserver?.disconnect()
   composerResizeObserver = null
   window.removeEventListener('resize', updateComposerShift)
+  window.removeEventListener('keydown', onHomeSearchShortcut, true)
   store.saveConfig()
   window.removeEventListener('ai-chats-cleared', onAiChatsCleared)
   window.removeEventListener('beforeunload', onBeforeUnloadChatArchive)
@@ -7805,6 +8242,9 @@ onBeforeUnmount(() => {
   if (scrollTimeout.value) {
     clearTimeout(scrollTimeout.value)
   }
+  clearMessageJumpHighlight()
+  // 切模块会卸载 Home（聊天数据保留、消息 DOM 重建）：记住当前是贴底还是上滑阅读位置
+  saveCurrentChatScrollMemory()
   if (connectionTestTimeout.value) {
     clearTimeout(connectionTestTimeout.value)
   }
@@ -9123,6 +9563,8 @@ async function hydrateChat(chat: any, opts?: { window?: boolean; windowBytes?: n
     _lazy: false,
     _messageCount: undefined,
     _lastMessageAt: undefined,
+    // 右侧栏标签是实时 UI 状态（可能需要等防抖落盘）：后台补历史时保留当前这一份。
+    dock: chat.dock ?? full.dock,
     __windowed: opts?.window === true && full.__windowed !== false,
   }
   // 列表索引已由主进程收口为完成时，不能让旧日志里的运行标记把会话“点回运行中”。
@@ -9163,6 +9605,8 @@ async function hydrateChatFull(chat: any): Promise<any> {
     clearMcpChatRunningFlags(full)
   }
   full.draft = chat.draft ?? full.draft
+  // 搜索等场景会在刚切标签后立刻补完整历史；不能拿磁盘里稍旧的 dock 把当前标签换掉。
+  full.dock = chat.dock ?? full.dock
   full.__windowed = false
   delete full.__hasMoreHistory
   delete full.__oldestSeq
@@ -9191,6 +9635,7 @@ async function loadEarlierHistory(): Promise<void> {
       clearMcpChatRunningFlags(next)
     }
     next.draft = chat.draft ?? next.draft
+    next.dock = chat.dock ?? next.dock
     const index = chats.value.findIndex((c: any) => String(c?.id) === id)
     if (index < 0) return
     chats.value.splice(index, 1, next)
@@ -9428,9 +9873,12 @@ const loadChatsFromStorage = async () => {
       if (staleMcpChatIds.size === 0) saveChats()
       // 应用重启后的安全恢复询问：本次启动只问当前聊天一次，由用户决定是否继续。
       setTimeout(() => { maybePromptInterruptedResume() }, 900)
+    } else {
+      chatHydrating.value = false
     }
   } catch (e) {
     console.error('加载聊天记录失败:', e)
+    chatHydrating.value = false
   }
 }
 
@@ -11855,7 +12303,8 @@ const restoreExecutionView = () => {
       'step-executing'
     )
   }
-  scrollToBottom()
+  // 从其它模块回来：原先贴底则重新贴底；原先上滑阅读则按消息锚点恢复原位置。
+  void restoreChatScrollOnReenter()
 }
 
 // 后台执行产生输出（消息内容增长）时：
@@ -14893,7 +15342,7 @@ const processGroupLabel = (group: any, message: any): string => {
   const fallbackEnd = message?.isExecuting !== true && msgTs > 0 && msgDur > 0 ? msgTs + msgDur : 0
   // 标题后只追加运行耗时，不再叠加快照式步骤数 / 操作次数。
   const durationMs = processGroupDurationMs(units, { live, fallbackEnd })
-  return durationMs > 0 ? `${heading} · ${(durationMs / 1000).toFixed(1)}s` : heading
+  return durationMs > 0 ? `${heading} · ${formatStepDuration(durationMs)}` : heading
 }
 
 const displayUnits = (message: any): any[] => {
@@ -14927,7 +15376,9 @@ const displayUnits = (message: any): any[] => {
     const units = part.units
     const key = processGroupStateKey(message, part.key)
     const containsCurrent = !!lastUnit && lastUnit.stepType !== 'content' && units.includes(lastUnit)
-    const defaultOpen = folded ? false : (liveCollapsed ? containsCurrent : true)
+    // 运行中“只显示当前步骤”时，组默认折叠成一行：当前步骤由实时折叠行标题展示，
+    // 不再同时展开组头与内部工具卡片两层；需要看详情时用户再手动点开。
+    const defaultOpen = !folded && !liveCollapsed
     const override = processGroupExpanded.value[key]
     const open = typeof override === 'boolean' ? override : defaultOpen
     rows.push({
@@ -14939,11 +15390,6 @@ const displayUnits = (message: any): any[] => {
       id: `process-group:${part.key}`,
     })
     if (!open) continue
-    if (liveCollapsed && override === undefined && defaultOpen) {
-      // 运行中「只显示当前步骤」：保留最新过程段里真正当前的那一步。
-      if (containsCurrent) rows.push(lastUnit)
-      continue
-    }
     rows.push(...units.filter((u) => visibleProcess.has(u)))
   }
   return rows
@@ -15122,10 +15568,7 @@ const unitDuration = (unit: any): string => {
   const start = Number(unit?.startTime) || 0
   const end = Number(unit?.endTime) || 0
   if (!start || !end || end < start) return ''
-  const ms = end - start
-  if (ms < 1000) return `${ms}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
+  return formatStepDuration(end - start)
 }
 
 /** 有「退出状态」的工具：只有它们用中性胶囊（对齐 DSH：其它错误仍用错误色图标） */
@@ -17007,6 +17450,26 @@ select {
   animation: fadeIn 0.2s ease;
   position: relative;
   transition: all 0.2s ease;
+}
+
+/* 搜索跳转：滚动到位后短暂描边 + 底色提示，2.2s 后由脚本移除类名 */
+.message-item.search-jump-highlight {
+  animation: chatSearchJumpHighlight 2.2s ease-out;
+}
+
+@keyframes chatSearchJumpHighlight {
+  0% {
+    background-color: color-mix(in srgb, var(--fontActiveColor) 24%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--fontActiveColor) 42%, transparent);
+  }
+  30% {
+    background-color: color-mix(in srgb, var(--fontActiveColor) 17%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--fontActiveColor) 28%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
 }
 
 @keyframes fadeIn {

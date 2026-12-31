@@ -960,8 +960,53 @@ const pasteFiles = async function () {
   }
 }
 
-// ---- 拖放（拖到文件夹 → 移动；外部文件拖入 → 复制导入） ----
+// ---- 拖放（拖到文件夹 → 移动；外部文件拖入 → 复制导入；拖出窗口 → 交给系统文件拖拽） ----
+const nativeFileDragAvailable = getRuntimeKind() === 'electron'
+/** 拖出到系统时，若当前项已在多选集合中则带上全部选中项；否则只拖当前项。 */
+const nativeDragPathsFor = function (item: any): string[] {
+  const selected = selectedPaths.value
+  const paths = selected.includes(item.path) && selected.length > 1 ? selected : [item.path]
+  return Array.from(new Set(paths.map((p) => String(p || '')).filter(Boolean)))
+}
+/**
+ * 统一走系统原生文件拖拽：Electron 42 起，应用能接收自己 startDrag 拖回本窗口的 drop，
+ * 因此同一次拖动既能在窗口内落文件夹（继续走原有 move 逻辑），也能落到资源管理器 / 桌面。
+ * 拖动期间 dragPaths 保持记录本次文件集合；Promise 在拖动结束后才 resolve，此时再清空状态。
+ */
+const onItemNativeDragStart = async function (e: DragEvent, item: any) {
+  if (!nativeFileDragAvailable || isRemoteDir.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  dragOverPath.value = ''
+  const paths = nativeDragPathsFor(item)
+  if (!paths.length) return
+  dragPaths.value = paths
+  if (e.dataTransfer) {
+    // 原生拖拽在 Windows 上是 copy-only；同时保留文本 / 路径数据，兼容窗口内编辑器 drop。
+    e.dataTransfer.effectAllowed = 'copy'
+    try { e.dataTransfer.setData('text/plain', paths[0]) } catch { /* ignore */ }
+    try { e.dataTransfer.setData('application/x-aikm-path', paths[0]) } catch { /* ignore */ }
+  }
+  try {
+    const res = await getPlatform().app.startDragFiles({ paths })
+    if (res && res.ok === false && res.error && res.error !== 'not-supported') {
+      ElMessage.error(store.locales === 'zh' ? `拖出失败：${res.error}` : `Drag out failed: ${res.error}`)
+    }
+  } catch (err: any) {
+    ElMessage.error(store.locales === 'zh'
+      ? `拖出失败：${err?.message || '未知错误'}`
+      : `Drag out failed: ${err?.message || 'unknown error'}`)
+  } finally {
+    dragPaths.value = []
+    dragOverPath.value = ''
+  }
+}
 const onItemDragStart = function (e: DragEvent, item: any) {
+  if (nativeFileDragAvailable && !isRemoteDir.value) {
+    void onItemNativeDragStart(e, item)
+    return
+  }
+  // 网页 / 安卓没有系统文件拖拽：保留原来的 HTML5 内部拖拽（移动 / 插入路径）。
   dragPaths.value = [item.path]
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
@@ -973,7 +1018,7 @@ const onItemDragStart = function (e: DragEvent, item: any) {
 const onFolderDragOver = function (e: DragEvent, folder: any) {
   e.preventDefault()
   e.stopPropagation()
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (e.dataTransfer) e.dataTransfer.dropEffect = nativeFileDragAvailable ? 'copy' : 'move'
   dragOverPath.value = folder.path
 }
 const onFolderDrop = async function (e: DragEvent, folder: any) {

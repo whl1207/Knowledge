@@ -507,6 +507,7 @@ const appPort: AppPort = {
   async isSettingsWindowOpen() { return false },
   async notifyUiReady() { /* 网页端无宿主就绪握手 */ },
   async notifyFileChanged() { /* 单页，无广播对象 */ },
+  async startDragFiles() { return { ok: false, error: 'not-supported' } },
   /** 后台 shell 任务：浏览器 / 安卓端没有本机 shell，返回空列表 */
   async listShellJobs() { return { ok: true, jobs: [] } },
   async killShellJob() { return { ok: false, error: 'not-supported' } },
@@ -548,6 +549,7 @@ const hostPort: HostPort = {
   },
   docs: {
     async docxToMarkdown() { return { error: 'not-supported' } },
+    async ofdToPdf() { return { error: 'not-supported' } },
     async exportPdf() { return { success: false, error: 'not-supported' } },
     async exportPdfOverlay() { return { success: false, error: 'not-supported' } },
     async printSlidesPdf() { return { success: false, error: 'not-supported' } },

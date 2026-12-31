@@ -1312,8 +1312,9 @@ function makeAppPort(deps: AndroidDeps): AppPort {
     async cleanUserdataCache() { return { ok: false, error: 'not-supported' } },
     async userdataCacheInfo() { return { ok: false, bytes: 0 } },
     async isSettingsWindowOpen() { return false },
-    async notifyUiReady() { /* 无宿主握手 */ },
-    async notifyFileChanged() { /* 单窗口 */ },
+  async notifyUiReady() { /* 无宿主握手 */ },
+  async notifyFileChanged() { /* 单窗口 */ },
+  async startDragFiles() { return { ok: false, error: 'not-supported' } },
     /** 后台 shell 任务：浏览器 / 安卓端没有本机 shell，返回空列表 */
     async listShellJobs() { return { ok: true, jobs: [] } },
     async killShellJob() { return { ok: false, error: 'not-supported' } },
@@ -1362,6 +1363,7 @@ const hostPort: HostPort = {
   },
   docs: {
     async docxToMarkdown() { return { error: 'not-supported' } },
+    async ofdToPdf() { return { error: 'not-supported' } },
     async exportPdf() { return { success: false, error: 'not-supported' } },
     async exportPdfOverlay() { return { success: false, error: 'not-supported' } },
     async printSlidesPdf() { return { success: false, error: 'not-supported' } },

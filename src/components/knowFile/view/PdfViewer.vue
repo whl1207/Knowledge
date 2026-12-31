@@ -31,6 +31,11 @@ import { getPlatform } from '@/platform'
     path?: string
     /** 可选：直接提供 PDF 的 base64（不含 data: 前缀）。用于远程文件预览，跳过本地 IPC 读取 */
     base64?: string
+    /**
+     * PDF 仅来自 base64（例如 OFD 转换结果），path 只用于显示文件名。
+     * 禁止把它当成可覆盖 / 可叠加的本地 PDF 路径使用。
+     */
+    base64Only?: boolean
   }>()
 
   const emit = defineEmits<{
@@ -2440,7 +2445,7 @@ import { getPlatform } from '@/platform'
   }
 
   /** 本地文档路径：远程预览路径是 `remote:/host:port/...`，不能当成本地落盘路径用 */
-  const localDocPath = (): string => (props.path && !props.path.startsWith('remote:') ? props.path : '')
+  const localDocPath = (): string => (props.path && !props.base64Only && !props.path.startsWith('remote:') ? props.path : '')
 
   /** 全文翻译的默认落盘路径：与原 PDF 同目录的 `<原名>.translated.pdf`（远程 / base64 预览落到工作区） */
   const fullTranslationDefaultPath = (): string => {
@@ -3438,7 +3443,7 @@ ${spreads.join('')}
     <PdfPageEditor
       v-if="pageEditorOpen"
       v-model="pageEditorOpen"
-      :path="props.path"
+      :path="props.base64Only ? '' : props.path"
       :base64="props.base64"
       @saved="onPageEditorSaved"
     />

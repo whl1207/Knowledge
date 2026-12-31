@@ -1850,7 +1850,7 @@ const translations = {
         title: '弄清概念、认识文件类型',
         items: [
           '先看 <strong>概念介绍</strong>：大模型 / 智能体 / 工具 / MCP / 技能 / 知识库 / PTC / 插件各是什么，一口气理清',
-          '文件分两类：<strong>通用文件</strong>（Markdown / Word / PDF / 图片 / 网页，以及 Excalidraw 白板、draw.io 图表）与<strong>专属文件</strong>（<code>.kb</code> 知识库、<code>.flow.yml</code> 工作流、<code>.task</code> 脚手架、<code>.data</code> 数据画布），双击即用对应视图打开',
+          '文件分两类：<strong>通用文件</strong>（Markdown / Word / PDF / OFD / 图片 / 网页，以及 Excalidraw 白板、draw.io 图表）与<strong>专属文件</strong>（<code>.kb</code> 知识库、<code>.flow.yml</code> 工作流、<code>.task</code> 脚手架、<code>.data</code> 数据画布），双击即用对应视图打开',
           '需要扩展能力时看<strong>插件</strong>：给智能体加工具，或往界面加主面板 / 设置页签 / 快捷键'
         ]
       },
@@ -1924,7 +1924,7 @@ const translations = {
     generalFiles: {
       overview: {
         title: '什么是通用文件？',
-        desc: '<strong>通用文件</strong>是你日常真正读写的东西：Markdown 笔记、Word / PDF 文档、图片音视频、纯文本、Excel、本地网页，以及 <strong>Mermaid 图表</strong>（<code>.mmd</code>）、<strong>Excalidraw 白板</strong>与 <strong>draw.io 图表</strong>。它们都在<strong>知识管理</strong>里创建与打开，双击即用最合适的视图渲染。'
+        desc: '<strong>通用文件</strong>是你日常真正读写的东西：Markdown 笔记、Word / PDF / OFD 文档、图片音视频、纯文本、Excel、本地网页，以及 <strong>Mermaid 图表</strong>（<code>.mmd</code>）、<strong>Excalidraw 白板</strong>与 <strong>draw.io 图表</strong>。它们都在<strong>知识管理</strong>里创建与打开，双击即用最合适的视图渲染。'
       },
       views: {
         title: '通用视图（11 种）'
@@ -1936,7 +1936,7 @@ const translations = {
           { title: '源码编辑', desc: 'Monaco 编辑器直接改 Markdown 原文（含 YAML 头），支持 AI 辅助与拖入图片 / 文件自动生成引用链接；<code>.py</code> / <code>.json</code> 等代码与数据文件也在这里以文本方式打开。' },
           { title: '可视编辑（块编辑）', desc: '块式富文本：输入 <code>/</code> 唤出块类型菜单，块手柄菜单的「转换为」可在标题 / 列表 / 表格 / 代码之间转换。' },
           { title: '思维导图 / 演示', desc: '导图按 Markdown 标题层级生成；演示把 Markdown 转成幻灯片（按 <code>---</code> 或智能切分分页，支持目录 / 全屏 / 主题切换）；两者在触屏上都可左右滑动翻页。' },
-          { title: '其它文档类型', desc: 'Word 自动转 Markdown 渲染并可导出 Markdown；PDF 支持分页浏览、缩放、OCR 与<strong>逐页 / 全文翻译</strong>（全文翻译不叠加译文，完成后可导出 PDF；在「翻译设置 → 布局」里可选<strong>叠加译文</strong>——保留原页面、译文按原段落位置叠加并避让插图，或<strong>左右对照</strong>——左侧原页面、右侧译文）；Excel 转 Markdown 表格；图片 / 视频 / 纯文本各有对应预览；本地网页（<code>.html</code> / <code>.htm</code>）在文件视图里用 iframe 渲染（浏览看效果、源码编辑改 HTML），与其它文件一样进标签页 / 窗口，不再另开内置浏览器。' },
+          { title: '其它文档类型', desc: 'Word 自动转 Markdown 渲染并可导出 Markdown；PDF 支持分页浏览、缩放、OCR 与<strong>逐页 / 全文翻译</strong>（全文翻译不叠加译文，完成后可导出 PDF；在「翻译设置 → 布局」里可选<strong>叠加译文</strong>——保留原页面、译文按原段落位置叠加并避让插图，或<strong>左右对照</strong>——左侧原页面、右侧译文）；OFD 会自动转换为 PDF 后复用同一阅读器（只读预览，不改写原文件）；Excel 转 Markdown 表格；图片 / 视频 / 纯文本各有对应预览；本地网页（<code>.html</code> / <code>.htm</code>）在文件视图里用 iframe 渲染（浏览看效果、源码编辑改 HTML），与其它文件一样进标签页 / 窗口，不再另开内置浏览器。' },
           { title: 'Mermaid 图表（.mmd / .mermaid）', desc: '<strong>浏览</strong>视图把整份源码渲染成一张图，点图可放大 / 平移 / 导出 PNG、SVG；<strong>源码编辑</strong>视图改文本。渲染失败时原地显示错误与源码便于修正；空文件默认直接进源码编辑。' },
           { title: 'PDF 页面管理', desc: 'PDF 右键菜单的「页面管理…」（固定在一级菜单最下面）把整份 PDF 拆成一页一张的缩略图：可把别的 PDF <strong>合并</strong>进来、勾选后<strong>删除</strong>整页、拖拽缩略图<strong>调整顺序</strong>、单页 / 整组 / <strong>全部页面</strong>旋转（工具栏「全部左转 / 全部右转」）；确认后由 pdf-lib 重新组页，可覆盖原文件或另存为新 PDF（远程预览只能另存）。右键菜单里的「翻译」「阅读主题」「视图旋转」都是二级菜单，其中视图旋转作用于<strong>整份文档</strong>（只改显示、不改文件）。' }
         ]
@@ -3131,7 +3131,7 @@ const translations = {
         title: 'Learn the concepts & the file types',
         items: [
           'Read <strong>Concepts</strong> first: what an LLM, agent, tool, MCP, skill, knowledge base, PTC and plugin each are — one page clears it all up',
-          'Files come in two kinds: <strong>general files</strong> (Markdown / Word / PDF / images / web pages plus Excalidraw whiteboards and draw.io diagrams) and <strong>special files</strong> (<code>.kb</code> knowledge base, <code>.flow.yml</code> workflow, <code>.task</code> scaffold, <code>.data</code> data canvas); double-click to open each with its own view',
+          'Files come in two kinds: <strong>general files</strong> (Markdown / Word / PDF / OFD / images / web pages plus Excalidraw whiteboards and draw.io diagrams) and <strong>special files</strong> (<code>.kb</code> knowledge base, <code>.flow.yml</code> workflow, <code>.task</code> scaffold, <code>.data</code> data canvas); double-click to open each with its own view',
           'Need to extend the app? See <strong>Plugins</strong>: add tools to agents, or add a main panel / settings tab / hotkey to the UI'
         ]
       },
@@ -3205,7 +3205,7 @@ const translations = {
     generalFiles: {
       overview: {
         title: 'What are general files?',
-        desc: '<strong>General files</strong> are the everyday things you read and write: Markdown notes, Word / PDF documents, images and media, plain text, Excel, local web pages, plus <strong>Mermaid diagrams</strong> (<code>.mmd</code>), <strong>Excalidraw whiteboards</strong> and <strong>draw.io diagrams</strong>. All of them are created and opened in <strong>Knowledge Management</strong>, rendered by whichever view fits best on double-click.'
+        desc: '<strong>General files</strong> are the everyday things you read and write: Markdown notes, Word / PDF / OFD documents, images and media, plain text, Excel, local web pages, plus <strong>Mermaid diagrams</strong> (<code>.mmd</code>), <strong>Excalidraw whiteboards</strong> and <strong>draw.io diagrams</strong>. All of them are created and opened in <strong>Knowledge Management</strong>, rendered by whichever view fits best on double-click.'
       },
       views: {
         title: 'General views (11)'
@@ -3217,7 +3217,7 @@ const translations = {
           { title: 'Source edit', desc: 'Monaco editor over the raw Markdown (incl. YAML front matter), with AI assistance and drag-and-drop to create reference links; code and data files such as <code>.py</code> / <code>.json</code> open as text here too.' },
           { title: 'Visual edit (blocks)', desc: 'Block-based rich text: type <code>/</code> for the block menu, and the block handle’s “Convert to” switches between heading / list / table / code.' },
           { title: 'Mind map / Presentation', desc: 'The mind map follows heading levels; Presentation turns Markdown into slides (split by <code>---</code> or smart splitting, with outline / full-screen / themes); both turn pages with a left / right swipe on touch screens.' },
-          { title: 'Other document types', desc: 'Word is converted to Markdown for preview and can be exported back; PDF supports paging, zoom, OCR and <strong>page-by-page / full-document translation</strong> (the full result does not overlay the pages and can be exported as a PDF; under Translation settings → Layout choose <strong>Overlay</strong> — original pages preserved with translations placed over the source paragraphs and kept clear of figures, or <strong>Side by side</strong> — original page on the left, translation on the right); Excel becomes a Markdown table; images / video / plain text have their own previews; local web pages (<code>.html</code> / <code>.htm</code>) open in the <strong>built-in browser</strong>.' },
+          { title: 'Other document types', desc: 'Word is converted to Markdown for preview and can be exported back; PDF supports paging, zoom, OCR and <strong>page-by-page / full-document translation</strong> (the full result does not overlay the pages and can be exported as a PDF; under Translation settings → Layout choose <strong>Overlay</strong> — original pages preserved with translations placed over the source paragraphs and kept clear of figures, or <strong>Side by side</strong> — original page on the left, translation on the right); OFD is converted to PDF and shown in the same read-only viewer without modifying the original file; Excel becomes a Markdown table; images / video / plain text have their own previews; local web pages (<code>.html</code> / <code>.htm</code>) open in the <strong>built-in browser</strong>.' },
           { title: 'Mermaid diagrams (.mmd / .mermaid)', desc: 'The <strong>Browse</strong> view renders the whole source file as one diagram — click it to zoom, pan and export PNG / SVG; the <strong>Source</strong> view edits the text. A render error shows the message and the source in place; an empty file opens directly in Source view.' },
           { title: 'PDF page management', desc: 'The “Manage pages…” item (pinned at the bottom of the PDF context menu) turns the document into one-thumbnail-per-page cards: <strong>merge</strong> other PDFs in, <strong>delete</strong> selected pages, <strong>drag to reorder</strong>, and <strong>rotate</strong> a page, the selection, or <strong>all pages</strong> (toolbar “All left / All right”). Confirming rebuilds the file with pdf-lib — overwrite the original or save as a new PDF (remote previews can only be saved as new). “Translation”, “Reading theme” and “Rotate view” are submenus; the view rotation applies to the <strong>whole document</strong> and is display-only.' }
         ]

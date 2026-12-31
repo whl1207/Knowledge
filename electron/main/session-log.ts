@@ -891,6 +891,33 @@ class SessionLogStore {
       const visualizationEvents: any[] = []
       const previewEvents = new Map<string, any>()
       let oldestSeq = 0
+      let windowNeedsFull = false
+      /**
+       * 尾部窗口里早期的 msg append 可能已经被裁掉，后续的 replace i=N 不能按
+       * 本地下标落位；改用消息时间戳 + 角色匹配（replace 会保持消息 timestamp）。
+       * 没有匹配到的 replace 也要补进窗口，否则长回复的首屏会直接空白。
+       */
+      const upsertWindowMessage = (message: any, seq: number): void => {
+        if (!chat || !message || typeof message !== 'object') return
+        const ts = Number(message.timestamp) || 0
+        if (!(ts > 0)) {
+          windowNeedsFull = true
+          return
+        }
+        const list = Array.isArray(chat.messages) ? chat.messages : []
+        let index = list.findIndex((m: any) =>
+          m && Number(m.timestamp) === ts && String(m.role || '') === String(message.role || ''))
+        if (index >= 0) {
+          list[index] = message
+          messageSeqs[index] = seq
+        } else {
+          index = list.findIndex((m: any) => (Number(m?.timestamp) || 0) > ts)
+          if (index < 0) index = list.length
+          list.splice(index, 0, message)
+          messageSeqs.splice(index, 0, seq)
+        }
+        chat = { ...chat, messages: list }
+      }
       for (const line of text.split('\n')) {
         if (!line.trim()) continue
         let ev: any
@@ -912,43 +939,24 @@ class SessionLogStore {
         } else if ((type === 'chat/update' || t === 'patch') && chat) {
           chat = { ...chat, ...((type === 'chat/update' ? ev.patch : ev.p) || {}) }
         } else if ((type === 'chat/message' || t === 'msg') && chat) {
-          const list = Array.isArray(chat.messages) ? [...chat.messages] : []
-          const index = Number(type === 'chat/message' ? ev.index : ev.i)
           const op = String(type === 'chat/message' ? ev.op : ev.op || '')
           const message = type === 'chat/message' ? ev.message : ev.m
-          if (op === 'append') {
-            list.push(message)
-            messageSeqs.push(seq)
-          } else if (op === 'replace' && Number.isInteger(index) && index >= 0 && index < list.length) {
-            list[index] = message
-            messageSeqs[index] = seq
-          } else if (op === 'delete' && Number.isInteger(index) && index >= 0 && index < list.length) {
-            list.splice(index, 1)
-            messageSeqs.splice(index, 1)
+          if (op === 'append' || op === 'replace') {
+            upsertWindowMessage(message, seq)
+          } else if (op === 'delete') {
+            // delete 只有原始下标、没有可用于对齐的消息标识；交回完整投影，保证不误删/漏删。
+            windowNeedsFull = true
+            break
           }
-          chat = { ...chat, messages: list }
         } else if ((t === 'compaction' || t === 'compaction/summary') && chat) {
-          const list = Array.isArray(chat.messages) ? [...chat.messages] : []
-          const fromSeq = Number(ev.fromSeq) || 0
-          const toSeq = Number(ev.toSeq) || 0
-          const from = fromSeq > 0 ? Math.max(0, messageSeqs.findIndex((s) => s >= fromSeq)) : Math.max(0, Number(ev.from) || 0)
-          let to = toSeq > 0 ? -1 : Math.min(list.length - 1, Number(ev.to) || 0)
-          if (toSeq > 0) for (let i = list.length - 1; i >= 0; i -= 1) if (messageSeqs[i] <= toSeq) { to = i; break }
-          if (from >= 0 && to >= from && list.length) {
-            list.splice(from, to - from + 1, {
-              role: 'assistant',
-              content: String(ev.summary || ''),
-              timestamp: Number(ev.ts) || Date.now(),
-              compacted: true,
-            })
-            messageSeqs.splice(from, to - from + 1, seq)
-          }
-          chat = { ...chat, messages: list }
+          windowNeedsFull = true
+          break
         }
         if (seq > 0 && (!oldestSeq || seq < oldestSeq)) oldestSeq = seq
       }
-      // 非常规日志（首行不是 chat meta）无法从尾部窗口重建，退回完整投影。
-      if (!chat) return this.projectChat(sessionId)
+      // 尾部窗口遇到无法安全对齐的操作（删除 / 压缩 / 无时间戳的旧消息），
+      // 或非常规日志（首行不是 chat meta）时退回完整投影，宁可多读也不丢消息。
+      if (windowNeedsFull || !chat) return this.projectChat(sessionId)
       const beforeArtifacts = Array.isArray(chat.messages) ? chat.messages.length : 0
       const attached = attachVisualizationsToChat(chat, visualizationEvents)
       chat = attached

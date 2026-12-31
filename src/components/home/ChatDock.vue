@@ -6,7 +6,8 @@
      标签内容按类型渲染：
        - files    → ChatDockFiles.vue（工作区文件树）
        - terminal → ChatDockTerminal.vue（node-pty 真终端）
-       - browser  → ChatDockBrowser.vue（主进程 WebContentsView 挂到主窗口）
+        - browser  → ChatDockBrowser.vue（主进程 WebContentsView 挂到主窗口）
+        - search   → 父级通过 #search 插槽传入（当前会话内容搜索）
        - branch   → 父级通过 #branch 插槽传入（分支对话树，与工具页共用右侧栏）
        - new      → 空白新标签页：在页内选类型（不弹图标下菜单） -->
 <template>
@@ -172,6 +173,12 @@
           <slot v-else-if="tab.kind === 'cua'" name="cua" />
           <slot v-else-if="tab.kind === 'schedules'" name="schedules" />
           <slot v-else-if="tab.kind === 'tools'" name="tools" />
+          <slot
+            v-else-if="tab.kind === 'search'"
+            name="search"
+            :focus-nonce="searchFocusNonce || 0"
+            :active="tab.id === activeTabId"
+          />
           <ChatDockJobs
             v-else-if="tab.kind === 'jobs'"
             :active="tab.id === activeTabId"
@@ -270,6 +277,8 @@ const props = defineProps<{
   noWorkspace?: boolean
   /** 当前聊天 id：后台任务只展示归属本聊天的记录 */
   chatId?: string
+  /** Ctrl+F 每次递增：让搜索标签页聚焦输入框并全选关键词 */
+  searchFocusNonce?: number
   /** 兼容旧任务的 owner 归属键（agentSessionId；集群运行时可含 swarm） */
   jobOwnerIds?: string[]
   zh: boolean
@@ -323,6 +332,7 @@ function kindIcon(kind: ChatDockTabKind): string {
   if (kind === 'cua') return 'fa-desktop'
   if (kind === 'schedules') return 'fa-clock-o'
   if (kind === 'tools') return 'fa-sliders'
+  if (kind === 'search') return 'fa-search'
   if (kind === 'new') return 'fa-plus'
   if (kind === 'file') return 'fa-file-text-o'
   return 'fa-folder-open-o'
@@ -340,6 +350,7 @@ function kindLabel(kind: ChatDockTabKind): string {
   if (kind === 'cua') return props.zh ? '电脑操作' : 'Computer Use'
   if (kind === 'schedules') return props.zh ? '定时任务' : 'Scheduled tasks'
   if (kind === 'tools') return props.zh ? '工具' : 'Tools'
+  if (kind === 'search') return props.zh ? '搜索' : 'Search'
   if (kind === 'new') return props.zh ? '新标签页' : 'New tab'
   return props.zh ? '工作区' : 'Workspace'
 }
@@ -405,6 +416,9 @@ function kindHint(kind: ChatDockTabKind): string {
       ? '工具：只为本聊天临时开关基础工具集内的工具，下一步生效，可一键恢复默认'
       : 'Tools: temporarily toggle tools inside this chat’s base set; takes effect next step and can be reset'
   }
+  if (kind === 'search') {
+    return props.zh ? '搜索' : 'Search'
+  }
   return props.zh
     ? '工作区：浏览当前工作区的文件树，可打开文件或把路径插入输入框（要打开某个具体文件请用旁边的「文件」按钮）'
     : 'Workspace: browse the current workspace file tree, open files or insert their paths into the input box (use the adjacent File button to open a specific file)'
@@ -433,7 +447,7 @@ const availableKinds = computed(() => DOCK_TAB_KINDS.filter((k) => {
 }))
 /** 类型分组：常用工具 vs 唯一面板（分支 / 待办 / 计划 / 轨迹 / 后台任务） */
 const primaryKinds = computed(() => availableKinds.value.filter(k => k === 'files' || k === 'terminal' || k === 'browser'))
-const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua' || k === 'schedules' || k === 'tools'))
+const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'search' || k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua' || k === 'schedules' || k === 'tools'))
 /** 空面板（没有标签时）直接建标签；空白新标签页则把当前页转成目标类型 */
 function chooseKind(kind: ChatDockTabKind) {
   const active = props.tabs.find((t) => t.id === props.activeTabId)

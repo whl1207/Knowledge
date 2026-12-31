@@ -3078,7 +3078,7 @@ compactRoute: null as { provider: string; customSourceId?: number; model: string
                 '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.svg', '.webp', '.ico', '.tiff', '.tif',
                 '.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.mpg', '.mpeg',
                 '.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus', '.wma', '.ape', '.aiff',
-                '.pdf', '.xlsx', '.xls', '.excalidraw', '.drawio', '.dio',
+                '.pdf', '.ofd', '.xlsx', '.xls', '.excalidraw', '.drawio', '.dio',
                 '.flow.yml', '.flow.yaml', '.data', '.mmd', '.mermaid'
             ]
             return READ_EXTS.includes(ext) || isFlowDslPath(path) ? 'read' : 'edit'
@@ -5081,6 +5081,7 @@ compactRoute: null as { provider: string; customSourceId?: number; model: string
                     c = "fa fa-file-image-o ";
                     break;
                 case ".pdf":
+                case ".ofd":
                     c = "fa fa-file-pdf-o";
                     break;
                 case ".html":

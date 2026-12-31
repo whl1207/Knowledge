@@ -50,6 +50,7 @@
   "build": {
     "appId": "com.whl.aikm",
     "productName": "AI-KM",
+    "buildNumber": "1445",
     "directories": {
       "output": "release"
     },
@@ -91,7 +92,7 @@
     "win": {
       "target": "nsis",
       "icon": "public/icon.png",
-      "artifactName": "${productName}_v${version}_Setup.${ext}",
+      "artifactName": "${productName}_v${buildVersion}_Setup.${ext}",
       "fileAssociations": [
         {
           "ext": [
@@ -260,7 +261,7 @@
       "deleteAppDataOnUninstall": false
     },
     "portable": {
-      "artifactName": "${productName}_v${version}_Portable.${ext}"
+      "artifactName": "${productName}_v${buildVersion}_Portable.${ext}"
     },
     "linux": {
       "target": [
@@ -281,7 +282,7 @@
       "icon": "build/icons",
       "category": "Utility",
       "maintainer": "whl",
-      "artifactName": "${productName}-Linux-${version}-${arch}.${ext}",
+      "artifactName": "${productName}-Linux-${buildVersion}-${arch}.${ext}",
       "mimeTypes": [
         "text/markdown",
         "text/plain",
@@ -311,7 +312,7 @@
     "mac": {
       "icon": "build/icons/512x512.png",
       "category": "public.app-category.productivity",
-      "artifactName": "AI-KM_Mac_${version}_${arch}.${ext}",
+      "artifactName": "AI-KM_Mac_${buildVersion}_${arch}.${ext}",
       "fileAssociations": [
         {
           "ext": [
@@ -496,6 +497,7 @@
     "@capacitor/core": "^8.5.3",
     "@capacitor/filesystem": "^8.1.4",
     "@excalidraw/excalidraw": "^0.17.6",
+    "@miconvert/ofd-to-pdf": "^0.2.3",
     "@modelcontextprotocol/sdk": "^1.25.3",
     "@types/js-yaml": "^4.0.9",
     "@types/leaflet": "^1.9.12",

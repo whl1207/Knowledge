@@ -10,6 +10,7 @@ import { spawn, execFile } from 'node:child_process'
 import yaml from 'js-yaml'
 import mammoth from "mammoth"
 import { wordToMarkdown } from './office/word-to-markdown'
+import { ofdToPdfBase64 } from './ofd-to-pdf'
 import { asNodeBytes, asUint8 } from './buffer-view'
 
 // 启动期崩溃留痕（尤其 e2e/无窗口环境：Electron 退出时可能不打印任何 stderr）
@@ -4015,6 +4016,47 @@ ipcMain.handle('docxToMarkdown', async (_event, payload: { base64?: string }) =>
   }
 });
 
+// OFD 预览：主进程先转 PDF，渲染层交给现有 PdfViewer 显示（不改写原 OFD）
+ipcMain.handle('ofdToPdf', async (_event, payload: { path?: string; base64?: string }) => {
+  try {
+    const result = await ofdToPdfBase64(payload || {})
+    return { success: true, ...result }
+  } catch (error: any) {
+    console.error('[ofdToPdf] 转换失败:', error)
+    return { success: false, error: error?.message || 'OFD 转换失败' }
+  }
+})
+
+// 原生文件拖出：把知识管理里选中的本地文件/文件夹交给系统 OLE 拖拽，可直接拖到资源管理器 / 桌面。
+ipcMain.handle('startDragFiles', async (event, payload: { paths?: unknown }) => {
+  try {
+    const raw = Array.isArray(payload?.paths) ? payload.paths : []
+    const files = Array.from(new Set(
+      raw.map((p: any) => String(p || '').trim()).filter(Boolean),
+    )).map((p) => path.resolve(p))
+    if (!files.length) return { ok: false, error: '没有可拖出的文件' }
+    if (files.length > 1000) return { ok: false, error: '一次拖出的文件过多' }
+    for (const file of files) {
+      if (!path.isAbsolute(file)) return { ok: false, error: `不是本地绝对路径: ${file}` }
+      await fs.promises.stat(file)
+    }
+    // 使用随包分发的文件类型图标，避免启动原生拖拽前再等一次系统图标查询。
+    const iconDir = app.isPackaged
+      ? path.join(process.resourcesPath, 'file-icons')
+      : path.join(app.getAppPath(), 'resources', 'file-icons')
+    const ext = path.extname(files[0]).slice(1).toLowerCase()
+    const iconPath = [path.join(iconDir, `${ext}.png`), path.join(iconDir, 'code.png')]
+      .find((p) => fs.existsSync(p))
+    if (!iconPath) return { ok: false, error: '未找到拖拽图标资源' }
+    // files 支持一次拖出多个；file 同时保留以兼容旧版 Electron / 各平台实现。
+    event.sender.startDrag({ file: files[0], files, icon: iconPath })
+    return { ok: true }
+  } catch (error: any) {
+    console.error('[startDragFiles] 拖出失败:', error)
+    return { ok: false, error: error?.message || '拖出失败' }
+  }
+})
+
 ipcMain.on('openTreePath', function (event, p) {
   dialog.showOpenDialog({
     properties: [p],
@@ -4700,21 +4742,38 @@ ipcMain.handle('renameFile', async (event, oldPath: string, newName: string) => 
 
 ipcMain.handle('moveFile', async (event, sourcePath: string, targetDir: string) => {
   try {
-    if (!fs.existsSync(sourcePath)) {
+    const source = path.resolve(sourcePath)
+    const target = path.resolve(targetDir)
+    if (!fs.existsSync(source)) {
       return { success: false, error: '源文件不存在' };
     }
-    if (!fs.existsSync(targetDir)) {
+    if (!fs.existsSync(target)) {
       return { success: false, error: '目标文件夹不存在' };
     }
+    const sourceStat = fs.statSync(source)
+    if (!fs.statSync(target).isDirectory()) {
+      return { success: false, error: '目标不是文件夹' };
+    }
+    // 拖回原父目录没有变化，不把它当错误提示给用户
+    if (path.relative(path.dirname(source), target) === '') {
+      return { success: true, newPath: source };
+    }
+    // 文件夹不能移入自身或任意子目录
+    if (sourceStat.isDirectory()) {
+      const relative = path.relative(source, target)
+      if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) {
+        return { success: false, error: '不能把文件夹移动到自身或其子目录' };
+      }
+    }
 
-    const fileName = path.basename(sourcePath);
-    const newPath = path.join(targetDir, fileName);
+    const fileName = path.basename(source);
+    const newPath = path.join(target, fileName);
 
     if (fs.existsSync(newPath)) {
       return { success: false, error: '目标位置已存在同名文件' };
     }
 
-    fs.renameSync(sourcePath, newPath);
+    fs.renameSync(source, newPath);
     return { success: true, newPath };
   } catch (error: any) {
     console.error('移动文件失败:', error);

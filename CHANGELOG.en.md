@@ -9,12 +9,26 @@
 
 ## 2026-12-31
 
+### Added
+
+- **Conversation search**: the Home right sidebar now has a Search tab; press Ctrl+F to open it and search the current conversation’s message text, and click a result to expand, jump to and briefly highlight the matching message, with only the input and necessary states kept and the shared scrollbar style applied.
+- **File drag-out**: local files and folders in the Knowledge Management grid and list can now be dragged directly to File Explorer, the desktop or other apps; dropping them on a folder inside the window still moves them as before.
+
 ### Changed
 
 - **Voice & media tools**: the `tts` tool is split into `tts_speak` (direct playback without writing a file) and `tts_save` (saves an audio file), and `image_generate` now lives in the Voice & Media tool group.
 - **Step timing**: fixed cancelled or interrupted steps leaving stale running units that made multiple timers grow together; historical and completed steps now stay frozen while only the active step counts.
 - **Live thinking steps**: fixed thought units staying on an early snapshot after their content was updated (for example showing only “12 chars Both voices”); the summary and character count now keep advancing.
 - **Process fold rows**: titles in process fold rows stay on one line during live thinking, with overflow truncated by an ellipsis.
+- **Step durations**: folded step groups now use full step boundaries, including model generation and long content writes; sub-second durations show milliseconds and minute-scale durations show minutes and seconds instead of `0.0s`.
+- **Current step only**: while running in "Current step only" mode, process groups stay folded to one line and the active step is shown directly by the live fold row instead of also expanding its inner tool card.
+- **First conversation open**: startup and conversation switches now show the "Opening conversation…" loading skeleton immediately instead of an empty chat area.
+- **Large conversation tail loading**: fixed long chats whose tail-only window dropped early message appends and failed to apply later replacements, which caused an empty first screen or a false "interrupted, click Continue" prompt; the correct recent messages now show before loading earlier history.
+- **OFD preview**: Knowledge Management can now open OFD files; the desktop app converts them to PDF and reuses the existing PDF viewer for read-only preview without modifying the original file.
+- **Agent attachments**: in desktop Agent and Swarm conversations, dropping ordinary files no longer applies the extension whitelist or document size limit; attachments carry the local path for the agent to read on demand, while ordinary chat, knowledge-base and workflow modes keep their existing whitelist and size limits.
+- **Conversation scroll position**: returning to Home from another module now keeps a conversation pinned to the bottom when it was following the tail, or restores the same message to its previous viewport position when the reader had scrolled up, expanding folded earlier messages when needed.
+- **Folder organization**: the Knowledge Management file tree now lets folders be dragged into other folders, while the workspace root, remote nodes and the folder itself or its descendants are protected from invalid moves.
+- **Todos and Plan panels**: when the todo list is cleared or the plan, goal and pending plan review are all gone, the matching right-sidebar tab now closes automatically, and the sidebar collapses when it was the last tab.
 
 ## 2026-12-30
 

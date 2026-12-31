@@ -344,6 +344,64 @@ export function runSessionLogSelfTest(): SessionLogCase[] {
     }
   }
 
+  // 14. 大聊天尾部窗口：早期 append 被裁掉后，replace 仍须靠时间戳对齐，不能把占位显示成中断、也不能整屏空白
+  {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'aikm-selftest-window-'))
+    try {
+      const filler = { type: 'assistant/chunk', content: 'x'.repeat(6000) }
+      // A. 尾部包含新消息 append，但 replace 的原始下标 i=3 超过窗口本地长度。
+      {
+        const sid = newSession()
+        const file = join(dir, 'window-a.jsonl')
+        const lines = [
+          { t: 'meta', chat: { id: 'chat-window-a', title: '大聊天' } },
+          { t: 'msg', op: 'append', m: { role: 'user', content: '第一问', timestamp: 100 } },
+          { t: 'msg', op: 'append', m: { role: 'assistant', content: '', timestamp: 101, isExecuting: true } },
+          { t: 'msg', op: 'replace', i: 1, m: { role: 'assistant', content: '第一答', timestamp: 101, isExecuting: false } },
+          filler,
+          { t: 'msg', op: 'append', m: { role: 'user', content: '继续', timestamp: 200 } },
+          { t: 'msg', op: 'append', m: { role: 'assistant', content: '', timestamp: 201, isExecuting: true } },
+          { t: 'msg', op: 'replace', i: 3, m: { role: 'assistant', content: '最终回答', timestamp: 201, isExecuting: false } },
+        ]
+        fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`, 'utf8')
+        sessionLog.bindSessionFile(sid, file)
+        const win = sessionLog.projectChatWindow(sid, 800)
+        const msgs = win?.messages || []
+        const last = msgs[msgs.length - 1]
+        add('尾部窗口：早期 append 缺失时 replace 仍按时间戳落到尾部消息',
+          win?.__windowed === true && msgs.length === 2 && msgs[0]?.content === '继续'
+            && last?.content === '最终回答' && last?.isExecuting === false,
+          JSON.stringify(msgs.map((m: any) => ({ role: m.role, content: m.content, isExecuting: m.isExecuting }))))
+        sessionLog.unbindSessionFile(sid)
+      }
+
+      // B. 长回复把初始 append 推到了窗口之前，尾部只有 replace：不能投影成空消息。
+      {
+        const sid = newSession()
+        const file = join(dir, 'window-b.jsonl')
+        const lines = [
+          { t: 'meta', chat: { id: 'chat-window-b', title: '长回复' } },
+          { t: 'msg', op: 'append', m: { role: 'user', content: '写长文', timestamp: 300 } },
+          { t: 'msg', op: 'append', m: { role: 'assistant', content: '', timestamp: 301, isExecuting: true } },
+          filler,
+          { t: 'msg', op: 'replace', i: 1, m: { role: 'assistant', content: '完整长回答', timestamp: 301, isExecuting: false } },
+        ]
+        fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`, 'utf8')
+        sessionLog.bindSessionFile(sid, file)
+        const win = sessionLog.projectChatWindow(sid, 500)
+        const msgs = win?.messages || []
+        const last = msgs[msgs.length - 1]
+        add('尾部窗口：只有 replace 的长回复仍有可见消息，不会空白',
+          win?.__windowed === true && msgs.length >= 1 && last?.content === '完整长回答'
+            && last?.isExecuting === false,
+          JSON.stringify(msgs.map((m: any) => ({ role: m.role, content: m.content, isExecuting: m.isExecuting }))))
+        sessionLog.unbindSessionFile(sid)
+      }
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+    }
+  }
+
   return cases
 }
 

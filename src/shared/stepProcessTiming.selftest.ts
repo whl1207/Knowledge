@@ -2,7 +2,7 @@
  * stepProcessTiming.selftest.ts — 步骤段耗时与历史计时器冻结自测
  */
 
-import { processGroupDurationMs } from './stepProcessTiming'
+import { formatStepDuration, processGroupDurationMs } from './stepProcessTiming'
 
 export interface StepProcessTimingCase { name: string; ok: boolean; detail?: string }
 
@@ -28,6 +28,27 @@ export function runStepProcessTimingSelfTest(): StepProcessTimingCase[] {
     ]
     return processGroupDurationMs(units, { live: true, now: 9000 }) === 2500
   })())
+  add('步骤组按整步边界计时，包含模型生成与工具参数写入时间',
+    processGroupDurationMs([{
+      startTime: 1500,
+      endTime: 1600,
+      stepStartTime: 1000,
+      stepEndTime: 5000,
+      status: 'success',
+    }]) === 4000)
+  add('多步合并为一个组时取最早步骤开始与最晚步骤结束',
+    processGroupDurationMs([
+      { startTime: 1200, endTime: 1300, stepStartTime: 1000, stepEndTime: 2000, status: 'success' },
+      { startTime: 3200, endTime: 3300, stepStartTime: 3000, stepEndTime: 4000, status: 'success' },
+    ]) === 3000)
+  add('短耗时以毫秒显示，不再四舍五入成 0.0s',
+    formatStepDuration(0) === '0ms' && formatStepDuration(5) === '5ms'
+      && formatStepDuration(18) === '18ms' && formatStepDuration(999) === '999ms')
+  add('一秒以上以秒显示，一分钟以上显示分秒',
+    formatStepDuration(1000) === '1.0s' && formatStepDuration(1500) === '1.5s'
+      && formatStepDuration(59_400) === '59.4s' && formatStepDuration(65_000) === '1m5s'
+      && formatStepDuration(119_600) === '2m0s')
+  add('非法耗时返回空串', formatStepDuration(-1) === '' && formatStepDuration(Number.NaN) === '')
 
   return cases
 }

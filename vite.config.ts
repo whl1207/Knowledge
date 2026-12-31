@@ -8,6 +8,10 @@ import vue from '@vitejs/plugin-vue'
 import electron from 'vite-plugin-electron/simple'
 import pkg from './package.json'
 
+// 版本号规则：年份（6=2026）+ 月日（12.31）+ 当天时间（HHmm，写在 electron-builder 的 buildNumber）。
+// package.json 的 version 必须是三段 semver，完整版本在界面 / 安装包名中用 buildVersion：6.12.31.1300。
+const appVersion = [pkg.version, pkg.build.buildNumber].filter(Boolean).join('.')
+
 // 路径别名：'@' → <projectRoot>/src（与 tsconfig.json / tsconfig.node.json 的 paths 保持一致）
 // 注意：vite-plugin-electron 用 configFile: false 单独构建主进程与 preload，不继承根配置，
 // 因此下列三处 resolve.alias 必须都显式声明，否则 '@' 在主进程里解析失败。
@@ -98,8 +102,8 @@ export default defineConfig(({ command }) => {
     // 浏览器/Electron 渲染进程没有 process 全局，需在编译期替换，避免 "process is not defined"
     define: {
       'process.env.IS_PREACT': 'false',
-      // 编译期注入：应用版本号（来自 package.json）与构建时刻（ISO 字符串，渲染端转本地时间）
-      __APP_VERSION__: JSON.stringify(pkg.version),
+        // 编译期注入：完整应用版本号（日期版本 + buildNumber 时间）与构建时刻（ISO 字符串，渲染端转本地时间）
+        __APP_VERSION__: JSON.stringify(appVersion),
       __BUILD_TIME__: JSON.stringify(new Date().toISOString())
     },
     build: {

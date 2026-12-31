@@ -124,6 +124,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
     const isAudio = ['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus', '.wma', '.ape', '.aiff'].includes(extension)
     const isTxt = extension === '.txt'
     const isPdf = extension === '.pdf'
+    const isOfd = extension === '.ofd'
     // 专属绘图编辑器（白板 / 图表）：由本组件内嵌预览渲染，不走下面通用分支
     const editorKind = detectEditorKind({ path, extension, content })
     const isExcalidraw = editorKind === 'excalidraw'
@@ -152,6 +153,7 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
       isAudio,
       isTxt,
       isPdf,
+      isOfd,
       isExcalidraw,
       isDrawio,
       isHtml,
@@ -161,6 +163,50 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
       isMedia: isImage || isVideo || isTxt
     }
   })
+
+  // OFD 不是 PDF 的变体：先由桌面主进程转成 PDF，再把 PDF 数据交给 PdfViewer。
+  const ofdPdfBase64 = ref('')
+  const ofdLoading = ref(false)
+  const ofdError = ref('')
+  let ofdConvertSeq = 0
+  const loadOfdPdf = async () => {
+    const cur = data.value
+    const seq = ++ofdConvertSeq
+    if (!cur?.isOfd) {
+      ofdPdfBase64.value = ''
+      ofdLoading.value = false
+      ofdError.value = ''
+      return
+    }
+    ofdPdfBase64.value = ''
+    ofdError.value = ''
+    ofdLoading.value = true
+    try {
+      const payload = cur.isRemote ? { base64: cur.remoteBase64 || '' } : { path: cur.path }
+      if (cur.isRemote && !payload.base64) {
+        throw new Error(store.locales === 'zh' ? '读取远程 OFD 失败' : 'Failed to read the remote OFD file')
+      }
+      const res: any = await getPlatform().host.docs.ofdToPdf(payload)
+      if (seq !== ofdConvertSeq) return
+      if (!res || res.success === false || res.error || !res.pdfBase64) {
+        const raw = String(res?.error || '')
+        if (raw === 'not-supported') {
+          throw new Error(store.locales === 'zh' ? '当前环境不支持 OFD 预览，请在桌面版打开' : 'OFD preview is only available in the desktop app')
+        }
+        throw new Error(raw || (store.locales === 'zh' ? 'OFD 转换失败' : 'OFD conversion failed'))
+      }
+      ofdPdfBase64.value = String(res.pdfBase64)
+    } catch (e: any) {
+      if (seq === ofdConvertSeq) ofdError.value = e?.message || (store.locales === 'zh' ? 'OFD 转换失败' : 'OFD conversion failed')
+    } finally {
+      if (seq === ofdConvertSeq) ofdLoading.value = false
+    }
+  }
+  watch(
+    () => [data.value.isOfd, data.value.path, data.value.isRemote ? data.value.remoteBase64 : ''] as const,
+    () => { void loadOfdPdf() },
+    { immediate: true },
+  )
 
   /**
    * HTML 预览用哪种方式加载：
@@ -638,8 +684,8 @@ import { applyPreviewTableWidths } from '@/lib/markdown/previewTableLayout'
       return
     }
     
-    // 如果是PDF文件，由 PdfViewer 组件自行处理
-    if (cur.isPdf) return
+    // PDF 由 PdfViewer 自行处理；OFD 由上面的转换流程转成 PDF 后交给 PdfViewer
+    if (cur.isPdf || cur.isOfd) return
     
     const content = cur.content ?? ''
     if (cur.isMd){
@@ -1451,6 +1497,9 @@ ${inlinedHtml}
 
   // Ctrl+F 打开搜索 / Esc 关闭
   const handleSearchKey = (e: KeyboardEvent) => {
+    // 主页在会话页抢到 Ctrl+F 时会 preventDefault（例如焦点在对话框 / 输入区）：
+    // 此时应打开右侧栏的会话搜索，不能再同时打开文档内查找。
+    if (e.defaultPrevented) return
     if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) {
       e.preventDefault()
       openSearch()
@@ -1863,7 +1912,7 @@ ${inlinedHtml}
          2) 没有标题（含图片 / 音视频 / 白板等无标题文档）时不渲染空目录面板，
             与状态栏「目录」按钮的显示条件（toc.length > 0）保持一致。 -->
     <DocTocPanel
-      v-if="!data.isPdf && toc.length > 0"
+    v-if="!data.isPdf && !data.isOfd && toc.length > 0"
       :open="iftoc"
       @update:open="setTocOpen"
       v-model:width="tocNavWidth"
@@ -1957,7 +2006,7 @@ ${inlinedHtml}
       </div>
 
       <!-- 空内容提示 -->
-      <div class="nodata" v-if="!showRenderingState && !data.isWord && !data.isPdf && !data.isExcalidraw && !data.isDrawio && !data.isHtml && data.content=='' && !data.isImage && !data.isVideo && !data.isAudio">
+    <div class="nodata" v-if="!showRenderingState && !data.isWord && !data.isPdf && !data.isOfd && !data.isExcalidraw && !data.isDrawio && !data.isHtml && data.content=='' && !data.isImage && !data.isVideo && !data.isAudio">
         <h5 style="width: 100%;text-align: center;">{{store.locales=='zh'?'文件无内容和数据':'No Data'}}</h5>
       </div>
       
@@ -2004,9 +2053,28 @@ ${inlinedHtml}
       <div v-if="data.isTxt&&data.content!=''" ref="prepRef" class="prep scoll" v-html="data.content" @mouseup="handleSelection" @keyup="handleSelection" @scroll="onPrepScroll">
       </div>
       
-      <!-- PDF 文件显示 -->
-      <PdfViewer v-if="data.isPdf" :path="data.path" :base64="data.remoteBase64" />
-      
+    <!-- PDF 文件显示 -->
+    <PdfViewer v-if="data.isPdf" :path="data.path" :base64="data.remoteBase64" />
+
+    <!-- OFD：先由主进程转 PDF，再复用 PdfViewer -->
+    <div v-if="data.isOfd && ofdLoading" class="loading-state">
+      <i class="fa fa-spinner fa-spin"></i>
+      <span>{{ store.locales === 'zh' ? '正在加载 OFD…' : 'Loading OFD…' }}</span>
+    </div>
+    <div v-else-if="data.isOfd && ofdError" class="error-state">
+      <i class="fa fa-exclamation-triangle"></i>
+      <span>{{ ofdError }}</span>
+      <button @click="loadOfdPdf" class="retry-btn">
+        <i class="fa fa-refresh"></i> {{ store.locales === 'zh' ? '重试' : 'Retry' }}
+      </button>
+    </div>
+    <PdfViewer
+      v-else-if="data.isOfd && ofdPdfBase64"
+      :path="data.path"
+      :base64="ofdPdfBase64"
+      :base64-only="true"
+    />
+
       <!-- Excalidraw 白板显示（预览 + 编辑） -->
       <Excalidraw v-if="data.isExcalidraw" :path="data.path" :content="data.content" />
 
@@ -2024,7 +2092,7 @@ ${inlinedHtml}
       </div>
       
       <!-- 其他格式文件处理 -->
-      <div class="nodata" v-if="!data.isMd && !data.isWord && !data.isImage && !data.isVideo && !data.isAudio && !data.isTxt && !data.isPdf && !data.isExcalidraw && !data.isDrawio && !data.isHtml && data.content!=''">
+    <div class="nodata" v-if="!data.isMd && !data.isWord && !data.isImage && !data.isVideo && !data.isAudio && !data.isTxt && !data.isPdf && !data.isOfd && !data.isExcalidraw && !data.isDrawio && !data.isHtml && data.content!=''">
       </div>
     </div>
 

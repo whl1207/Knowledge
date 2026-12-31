@@ -19,8 +19,12 @@ export function processGroupDurationMs(units: readonly any[], options: ProcessGr
   let end = 0
   let running = false
   for (const unit of units || []) {
-    const s = Number(unit?.startTime) || 0
-    const e = Number(unit?.endTime) || 0
+    // 步骤组耗时覆盖整步（含模型生成 / 长参数流式阶段）；
+    // 没有 step 边界的老数据回退到单元自身起止时间。
+    const stepStart = Number(unit?.stepStartTime)
+    const stepEnd = Number(unit?.stepEndTime)
+    const s = stepStart > 0 ? stepStart : (Number(unit?.startTime) || 0)
+    const e = stepEnd > 0 ? stepEnd : (Number(unit?.endTime) || 0)
     if (s > 0 && s < start) start = s
     if (e > end) end = e
     if (unit?.status === 'running') running = true
@@ -35,4 +39,15 @@ export function processGroupDurationMs(units: readonly any[], options: ProcessGr
     }
   }
   return Number.isFinite(start) && end > start ? end - start : 0
+}
+
+/** 步骤耗时显示：短耗时用毫秒，避免不足 100ms 被格式化成 0.0s。 */
+export function formatStepDuration(ms: number): string {
+  const value = Number(ms)
+  if (!Number.isFinite(value) || value < 0) return ''
+  const rounded = Math.round(value)
+  if (rounded < 1000) return `${rounded}ms`
+  const totalSeconds = Math.round(value / 1000)
+  if (totalSeconds < 60) return `${(value / 1000).toFixed(1)}s`
+  return `${Math.floor(totalSeconds / 60)}m${totalSeconds % 60}s`
 }

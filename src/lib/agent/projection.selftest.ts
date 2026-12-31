@@ -289,5 +289,37 @@ export function runProjectionSelfTest(): ProjectionCase[] {
       `v=${v0}->${msg.executionUnitsVersion} result=${String(unit?.result).slice(0, 40)}`)
   }
 
+  // 12) 工具单元保留整步边界：组耗时包含漫长的模型生成/参数流式，而不仅是工具执行毫秒数
+  {
+    const msg: any = { executionUnits: [] }
+    const view: any = {
+      turn: 1,
+      searchEvents: [],
+      steps: [{
+        turn: 1,
+        step: 1,
+        stream: '',
+        content: '',
+        reasoning: '',
+        startTime: 1000,
+        endTime: 132000,
+        toolCalls: [{
+          callId: 'write-long',
+          name: 'write_file',
+          status: 'success',
+          startTime: 131995,
+          endTime: 132000,
+          result: { path: 'client.mjs' },
+        }],
+      }],
+    }
+    projectStepsToUnits(msg, view)
+    const tool = msg.executionUnits.find((u: any) => u.id === 'write-long')
+    add('工具投影带整步起止时间，长内容写入的生成耗时不会被工具执行时间覆盖',
+      tool?.stepStartTime === 1000 && tool?.stepEndTime === 132000
+        && tool?.startTime === 131995 && tool?.endTime === 132000,
+      JSON.stringify(tool))
+  }
+
   return cases
 }

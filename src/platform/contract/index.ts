@@ -439,6 +439,8 @@ export interface AppPort {
   notifyUiReady(): Promise<void>
   /** 通知其它窗口某文件内容已变（单窗口环境无可通知对象） */
   notifyFileChanged(payload: { path: string; content?: string }): Promise<void>
+  /** 桌面端：用系统原生拖拽把本地文件 / 文件夹拖到资源管理器、桌面或其它应用 */
+  startDragFiles(payload: { paths: string[] }): Promise<{ ok: boolean; error?: string }>
   /**
    * 长任务前台服务：长任务（知识处理 / 批量导出等）开始时调用，
    * 让系统知道后台还在干活（安卓前台服务 + 进度通知）；其它环境为空操作。
@@ -661,6 +663,8 @@ export interface PythonApi {
 export interface DocConvertApi {
   /** .docx / .doc 字节（base64）→ Markdown（.docx 含图片落盘为 file:/// 引用） */
   docxToMarkdown(payload: { base64: string }): Promise<any>
+  /** OFD → PDF（base64）：桌面主进程转换，渲染层复用 PdfViewer；不改写原 OFD 文件 */
+  ofdToPdf(payload: { path?: string; base64?: string }): Promise<any>
   /**
    * 已渲染 HTML → PDF（宿主弹保存框并落盘）。
    * `landscape` 传 true 时按横向纸张打印（幻灯片导出用；不传 = 沿用宿主默认的竖版）。

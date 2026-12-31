@@ -105,6 +105,8 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
         result: step.reasoning,
         startTime: step.startTime,
         endTime: step.endTime,
+        stepStartTime: step.startTime,
+        stepEndTime: step.endTime,
       })
     }
     // 内容单元：该 step 的助手正文（思考/方案/中间说明/最终输出），按时间顺序穿插在工具调用之间。
@@ -121,6 +123,8 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
         result: step.stream || step.content,
         startTime: step.startTime,
         endTime: step.endTime,
+        stepStartTime: step.startTime,
+        stepEndTime: step.endTime,
       })
     }
     for (const tc of step.toolCalls || []) {
@@ -138,6 +142,10 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
         preview: tc.preview,
         startTime: tc.startTime,
         endTime: tc.endTime,
+        // 步骤组耗时按整步计算（包含模型生成与工具参数流式阶段），
+        // 工具自身的 startTime/endTime 仍只表示工具执行时间。
+        stepStartTime: step.startTime,
+        stepEndTime: step.endTime,
       })
     }
   }

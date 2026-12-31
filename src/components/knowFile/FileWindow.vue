@@ -163,7 +163,7 @@ const pluginViewerOptions = computed(() => (
 const pluginViewerAvailable = computed(() => pluginViewerOptions.value.length > 0)
 /** 该扩展名是否已有内置专属处理（有则不被插件默认抢走，但用户仍可在视图菜单选择插件） */
 const hasBuiltinFormatHandler = computed(() => (
-  isWordFile.value || isHtmlFile.value || isCodeFile.value || isMediaFile.value || isPdfFile.value
+  isWordFile.value || isHtmlFile.value || isCodeFile.value || isMediaFile.value || isPdfFile.value || isOfdFile.value
   || isSourceOnlyFile.value || isMarkdownFile.value || isPlainTextFile.value
   || isExcalidraw.value || isDrawio.value || isFlowDsl.value || isDataCanvas.value || isTask.value
   || isMermaid.value || EXCEL_EXTS.includes(fileExt.value) || PPTX_EXTS.includes(fileExt.value)
@@ -175,6 +175,8 @@ const isHtmlFile = computed(() => fileExt.value === '.html')
 const isMediaFile = computed(() => IMAGE_EXTS.includes(fileExt.value) || AUDIO_VIDEO_EXTS.includes(fileExt.value))
 // PDF：固定单一浏览视图，不显示视图切换器
 const isPdfFile = computed(() => fileExt.value === '.pdf')
+// OFD：主进程转 PDF 后复用 PdfViewer，同样只提供浏览视图
+const isOfdFile = computed(() => fileExt.value === '.ofd')
 // Markdown：浏览 / 源码 / 可视编辑 / 思维导图 / 演示（唯一保留完整视图组的文本格式）
 const isMarkdownFile = computed(() => ['.md', '.markdown', '.mdown', '.mkd'].includes(fileExt.value))
 // 纯文本：浏览 + 源码编辑即可，不再提供导图 / 演示
@@ -196,7 +198,7 @@ const isWordFile = computed(() => fileExt.value === '.docx' || fileExt.value ===
 // 不再默认塞进只读浏览视图（浏览仍可手动切换）。
 const isKnownFileType = computed(() => (
   isWordFile.value || isHtmlFile.value || isCodeFile.value || isSourceOnlyFile.value
-  || isPlainTextFile.value || isMarkdownFile.value || isMediaFile.value || isPdfFile.value
+  || isPlainTextFile.value || isMarkdownFile.value || isMediaFile.value || isPdfFile.value || isOfdFile.value
   || isExcalidraw.value || isDrawio.value || isFlowDsl.value || isDataCanvas.value || isTask.value
   || isMermaid.value || EXCEL_EXTS.includes(fileExt.value) || PPTX_EXTS.includes(fileExt.value)
   || TEXT_TABLE_EXTS.includes(fileExt.value)
@@ -225,7 +227,7 @@ const showViewSwitcher = computed(() => {
   // 内嵌 Office 编辑器可用时（.docx / .xlsx / .pptx）开放视图切换：
   // 这几类此前没有可切换视图（Excel 固定浏览），有真编辑器后切换才有意义
   if (availableViews.value.includes(OFFICE_VIEW_KEY as ViewType)) return true
-  return !isExcalidraw.value && !isDrawio.value && !isFlowDsl.value && !isDataCanvas.value && !isTask.value && !isCodeFile.value && !isSourceOnlyFile.value && !isPlainTextFile.value && !isMediaFile.value && !isPdfFile.value && !EXCEL_EXTS.includes(fileExt.value)
+  return !isExcalidraw.value && !isDrawio.value && !isFlowDsl.value && !isDataCanvas.value && !isTask.value && !isCodeFile.value && !isSourceOnlyFile.value && !isPlainTextFile.value && !isMediaFile.value && !isPdfFile.value && !isOfdFile.value && !EXCEL_EXTS.includes(fileExt.value)
 })
 // 可切换的视图选项（按文件类型过滤：html 仅浏览/源码编辑；Word 仅浏览/思维导图；csv/tsv 仅浏览/源码编辑）
 const baseAvailableViews = computed<ViewType[]>(() => {
@@ -242,6 +244,8 @@ const baseAvailableViews = computed<ViewType[]>(() => {
   if (isMermaid.value) return ['read', 'edit']
   // 图片 / 音视频：只提供浏览（播放器 / 图片预览），不再暴露源码编辑 / 导图 / 演示等无关视图
   if (isMediaFile.value) return ['read']
+  // OFD：只读，按需转 PDF 预览
+  if (isOfdFile.value) return ['read']
   // Markdown 是唯一保留完整五视图的文本格式
   if (isMarkdownFile.value) return ['read', 'edit', 'blockedit', 'mindmap', 'presentation']
   // 纯文本：浏览 + 源码编辑
@@ -460,7 +464,7 @@ async function loadRemoteFile(root: any, rel: string) {
     if (NO_PREVIEW_EXTS.includes(ext)) {
       throw new Error(store.locales === 'zh' ? '该类型无法直接预览，请下载到本地' : 'This type cannot be previewed, please download')
     }
-    if (IMG_EXTS.includes(ext) || ext === '.pdf') {
+    if (IMG_EXTS.includes(ext) || ext === '.pdf' || ext === '.ofd') {
       const c = await fetchFsRead(root, rel)
       if (!c?.base64 && !c?.text) throw new Error(store.locales === 'zh' ? '无可用内容' : 'No content')
       remoteBase64.value = c.base64 || ''

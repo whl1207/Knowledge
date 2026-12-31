@@ -538,6 +538,12 @@ const appPort: AppPort = {
     return api.invoke('app-behavior:set', payload || {})
   },
 
+  async startDragFiles(payload) {
+    const api = ipc()
+    if (!api?.invoke) return { ok: false, error: 'not-supported' }
+    return api.invoke('startDragFiles', payload || { paths: [] })
+  },
+
   getFileAssocState() {
     const api = ipc()
     if (!api?.invoke) return Promise.resolve({ ok: false, error: { message: 'not-supported' } })
@@ -740,11 +746,16 @@ const hostPort: HostPort = {
   },
 
   docs: {
-    async docxToMarkdown(payload) {
-      const api = ipc()
-      if (!api?.invoke) return { error: 'not-supported' }
-      return api.invoke('docxToMarkdown', payload)
-    },
+  async docxToMarkdown(payload) {
+    const api = ipc()
+    if (!api?.invoke) return { error: 'not-supported' }
+    return api.invoke('docxToMarkdown', payload)
+  },
+  async ofdToPdf(payload) {
+    const api = ipc()
+    if (!api?.invoke) return { error: 'not-supported' }
+    return api.invoke('ofdToPdf', payload)
+  },
     async exportPdf(payload) {
       const api = ipc()
       if (!api?.invoke) return { success: false, error: 'not-supported' }

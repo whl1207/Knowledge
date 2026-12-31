@@ -77,7 +77,7 @@ export async function buildRemotePreviewTab(
   if (NO_PREVIEW_EXTS.includes(ext)) return { ok: false, reason: 'download' }
 
   try {
-    if (IMAGE_EXTS.includes(ext) || ext === '.pdf') {
+    if (IMAGE_EXTS.includes(ext) || ext === '.pdf' || ext === '.ofd') {
       const content = await fetchFsRead(root, rel)
       if (!content?.base64 && !content?.text) return { ok: false, reason: 'download' }
       tab.remoteBase64 = content.base64 || ''

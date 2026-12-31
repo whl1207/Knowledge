@@ -1,6 +1,6 @@
 <script setup lang="ts">
   import { ref, watch, computed, onMounted, onBeforeUnmount, nextTick, markRaw } from 'vue'
-  import { usestore, markRawTree, isPathInside, folderLabelOf } from '@/store'
+import { usestore, markRawTree, isPathInside, folderLabelOf, parentPathOf } from '@/store'
   import { ElTree } from 'element-plus'
   import { ElMessage, ElMessageBox } from 'element-plus'
   import type { RemoteRoot, RemoteFsNode } from '@/types/collab'
@@ -1049,22 +1049,32 @@
     }
   }
 
-  // ---- 拖拽移动文件 ----
-  /** 仅文件可拖拽，文件夹不可拖拽 */
+  // ---- 拖拽移动文件 / 文件夹 ----
+  /** 工作区内的文件与文件夹都可拖拽；工作区根、远程节点和截断提示不可拖拽 */
   const allowDrag = (node: any) => {
     // 远程节点只读，禁止拖拽；「其余 N 项未显示」提示行不是真实条目
     if (node.data?.remote || node.data?.isTruncatedHint) return false
-    return node.data.type === 'file'
+    const path = String(node.data?.path || '')
+    if (!path) return false
+    // 工作区根节点代表目录本身，不能把它拖进别的目录
+    if (effectiveRoots.value.some((root) => isPathInside(path, root) && isPathInside(root, path))) return false
+    return node.data.type === 'file' || node.data.type === 'folder'
   }
 
-  /** 仅文件夹可作为拖放目标，且不能为自身 */
+  /** 仅文件夹可作为拖放目标；不能拖进自身 / 子目录，也不能拖回原父目录 */
   const allowDrop = (draggingNode: any, dropNode: any, type: string) => {
     // 远程节点只读，禁止作为拖放目标
     if (dropNode.data?.remote) return false
     // 只有放到文件夹上才允许
     if (dropNode.data.type !== 'folder') return false
-    // 不能放到自己身上
-    if (draggingNode.data.path === dropNode.data.path) return false
+    const sourcePath = String(draggingNode.data?.path || '')
+    const targetDir = String(dropNode.data?.path || '')
+    if (!sourcePath || !targetDir) return false
+    // isPathInside 包含相等：文件夹不能放到自己或自己的任意子目录
+    if (isPathInside(targetDir, sourcePath)) return false
+    // 拖回当前父目录是无效移动，避免出现“目标位置已存在同名文件”
+    const parentDir = parentPathOf(sourcePath)
+    if (parentDir && isPathInside(parentDir, targetDir) && isPathInside(targetDir, parentDir)) return false
     return true
   }
 
@@ -1093,13 +1103,15 @@
       const result = await getPlatform().fs.moveFile(sourcePath, targetDir)
       if (result.success) {
         ElMessage.success(store.locales === 'zh' ? '移动成功' : 'Moved successfully')
-        await refreshTreeAndViews()
       } else {
         ElMessage.error(result.error || (store.locales === 'zh' ? '移动失败' : 'Move failed'))
       }
     } catch (error) {
       console.error('移动文件失败:', error)
       ElMessage.error(store.locales === 'zh' ? '移动文件失败' : 'Failed to move file')
+    } finally {
+      // el-tree 在拖放时可能已先改动了本地节点；无论移动成功与否都从磁盘重排，避免界面与真实目录不一致
+      await refreshTreeAndViews()
     }
   };
 
