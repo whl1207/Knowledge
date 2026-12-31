@@ -6290,7 +6290,7 @@ const findChatScrollAnchorRow = (
     const rows = container.querySelectorAll<HTMLElement>('.message-item')
     let best: HTMLElement | null = null
     let bestDistance = Infinity
-    for (const row of rows) {
+    for (const row of Array.from(rows)) {
       if (Number(row.getAttribute('data-message-timestamp')) !== saved.anchorTimestamp) continue
       if (saved.anchorRole && row.getAttribute('data-message-role') !== saved.anchorRole) continue
       const index = Number(row.getAttribute('data-message-index'))

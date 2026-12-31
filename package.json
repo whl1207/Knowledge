@@ -50,7 +50,7 @@
   "build": {
     "appId": "com.whl.aikm",
     "productName": "AI-KM",
-    "buildNumber": "1445",
+    "buildNumber": "1522",
     "directories": {
       "output": "release"
     },
